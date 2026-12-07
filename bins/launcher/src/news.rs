@@ -16,6 +16,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, Limits, RgbImage};
 use nw_protocol::launcher_api::is_forbidden_host;
+
+use crate::server::is_project_host;
 use reqwest::Url;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -176,8 +178,9 @@ pub fn file_date(time: SystemTime) -> String {
         .to_string()
 }
 
-/// A feed or picture address the launcher may read: https, or http to this computer, with no
-/// user name and not an Amazon or CloudFront host.
+/// A feed or picture address the launcher may read: https on the project's domain
+/// ([`crate::server::is_project_host`]), or http to this computer, with no user name and not an
+/// Amazon or CloudFront host.
 pub fn checked_url(text: &str) -> Result<Url, NewsError> {
     let refused = || NewsError::BadUrl(text.to_owned());
     let url = Url::parse(text).map_err(|_| refused())?;
@@ -190,7 +193,7 @@ pub fn checked_url(text: &str) -> Result<Url, NewsError> {
     if !scheme_allowed || !url.username().is_empty() || url.password().is_some() {
         return Err(refused());
     }
-    if is_forbidden_host(host) {
+    if is_forbidden_host(host) || !(LOOPBACK_HOSTS.contains(&host) || is_project_host(host)) {
         return Err(NewsError::Forbidden(host.to_owned()));
     }
     Ok(url)
@@ -800,7 +803,8 @@ mod tests {
     #[test]
     fn only_https_or_local_http_addresses_are_read() {
         for good in [
-            "https://example.org/api/news?target=launcher",
+            "https://projectundying.com/api/news?target=launcher",
+            "https://cdn.projectundying.com/a.jpg",
             "http://127.0.0.1:3100/api/news",
             "http://localhost/uploads/a.jpg",
         ] {
@@ -820,6 +824,10 @@ mod tests {
         }
         assert!(matches!(
             checked_url("https://d1.cloudfront.net/a.jpg"),
+            Err(NewsError::Forbidden(_))
+        ));
+        assert!(matches!(
+            checked_url("https://example.org/api/news"),
             Err(NewsError::Forbidden(_))
         ));
     }

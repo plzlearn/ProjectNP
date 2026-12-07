@@ -4,6 +4,9 @@
 # main. The two builds never touch releases: the release is made only after both pass, as a draft
 # first, and is published only when it holds every file. A failed run leaves no tag and no
 # public release; a draft that a cancelled run left is deleted by the next run.
+# Project Undying: this upstream workflow is kept but must not be run yet. It expects update
+# signatures (.sig files) and a signing key; our launcher has updates off (see UPDATES_ENABLED in
+# bins/launcher/src/updates.rs and docs/launcher.md).
 name: launcher release
 
 on:
@@ -75,8 +78,8 @@ jobs:
           name: launcher-windows
           if-no-files-found: error
           path: |
-            target/release/bundle/nsis/BlightedLauncher_${{ env.VERSION }}_x64-setup.exe
-            target/release/bundle/nsis/BlightedLauncher_${{ env.VERSION }}_x64-setup.exe.sig
+            target/release/bundle/nsis/UndyingLauncher_${{ env.VERSION }}_x64-setup.exe
+            target/release/bundle/nsis/UndyingLauncher_${{ env.VERSION }}_x64-setup.exe.sig
 
   build-linux:
     needs: check
@@ -102,8 +105,8 @@ jobs:
           name: launcher-linux
           if-no-files-found: error
           path: |
-            target/release/bundle/appimage/BlightedLauncher_${{ env.VERSION }}_amd64.AppImage
-            target/release/bundle/appimage/BlightedLauncher_${{ env.VERSION }}_amd64.AppImage.sig
+            target/release/bundle/appimage/UndyingLauncher_${{ env.VERSION }}_amd64.AppImage
+            target/release/bundle/appimage/UndyingLauncher_${{ env.VERSION }}_amd64.AppImage.sig
 
   release:
     needs: [check, build-windows, build-linux]
@@ -129,8 +132,8 @@ jobs:
             --notes "$NOTES" \
             --pub-date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
-            --windows "dist/BlightedLauncher_${VERSION}_x64-setup.exe" \
-            --linux "dist/BlightedLauncher_${VERSION}_amd64.AppImage" \
+            --windows "dist/UndyingLauncher_${VERSION}_x64-setup.exe" \
+            --linux "dist/UndyingLauncher_${VERSION}_amd64.AppImage" \
             --out dist/latest.json
       - name: Delete a draft left by a cancelled run
         run: |
@@ -140,19 +143,19 @@ jobs:
       - name: Make the draft release
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
-            --title "BlightedLauncher $VERSION" --notes "$NOTES" \
-            "dist/BlightedLauncher_${VERSION}_x64-setup.exe" \
-            "dist/BlightedLauncher_${VERSION}_x64-setup.exe.sig" \
-            "dist/BlightedLauncher_${VERSION}_amd64.AppImage" \
-            "dist/BlightedLauncher_${VERSION}_amd64.AppImage.sig" \
+            --title "UndyingLauncher $VERSION" --notes "$NOTES" \
+            "dist/UndyingLauncher_${VERSION}_x64-setup.exe" \
+            "dist/UndyingLauncher_${VERSION}_x64-setup.exe.sig" \
+            "dist/UndyingLauncher_${VERSION}_amd64.AppImage" \
+            "dist/UndyingLauncher_${VERSION}_amd64.AppImage.sig" \
             dist/latest.json
       - name: Check that the draft holds every file
         run: |
           printf '%s\n' \
-            "BlightedLauncher_${VERSION}_x64-setup.exe" \
-            "BlightedLauncher_${VERSION}_x64-setup.exe.sig" \
-            "BlightedLauncher_${VERSION}_amd64.AppImage" \
-            "BlightedLauncher_${VERSION}_amd64.AppImage.sig" \
+            "UndyingLauncher_${VERSION}_x64-setup.exe" \
+            "UndyingLauncher_${VERSION}_x64-setup.exe.sig" \
+            "UndyingLauncher_${VERSION}_amd64.AppImage" \
+            "UndyingLauncher_${VERSION}_amd64.AppImage.sig" \
             latest.json | sort > expected.txt
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | sort > found.txt
           diff expected.txt found.txt

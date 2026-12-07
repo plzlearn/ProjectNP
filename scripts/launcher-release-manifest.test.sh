@@ -7,8 +7,8 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly MANIFEST_SCRIPT="$SCRIPT_DIR/launcher-release-manifest.py"
 readonly VERSION="0.1.0"
 readonly BASE_URL="https://github.com/BlightedEmu/blighted-emu/releases/download/launcher-v$VERSION"
-readonly WINDOWS_FILE="BlightedLauncher_${VERSION}_x64-setup.exe"
-readonly LINUX_FILE="BlightedLauncher_${VERSION}_amd64.AppImage"
+readonly WINDOWS_FILE="UndyingLauncher_${VERSION}_x64-setup.exe"
+readonly LINUX_FILE="UndyingLauncher_${VERSION}_amd64.AppImage"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

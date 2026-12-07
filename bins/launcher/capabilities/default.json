@@ -8,13 +8,19 @@
   "permissions": [
     "core:event:default",
     "allow-view",
-    "allow-connect",
-    "allow-rename-server",
-    "allow-remove-server",
+    "allow-reconnect",
     "allow-log-in",
+    "allow-sign-up",
     "allow-discord-log-in",
     "allow-play",
     "allow-log-out",
+    "allow-submit-code",
+    "allow-submit-email",
+    "allow-cancel-second-factor",
+    "allow-recovery-saved",
+    "allow-save-recovery-codes",
+    "allow-patch-view",
+    "allow-remove-interface-update",
     "allow-set-options",
     "allow-find-paths",
     "allow-set-theme",
@@ -22,6 +28,8 @@
     "allow-news-view",
     "allow-news-picture",
     "allow-update-view",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-prepare-view",
+    "allow-prepare-game"
   ]
 }

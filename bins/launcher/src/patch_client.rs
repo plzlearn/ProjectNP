@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Applies the Amazon-account-link patch to the patched client copy before
 //! each launch, with no external interpreter. The launcher runs this on
-//! Windows and on Linux, so an older [`BlightedNewWorld.exe`] that was
+//! Windows and on Linux, so an older patched client copy that was
 //! written by a version of `scripts/patch-client.py` without the shadow
 //! account fix still has its Amazon Games iD pop-up turned off at play.
 //!
@@ -52,7 +52,7 @@ pub const SHADOW_NO: u8 = 0x00;
 /// Marker file name next to the patched exe. The file records the exe's
 /// size and mtime at the time the launcher last confirmed the patch, so a
 /// repeat launch of the same file can skip the rescan.
-pub const PATCH_MARKER_NAME: &str = ".blighted.shadow.patched";
+pub const PATCH_MARKER_NAME: &str = ".undying.shadow.patched";
 
 /// Why the account-link patch pass could not finish.
 #[derive(Debug, thiserror::Error)]

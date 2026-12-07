@@ -4,68 +4,147 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Blighted New World launcher</title>
+  <title>Project Undying</title>
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
   <aside class="side">
-    <img class="crest" src="img/crest.png" alt="">
-    <h1 class="wordmark">Blighted<br><em>New World</em></h1>
+    <!-- The Project Undying emblem: a golden U around a flame. -->
+    <img class="crest" src="img/crest.png" alt="Project Undying">
+    <div>
+      <h1 class="wordmark">Project Undying</h1>
+      <p class="wordmark-sub">New World</p>
+    </div>
 
     <section class="server">
       <div>
         <div class="label">Server</div>
-        <b id="server-name"></b> <span class="meta" id="server-address"></span>
-      </div>
-      <button type="button" class="link-button" id="change-server">Change server</button>
-    </section>
-
-    <section class="servers" id="servers" hidden>
-      <ul class="server-list" id="server-list"></ul>
-      <label class="field-label" for="server-input">Server address</label>
-      <div class="row">
-        <input class="field" id="server-input" placeholder="example.org" autocomplete="off" spellcheck="false">
-        <button type="button" class="button" id="connect">Connect</button>
-      </div>
-      <p class="hint" id="new-server-hint" hidden>A new address is saved here once it connects.</p>
-      <div id="saved-as" hidden>
-        <label class="field-label" for="saved-name">Saved as</label>
-        <div class="row">
-          <input class="field" id="saved-name" placeholder="Server name" autocomplete="off">
-          <button type="button" class="button" id="remove-server" title="Forget this server and its login.">Remove</button>
-        </div>
+        <b id="server-name"></b>
       </div>
     </section>
 
     <p class="status" id="status"><span class="dot"></span><b id="status-word"></b> <span id="status-detail"></span></p>
+    <p class="meta patch-line" id="patch-line" hidden></p>
 
     <dl class="facts" id="facts" hidden>
       <dt>Login</dt><dd id="fact-login"></dd>
       <dt id="fact-sign-up-label">Sign-up</dt><dd id="fact-sign-up"></dd>
     </dl>
 
+    <section class="prepare" id="prepare" hidden>
+      <div class="label">Game</div>
+      <ol class="steps">
+        <li data-step="found"><span class="dot"></span>Found New World on Steam</li>
+        <li data-step="preparing"><span class="dot"></span>Preparing your copy</li>
+        <li data-step="ready"><span class="dot"></span>Ready</li>
+      </ol>
+      <div class="track"><div class="fill" id="prepare-fill"></div></div>
+      <p class="mono meta prepare-line" id="prepare-line" hidden></p>
+      <p class="error" id="prepare-error" hidden></p>
+      <p class="hint" id="prepare-help" hidden>If New World is not in a Steam library, enter its Bin64 folder as Game in Options, then try again.</p>
+      <button type="button" class="button" id="prepare-retry" hidden>Try again</button>
+    </section>
+
     <section class="account" id="account">
-      <p class="hint" id="no-server">Connect to a server first.</p>
+      <p class="hint" id="no-server">Connecting to the server.</p>
+      <button type="button" class="button" id="reconnect" hidden>Try again</button>
       <form id="password-login" hidden>
-        <input class="field" id="username" placeholder="Username" autocomplete="username" spellcheck="false">
-        <input class="field" id="password" type="password" placeholder="Password" autocomplete="current-password">
+        <div class="label">Log in</div>
+        <input class="field" id="username" placeholder="User name" aria-label="User name" autocomplete="username" spellcheck="false">
         <div class="row">
-          <button type="submit" class="button primary" id="log-in">Log In</button>
-          <button type="button" class="button" id="make-account">Make Account</button>
+          <input class="field" id="password" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password">
+          <button type="button" class="link-button reveal" data-reveal="password">Show</button>
+        </div>
+        <div class="row">
+          <button type="submit" class="button primary" id="log-in">Log in</button>
+        </div>
+        <p class="hint" id="to-sign-up-row">No account yet? <button type="button" class="link-button" id="to-sign-up">Create one</button></p>
+      </form>
+      <form id="sign-up" hidden novalidate>
+        <div class="label">Create an account</div>
+        <input class="field" id="sign-up-email" type="email" placeholder="Email address" aria-label="Email address" autocomplete="email" spellcheck="false">
+        <input class="field" id="sign-up-username" placeholder="User name" aria-label="User name" autocomplete="username" spellcheck="false">
+        <div class="row">
+          <input class="field" id="sign-up-password" type="password" placeholder="Password" aria-label="Password" autocomplete="new-password">
+          <button type="button" class="link-button reveal" data-reveal="sign-up-password">Show</button>
+        </div>
+        <div class="row">
+          <input class="field" id="sign-up-confirm" type="password" placeholder="Confirm password" aria-label="Confirm password" autocomplete="new-password">
+          <button type="button" class="link-button reveal" data-reveal="sign-up-confirm">Show</button>
+        </div>
+        <p class="hint" id="sign-up-rules">User name: 3 to 32 letters, digits or _. Password: at least 8 characters.</p>
+        <p class="error" id="sign-up-error" hidden></p>
+        <div class="row">
+          <button type="submit" class="button primary" id="sign-up-submit">Create account</button>
+        </div>
+        <p class="hint">Have an account? <button type="button" class="link-button" id="to-log-in">Log in</button></p>
+      </form>
+      <form id="email-step" hidden novalidate>
+        <div class="label">Add your email address</div>
+        <p class="hint">Your account has no email address yet. It is used only for account recovery.</p>
+        <input class="field" id="add-email" type="email" placeholder="Email address" aria-label="Your email address" autocomplete="email" spellcheck="false">
+        <div class="row">
+          <button type="submit" class="button primary" id="email-submit">Continue</button>
+          <button type="button" class="link-button" id="email-cancel">Back to login</button>
         </div>
       </form>
+      <form id="code-step" hidden novalidate>
+        <div class="label">Authenticator code</div>
+        <p class="hint" id="code-hint">Open your authenticator app and enter the 6-digit code for Project Undying.</p>
+        <input class="field code-input" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="Authenticator code" spellcheck="false">
+        <input class="field" id="recovery-code" placeholder="xxxxx-xxxxx" aria-label="Recovery code" autocomplete="off" spellcheck="false" hidden>
+        <div class="row">
+          <button type="submit" class="button primary" id="code-submit">Continue</button>
+          <button type="button" class="link-button" id="code-cancel">Back to login</button>
+        </div>
+        <p class="hint"><button type="button" class="link-button" id="use-recovery">Use a recovery code</button></p>
+      </form>
+      <form id="enrol-step" hidden novalidate>
+        <div class="label">Set up your authenticator</div>
+        <ol class="hint enrol-steps">
+          <li>Open Google Authenticator or another authenticator app on your phone.</li>
+          <li>Add an account and scan this QR code, or type the key below.</li>
+          <li>Enter the 6-digit code the app shows.</li>
+        </ol>
+        <img class="qr" id="enrol-qr" alt="QR code for your authenticator app">
+        <div class="field-label">Key, to type in by hand</div>
+        <p class="mono secret" id="enrol-secret"></p>
+        <p class="hint" id="enrol-account"></p>
+        <input class="field code-input" id="enrol-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="Code from the app" spellcheck="false">
+        <div class="row">
+          <button type="submit" class="button primary" id="enrol-submit">Confirm</button>
+          <button type="button" class="link-button" id="enrol-cancel">Back to login</button>
+        </div>
+      </form>
+      <section id="recovery-step" hidden>
+        <div class="label">Your recovery codes</div>
+        <p class="hint">If you lose your phone, each code works once instead of the app code. They are shown only now: keep them somewhere safe.</p>
+        <ol class="mono recovery-list" id="recovery-list"></ol>
+        <div class="row">
+          <button type="button" class="button" id="recovery-copy">Copy</button>
+          <button type="button" class="button" id="recovery-file">Save to file</button>
+        </div>
+        <p class="hint" id="recovery-note" hidden></p>
+        <label class="tick"><input type="checkbox" id="recovery-ack"> I saved these codes</label>
+        <button type="button" class="button primary" id="recovery-done" disabled>Continue</button>
+      </section>
       <div id="discord-login" hidden>
         <p class="hint">Your browser opens Discord's login page.</p>
-        <button type="button" class="button primary wide" id="discord-log-in">Log In with Discord</button>
+        <button type="button" class="button primary wide" id="discord-log-in">Log in with Discord</button>
       </div>
       <div id="logged-in" hidden>
-        <button type="button" class="play" id="play">PLAY</button>
+        <button type="button" class="play" id="play">Play</button>
+        <p class="hint" id="play-hint" hidden></p>
         <button type="button" class="link-button" id="log-out">Log out</button>
       </div>
     </section>
 
-    <footer class="side-foot"><span class="meta" id="version"></span></footer>
+    <footer class="side-foot">
+      <span class="meta" id="version"></span>
+      <p class="meta notice">Credits: based on the BlightedEmu launcher (GPL-3.0-or-later):
+        <button type="button" class="link-button" id="upstream-link">github.com/BlightedEmu/blighted-emu</button></p>
+    </footer>
   </aside>
 
   <main class="main">
@@ -75,7 +154,7 @@
         <button type="button" class="tab" role="tab" data-tab="options">Options</button>
         <button type="button" class="tab" role="tab" data-tab="settings">Settings</button>
       </div>
-      <button type="button" class="update-state" id="update-state" disabled></button>
+      <button type="button" class="update-state" id="update-state" disabled hidden></button>
     </nav>
 
     <section class="page" data-page="news">
@@ -97,7 +176,11 @@
       <label class="field-label" for="environment">Extra environment</label>
       <p class="hint">One NAME=value per line.</p>
       <textarea class="field mono" id="environment" rows="3" spellcheck="false"></textarea>
-      <div class="row"><button type="button" class="button" id="find-paths">Find Paths</button></div>
+      <div class="row option-buttons">
+        <button type="button" class="button" id="find-paths">Find paths</button>
+        <button type="button" class="button" id="prepare-game" hidden>Prepare game</button>
+      </div>
+      <p class="hint" id="prepare-game-hint" hidden>Prepare game makes your own copy of the game program for this launcher. Your New World install is not changed.</p>
     </section>
 
     <section class="page" data-page="settings" hidden>
@@ -107,6 +190,12 @@
         <button type="button" class="picker" data-theme-choice="night">Night</button>
         <button type="button" class="picker" data-theme-choice="day">Day</button>
       </div>
+      <div class="field-label">Interface update</div>
+      <p class="hint">Project Undying can change a few game menus (texts and buttons) on your PC. Your game files are not changed; the update is one extra file next to them.</p>
+      <div class="row">
+        <button type="button" class="button" id="remove-update">Remove interface update</button>
+      </div>
+      <p class="hint" id="remove-update-result" hidden></p>
       <div class="field-label">Saved in</div>
       <p class="mono meta" id="settings-file"></p>
     </section>

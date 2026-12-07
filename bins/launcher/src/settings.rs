@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Saved launcher settings (M2 spec section 6): the saved servers (a name, an address and the
-//! launcher token of each), the selected server, theme and launch options. The same file and
-//! rules on Windows and Linux. The file is readable only by the user on Unix.
+//! Saved launcher settings (M2 spec section 6): the saved servers (a name and an address), the
+//! selected server, theme and launch options. The launcher token of each server is kept in the
+//! OS credential store on Windows ([`crate::token_store`]), not in this file; elsewhere it stays
+//! in this file, readable only by the user. No password is ever saved.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,10 +10,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::options::LaunchOptions;
-use crate::server::api_base_url;
+use crate::server::{BUILT_IN_SERVER, api_base_url};
+use crate::token_store;
 
-/// Folder under the user config folder.
-pub const SETTINGS_DIR: &str = "blighted-launcher";
+/// Folder under the user config folder. It is this launcher's own, so it never shares settings
+/// with the upstream launcher.
+pub const SETTINGS_DIR: &str = "undying-launcher";
+/// The server a new launcher already has saved and selected.
+pub const DEFAULT_SERVER: &str = BUILT_IN_SERVER;
+/// The name the default server is saved under.
+pub const DEFAULT_SERVER_NAME: &str = "Project Undying";
 /// Settings file name.
 pub const SETTINGS_FILE: &str = "settings.json";
 /// File mode of the settings file on Unix: owner read and write only.
@@ -23,7 +30,7 @@ const OWNER_ONLY_MODE: u32 = 0o600;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
-    /// The website's dark violet theme.
+    /// The dark theme (ember on a dark ground).
     #[default]
     Night,
     /// A light theme of the same colours.
@@ -39,7 +46,9 @@ pub struct ServerProfile {
     /// The server address as typed.
     pub server: String,
     /// Launcher session token of this server, when logged in. A token belongs to one server
-    /// (review finding 5), so each saved server keeps its own.
+    /// (review finding 5), so each saved server keeps its own. Read from older files, but on
+    /// Windows written only to the credential store.
+    #[cfg_attr(any(windows, test), serde(skip_serializing))]
     pub launcher_token: Option<String>,
 }
 
@@ -74,6 +83,11 @@ pub fn same_server(one: &str, other: &str) -> bool {
     }
 }
 
+/// The credential store key of a server: its API base URL, so equal addresses share one login.
+fn token_key(server: &str) -> String {
+    api_base_url(server).unwrap_or_else(|_| server.trim().to_owned())
+}
+
 /// The settings file could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -89,6 +103,9 @@ pub enum SettingsError {
         #[source]
         source: std::io::Error,
     },
+    /// The credential store refused to keep or forget a login.
+    #[error("cannot save the login in the Windows credential store: {0}")]
+    TokenStore(String),
     /// The file is not valid JSON settings.
     #[error("settings file {} is not valid: {source}", .path.display())]
     Parse {
@@ -129,7 +146,7 @@ fn config_dir(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
 }
 
-/// `<user config folder>/blighted-launcher/settings.json`.
+/// `<user config folder>/undying-launcher/settings.json`.
 pub fn default_settings_path() -> Result<PathBuf, SettingsError> {
     config_dir(|name| std::env::var(name).ok())
         .map(|dir| dir.join(SETTINGS_DIR).join(SETTINGS_FILE))
@@ -199,6 +216,10 @@ impl Settings {
 
     /// Forgets the saved server `server` and its login; when it was selected, none is.
     pub fn remove(&mut self, server: &str) {
+        if token_store::OUTSIDE_SETTINGS_FILE {
+            // A login that stays behind is harmless; it is replaced at the next login.
+            let _ = token_store::save(&token_key(server), None);
+        }
         self.profiles
             .retain(|profile| !same_server(&profile.server, server));
         if self
@@ -226,12 +247,27 @@ impl Settings {
         self.selected.get_or_insert(server);
     }
 
-    /// Reads the settings; a missing file gives the defaults.
+    /// The settings of a launcher that starts for the first time: the defaults, with
+    /// [`DEFAULT_SERVER`] saved and selected, so the player does not type it. Other servers can
+    /// still be added, and this one can be removed.
+    pub fn first_run() -> Self {
+        Self {
+            profiles: vec![ServerProfile {
+                name: DEFAULT_SERVER_NAME.to_owned(),
+                server: DEFAULT_SERVER.to_owned(),
+                launcher_token: None,
+            }],
+            selected: Some(DEFAULT_SERVER.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Reads the settings; a missing file gives the first-run settings ([`Self::first_run`]).
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(Self::first_run());
             }
             Err(source) => {
                 return Err(SettingsError::Io {
@@ -246,6 +282,20 @@ impl Settings {
                 source,
             })?;
         settings.adopt_older_server();
+        if token_store::OUTSIDE_SETTINGS_FILE {
+            let mut token_in_file = false;
+            for profile in &mut settings.profiles {
+                if profile.launcher_token.is_some() {
+                    token_in_file = true;
+                } else {
+                    profile.launcher_token = token_store::load(&token_key(&profile.server));
+                }
+            }
+            // An older launcher's file had tokens in it: move them to the credential store.
+            if token_in_file {
+                settings.save(path)?;
+            }
+        }
         Ok(settings)
     }
 
@@ -255,6 +305,15 @@ impl Settings {
             path: path.to_path_buf(),
             source,
         };
+        if token_store::OUTSIDE_SETTINGS_FILE {
+            for profile in &self.profiles {
+                token_store::save(
+                    &token_key(&profile.server),
+                    profile.launcher_token.as_deref(),
+                )
+                .map_err(SettingsError::TokenStore)?;
+            }
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
@@ -371,12 +430,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_gives_defaults() {
+    fn missing_file_gives_the_first_run_settings() {
         let dir = tempfile::tempdir().expect("dir");
+        let loaded = Settings::load(&dir.path().join("none.json")).expect("load");
+        assert_eq!(loaded, Settings::first_run());
         assert_eq!(
-            Settings::load(&dir.path().join("none.json")).expect("load"),
-            Settings::default()
+            loaded.profiles,
+            [profile("Project Undying", DEFAULT_SERVER, None)]
         );
+        assert_eq!(
+            loaded.selected_profile().map(|saved| saved.server.as_str()),
+            Some(DEFAULT_SERVER),
+            "the default server is selected"
+        );
+        assert!(api_base_url(DEFAULT_SERVER).is_ok());
+    }
+
+    #[test]
+    fn an_existing_file_does_not_get_the_default_server_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let mut settings = Settings::first_run();
+        settings.remove(DEFAULT_SERVER);
+        settings.save(&path).expect("save");
+        let loaded = Settings::load(&path).expect("load");
+        assert!(loaded.profiles.is_empty());
+        assert_eq!(loaded.selected, None);
     }
 
     #[test]
@@ -385,6 +464,19 @@ mod tests {
         let path = dir.path().join(SETTINGS_DIR).join(SETTINGS_FILE);
         sample().save(&path).expect("save");
         assert_eq!(Settings::load(&path).expect("load"), sample());
+    }
+
+    #[test]
+    fn the_token_is_not_in_the_settings_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(SETTINGS_FILE);
+        sample().save(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("launcher_token"), "{text}");
+        assert_eq!(
+            token_store::load(&token_key("example.org")).as_deref(),
+            Some("token")
+        );
     }
 
     /// Mode of a file that others can read.
@@ -441,6 +533,12 @@ mod tests {
         for older in ["server", "launcher_token"] {
             assert!(written.get(older).is_none(), "{older} is not written again");
         }
+        assert!(
+            !std::fs::read_to_string(&path)
+                .expect("read")
+                .contains("token\""),
+            "the token moved to the credential store"
+        );
         assert_eq!(Settings::load(&path).expect("load"), loaded);
     }
 

@@ -1,7 +1,73 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The server address a player types, turned into the launcher API base URL.
+//! The server the launcher uses, turned into the launcher API base URL. Players never type or
+//! see it: it is [`BUILT_IN_SERVER`], unless a developer override is set ([`configured_server`]).
+
+use std::path::Path;
 
 use nw_protocol::launcher_api::is_forbidden_host;
+
+/// The project's own domain. The launcher reads news only from it (and its subdomains).
+pub const PROJECT_DOMAIN: &str = "projectundying.com";
+/// The public Project Undying server (its API is `https://login.<this>`). Under
+/// [`PROJECT_DOMAIN`].
+pub const BUILT_IN_SERVER: &str = "central.projectundying.com";
+
+/// Whether `host` is [`PROJECT_DOMAIN`] or one of its subdomains.
+pub fn is_project_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == PROJECT_DOMAIN
+        || host
+            .strip_suffix(PROJECT_DOMAIN)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+/// Developer override: an environment variable naming another server (a test server).
+pub const SERVER_OVERRIDE_ENV: &str = "UNDYING_SERVER";
+/// Developer override file in the settings folder; never created by the launcher. Its first
+/// non-empty line names the server.
+pub const SERVER_OVERRIDE_FILE: &str = "dev-server.txt";
+
+/// The server to use: the override variable, else the override file in `settings_dir`, else
+/// [`BUILT_IN_SERVER`]. An override that is not a valid address under [`PROJECT_DOMAIN`] is
+/// ignored.
+pub fn configured_server(lookup: impl Fn(&str) -> Option<String>, settings_dir: &Path) -> String {
+    let from_file = || {
+        std::fs::read_to_string(settings_dir.join(SERVER_OVERRIDE_FILE))
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned)
+            })
+    };
+    lookup(SERVER_OVERRIDE_ENV)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| usable_override(value))
+        .or_else(|| from_file().filter(|value| usable_override(value)))
+        .unwrap_or_else(|| BUILT_IN_SERVER.to_owned())
+}
+
+/// Debug builds only: a local stub server for trying the screens, as
+/// `http://127.0.0.1:<port>`. Compiled out of release builds.
+#[cfg(debug_assertions)]
+pub const DEV_API_BASE_ENV: &str = "UNDYING_DEV_API_BASE";
+
+/// The launcher API base URL of `server` ([`api_base_url`]); debug builds take
+/// [`DEV_API_BASE_ENV`] first when it names a loopback `http` address.
+pub fn launcher_base_url(server: &str) -> Result<String, ServerAddressError> {
+    #[cfg(debug_assertions)]
+    if let Ok(base) = std::env::var(DEV_API_BASE_ENV)
+        && base.starts_with("http://127.0.0.1:")
+    {
+        return Ok(base.trim_end_matches('/').to_owned());
+    }
+    api_base_url(server)
+}
+
+/// An override must be a valid address under [`PROJECT_DOMAIN`].
+fn usable_override(value: &str) -> bool {
+    api_base_url(value).is_ok_and(|base| is_project_host(api_host_name(&base)))
+}
 
 /// Host label of the launcher API: `login.<domain>`.
 pub const LOGIN_HOST_LABEL: &str = "login";
@@ -97,6 +163,48 @@ pub fn api_base_url(input: &str) -> Result<String, ServerAddressError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_hosts_are_the_domain_and_its_subdomains() {
+        assert!(is_project_host(PROJECT_DOMAIN));
+        assert!(is_project_host("Login.Central.ProjectUndying.com"));
+        assert!(!is_project_host("evilprojectundying.com"));
+        assert!(!is_project_host("projectundying.com.evil.net"));
+        let base = api_base_url(BUILT_IN_SERVER).expect("base");
+        assert!(is_project_host(api_host_name(&base)));
+    }
+
+    #[test]
+    fn the_built_in_server_is_used_unless_overridden() {
+        let dir = tempfile::tempdir().expect("dir");
+        let none = |_: &str| None;
+        assert_eq!(configured_server(none, dir.path()), BUILT_IN_SERVER);
+        assert!(api_base_url(BUILT_IN_SERVER).is_ok());
+        let env = |name: &str| {
+            (name == SERVER_OVERRIDE_ENV).then(|| " test.projectundying.com ".to_owned())
+        };
+        assert_eq!(
+            configured_server(env, dir.path()),
+            "test.projectundying.com"
+        );
+        let bad_env = |_: &str| Some("not a server".to_owned());
+        let other_domain = |_: &str| Some("example.org".to_owned());
+        assert_eq!(configured_server(other_domain, dir.path()), BUILT_IN_SERVER);
+        assert_eq!(configured_server(bad_env, dir.path()), BUILT_IN_SERVER);
+        std::fs::write(
+            dir.path().join(SERVER_OVERRIDE_FILE),
+            "\n file.projectundying.com:8443\n",
+        )
+        .expect("write");
+        assert_eq!(
+            configured_server(none, dir.path()),
+            "file.projectundying.com:8443"
+        );
+        assert_eq!(
+            configured_server(env, dir.path()),
+            "test.projectundying.com"
+        );
+    }
 
     #[test]
     fn typed_forms_give_the_login_host() {

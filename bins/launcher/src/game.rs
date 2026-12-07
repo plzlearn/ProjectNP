@@ -359,9 +359,39 @@ pub fn checked_direct_launch(launch: Option<DirectLaunch>) -> Result<DirectLaunc
     Ok(launch)
 }
 
-/// The patched client copy (`scripts/patch-client.py`). The Windows launcher starts only this,
-/// never the retail `NewWorld.exe`.
-pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
+/// The patched client copy (`resources/Undying-Patch.ps1`). The Windows launcher starts only
+/// this, never the retail `NewWorld.exe`.
+pub const PATCHED_EXE_NAME: &str = "UndyingNewWorld.exe";
+/// The patched copy's name before 0.2.0 (upstream scripts and older kits still write it); still
+/// accepted, and renamed at start ([`migrate_legacy_patched_exe`]).
+pub const LEGACY_PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
+/// The patch marker name before 0.2.0, removed when the copy is renamed.
+const LEGACY_PATCH_MARKER_NAME: &str = ".blighted.shadow.patched";
+
+/// Whether `path` names a patched copy (the current or the pre-0.2.0 name).
+pub fn is_patched_exe(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name == std::ffi::OsStr::new(PATCHED_EXE_NAME)
+            || name == std::ffi::OsStr::new(LEGACY_PATCHED_EXE_NAME)
+    })
+}
+
+/// Renames a pre-0.2.0 patched copy at `game_exe` to [`PATCHED_EXE_NAME`] when no copy of
+/// that name is there yet. Returns the new path, or `None` when nothing was renamed (the game
+/// then starts the old file).
+pub fn migrate_legacy_patched_exe(game_exe: &str) -> Option<PathBuf> {
+    let old = Path::new(game_exe);
+    if old.file_name() != Some(std::ffi::OsStr::new(LEGACY_PATCHED_EXE_NAME)) || !old.is_file() {
+        return None;
+    }
+    let new = old.with_file_name(PATCHED_EXE_NAME);
+    if new.exists() || std::fs::rename(old, &new).is_err() {
+        return None;
+    }
+    // Only a cache; the next play scans again.
+    let _ = std::fs::remove_file(old.with_file_name(LEGACY_PATCH_MARKER_NAME));
+    Some(new)
+}
 
 /// A native Windows launch: the patched game executable started directly, with no `bwrap`, no
 /// Proton and no Easy Anti-Cheat. The private network view there is the launcher's loopback proxy
@@ -370,7 +400,7 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsLaunch {
-    /// The patched game executable to run (`...\Bin64\BlightedNewWorld.exe`).
+    /// The patched game executable to run (`...\Bin64\UndyingNewWorld.exe`).
     pub exe: PathBuf,
 }
 
@@ -378,13 +408,13 @@ pub struct WindowsLaunch {
 #[cfg(any(windows, test))]
 pub fn checked_windows_launch(launch: Option<WindowsLaunch>) -> Result<WindowsLaunch, GameError> {
     let launch = launch.ok_or(GameError::NoWindowsLaunch)?;
-    if launch.exe.file_name() != Some(std::ffi::OsStr::new(PATCHED_EXE_NAME)) {
+    if !is_patched_exe(&launch.exe) {
         return Err(GameError::NotPatchedExe(launch.exe));
     }
     Ok(launch)
 }
 
-/// `BlightedNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
+/// `UndyingNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
 /// the patched game runs directly without Steam's own launcher and without Easy Anti-Cheat. Steam
 /// must run with a user logged in, as on Linux.
 #[cfg(any(windows, test))]
@@ -767,7 +797,7 @@ mod tests {
     fn appimage_paths_are_removed_from_lists() {
         let variables = pairs(&[
             ("APPDIR", "/tmp/.mount_Bl1"),
-            ("APPIMAGE", "/home/a/BlightedLauncher.AppImage"),
+            ("APPIMAGE", "/home/a/UndyingLauncher.AppImage"),
             ("LD_LIBRARY_PATH", "/tmp/.mount_Bl1/usr/lib:/usr/lib"),
             ("GTK_PATH", "/tmp/.mount_Bl1/usr/lib/gtk-3.0"),
             ("XDG_DATA_DIRS", "/tmp/.mount_Bl1/usr/share:/usr/share"),
@@ -825,5 +855,31 @@ mod tests {
                     .any(|(name, value)| name == OsStr::new("GTK_PATH") && value.is_none())
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_patched_copy_is_renamed_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let old = dir.path().join(LEGACY_PATCHED_EXE_NAME);
+        std::fs::write(&old, b"patched").expect("old");
+        std::fs::write(dir.path().join(LEGACY_PATCH_MARKER_NAME), b"1").expect("marker");
+        let new = migrate_legacy_patched_exe(&old.display().to_string()).expect("renamed");
+        assert_eq!(new, dir.path().join(PATCHED_EXE_NAME));
+        assert!(new.is_file() && !old.exists());
+        assert!(!dir.path().join(LEGACY_PATCH_MARKER_NAME).exists());
+        assert!(is_patched_exe(&new) && is_patched_exe(&old));
+        assert!(!is_patched_exe(Path::new("NewWorld.exe")));
+        assert_eq!(migrate_legacy_patched_exe(&new.display().to_string()), None);
+        std::fs::write(&old, b"other").expect("old again");
+        assert_eq!(
+            migrate_legacy_patched_exe(&old.display().to_string()),
+            None,
+            "an existing new copy is kept"
+        );
     }
 }

@@ -417,7 +417,7 @@ and `proxyPort +0xC0`). Then update `CONFIG_PROXY_HOST`, `CONFIG_PROXY_HOST_SIZE
 
 The project `launcher` runs the patched exe directly under Proton. Set the paths in the Options
 section of the launcher. The launcher saves them with its other settings in
-`<user config folder>/blighted-launcher/settings.json` (`$XDG_CONFIG_HOME` or `~/.config` on
+`<user config folder>/undying-launcher/settings.json` (`$XDG_CONFIG_HOME` or `~/.config` on
 Linux, `%APPDATA%` on Windows). The Settings section shows the exact file.
 
 | Option | What it is | Linux | Windows |
@@ -507,9 +507,11 @@ the retail client.
 ### Windows live test
 
 You need a Windows PC with Steam and New World installed, and the project launcher built
-(`cargo build -p launcher --release`, which makes `BlightedLauncher.exe`).
+(`cargo build -p launcher --release`, which makes `UndyingLauncher.exe`).
 
-1. Make the patched copy with the proxy patch, then check it:
+1. The launcher makes the patched copy itself when it starts, or with "Prepare game" in Options
+   (`bins/launcher/src/prepare.rs`, see [launcher.md](launcher.md)). To make it by hand instead,
+   use the proxy patch, then check it:
 
    ```bat
    python scripts\patch-client.py "<Bin64>" --aws-proxy
@@ -519,7 +521,7 @@ You need a Windows PC with Steam and New World installed, and the project launch
    Expect `patched copy: OK`. This writes `NewWorld.exe.orig` and `BlightedNewWorld.exe`. It
    never changes `NewWorld.exe`.
 2. Start Steam and log in.
-3. Start `BlightedLauncher.exe`. In Options, make sure that Game shows `found` for
+3. Start `UndyingLauncher.exe`. In Options, make sure that Game shows `found` for
    `<Bin64>\BlightedNewWorld.exe`. If it does not, type the path or press Find paths.
 4. Log in to the community server in the launcher and press play.
 5. Pass: the game gets to character select with the remote-config layers of the server (the

@@ -1,28 +1,33 @@
 [package]
 name = "launcher"
-version = "0.1.0"
-description = "Player launcher: logs in to a community server and starts BlightedNewWorld.exe directly."
+version = "0.3.1"
+description = "Project Undying launcher: logs in to the Project Undying server and starts the patched game directly."
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
 publish.workspace = true
 
-# the file name players get: BlightedLauncher (.exe on Windows)
+# the file name players get: UndyingLauncher (.exe on Windows)
 [[bin]]
-name = "BlightedLauncher"
+name = "UndyingLauncher"
 path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
 image.workspace = true
+nw-client-patch = { path = "../../crates/nw-client-patch" }
 nw-protocol.workspace = true
 open.workspace = true
+# QR code of the authenticator set-up link, drawn locally.
+qrcode = { version = "0.14", default-features = false }
 reqwest = { workspace = true, features = ["blocking"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
+# Kept for the update code path (src/updates.rs), which is off until Project Undying has its own
+# update endpoint and signing key.
 tauri-plugin-updater.workspace = true
 thiserror.workspace = true
 # The loopback proxy (bins/launcher/src/aws_proxy.rs) needs an async runtime and TLS.
@@ -30,12 +35,16 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread", "io-util"] }
 tokio-rustls.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Launcher tokens go to Windows Credential Manager, not the settings file.
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 rfd.workspace = true
 
 [build-dependencies]
 tauri-build.workspace = true
 
 [dev-dependencies]
+# Test signing keys for client patch bundles.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 axum.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util"] }
