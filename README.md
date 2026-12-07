@@ -10,6 +10,21 @@ source of the servers that run it.
   money.
 - The licence is the same as upstream: AGPL-3.0-or-later for the servers. See [Licences](#licences).
 
+## Play
+
+1. Install New World on Steam and let it finish updating.
+2. Download the launcher from the [latest release](https://github.com/ExoticSquids/Project-Undying/releases/latest) and run it. Windows warns because the file is not code-signed: click **More info**, then **Run anyway**.
+3. Let the launcher prepare your game. It makes one extra file next to your game; your normal game is not changed.
+4. Press **Create account**, then **Play**.
+
+The launcher's source is in [bins/launcher](bins/launcher). Each release lists the SHA-256 of its files so that you can check your download:
+
+```
+Get-FileHash .\UndyingLauncher-0.3.1.exe
+```
+
+If you would rather not run our file, build the launcher yourself: `cargo build --release -p launcher` (you need Rust and the Tauri requirements for your system). Release 0.3.1 was built by hand on the owner's PC. Later releases will be built here by GitHub Actions, so that every file can be traced to the source.
+
 ## What Undying adds to BlightedEmu
 
 - Many open-world sims that share one world, with hand-over between them and layers.
