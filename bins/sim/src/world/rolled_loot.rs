@@ -35,12 +35,24 @@ impl SimWorld {
         items: Vec<(String, u32)>,
         hints: &BTreeMap<String, DropGearScore>,
     ) -> DropEntries {
+        let mob_level = mob.and_then(|mob| self.mobs.level(mob));
+        self.roll_drops_at(number, mob_level, items, hints)
+    }
+
+    /// Undying (T354): [`SimWorld::roll_drops`] of a kill of a mob of level `mob_level` (a mob
+    /// of another sim, too).
+    pub(super) fn roll_drops_at(
+        &mut self,
+        number: u64,
+        mob_level: Option<u32>,
+        items: Vec<(String, u32)>,
+        hints: &BTreeMap<String, DropGearScore>,
+    ) -> DropEntries {
         let content = Arc::clone(&self.content);
         let player_level = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
             .map(|player| content.progression.level_of(player.experience));
-        let mob_level = mob.and_then(|mob| self.mobs.level(mob));
         let plain = DropGearScore::default();
         let dice = &mut self.dice;
         let mut below = |n: u32| dice.below(n);

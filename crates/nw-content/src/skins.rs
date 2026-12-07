@@ -23,7 +23,7 @@
 //! `ItemID` the character shows there, of its gender (`m_DynastyWarriorHeavy_Chest`): store
 //! skins appear in them, so a worn skin counts over its item ([`SkinCatalog::published_look`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nw_formats::objectstream::lowercase_crc32;
 
@@ -103,6 +103,9 @@ pub struct SkinSource {
     pub armor_appearances: Vec<(String, Option<String>)>,
     /// The `ToItemID` of the `ItemSkinData` rows every character has.
     pub free_items: Vec<String>,
+    /// The `ToItemID` of the other `ItemSkinData` rows: the store, Twitch, season and event
+    /// skins, granted to all while `[shop] all_cosmetics_free` is on.
+    pub granted_items: Vec<String>,
 }
 
 impl SkinSource {
@@ -135,6 +138,13 @@ impl SkinSource {
                 .filter(|row| row.is_entitlement == 0 && filled(&row.outfit).is_none())
                 .map(|row| row.to_item_id.clone())
                 .collect(),
+            granted_items: tables
+                .item_skin_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| row.is_entitlement != 0 || filled(&row.outfit).is_some())
+                .map(|row| row.to_item_id.clone())
+                .collect(),
         }
     }
 }
@@ -148,6 +158,13 @@ pub struct SkinCatalog {
     kinds: HashMap<u32, String>,
     /// The skins every character has.
     free: Vec<u32>,
+    /// The entitlement and event skins ([`SkinSource::granted_items`]).
+    granted: HashSet<u32>,
+    /// Whether every character has the granted skins too ([`SkinCatalog::grant_all`]).
+    all_granted: bool,
+    /// Undying earn store: each sold skin and the entitlements that sell it
+    /// ([`SkinCatalog::lock`]).
+    locked: HashMap<u32, Vec<String>>,
     /// The published slot and look of each lowercase armor item id.
     armor_looks: HashMap<String, (usize, GenderedLook)>,
     /// The look of each armor skin: that of the first item that gives it.
@@ -230,7 +247,58 @@ impl SkinCatalog {
             .iter()
             .filter_map(|item_id| catalog.skin_of(item_id))
             .collect();
+        catalog.granted = source
+            .granted_items
+            .iter()
+            .filter_map(|item_id| catalog.skin_of(item_id))
+            .collect();
         catalog
+    }
+
+    /// Every character has the entitlement and event skins too (`[shop] all_cosmetics_free`,
+    /// T075). They are not added to an account's collection: a skin call for one is accepted.
+    pub fn grant_all(&mut self) {
+        self.all_granted = true;
+    }
+
+    /// Whether every character has `skin` without collecting it: one of the granted skins while
+    /// they are granted, unless the store sells it.
+    pub fn is_granted(&self, skin: u32) -> bool {
+        self.all_granted && self.granted.contains(&skin) && !self.locked.contains_key(&skin)
+    }
+
+    /// Undying earn store: the skins of `sold` (entitlement, skin item id) are owned only by an
+    /// account that holds one of their entitlements; a skin of `free` (skin item ids every
+    /// account owns) stays everyone's. Returns how many skins are locked.
+    pub fn lock<'a>(
+        &mut self,
+        sold: impl IntoIterator<Item = (&'a str, &'a str)>,
+        free: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
+        let free: HashSet<u32> = free.into_iter().filter_map(|item| self.skin_of(item)).collect();
+        for (entitlement, item) in sold {
+            if let Some(skin) = self.skin_of(item).filter(|skin| !free.contains(skin)) {
+                self.locked
+                    .entry(skin)
+                    .or_default()
+                    .push(entitlement.to_owned());
+            }
+        }
+        self.locked.len()
+    }
+
+    /// Whether an account that holds what `holds` says has `skin` without collecting it.
+    pub fn is_owned(&self, skin: u32, holds: impl Fn(&str) -> bool) -> bool {
+        self.is_granted(skin)
+            || self
+                .locked
+                .get(&skin)
+                .is_some_and(|sellers| sellers.iter().any(|entitlement| holds(entitlement)))
+    }
+
+    /// How many distinct skins [`SkinCatalog::grant_all`] grants.
+    pub fn granted_count(&self) -> usize {
+        self.granted.len()
     }
 
     /// The skin item `item_id` (any case) gives; `None` for an item without an appearance.
@@ -277,6 +345,12 @@ pub struct DyeCatalog {
     colors: HashMap<u8, bool>,
     /// The color of each lowercase dye item id (`DyeItemDefinitions`).
     items: HashMap<String, u8>,
+    /// Whether the store colors are free ([`DyeCatalog::free_store_colors`]).
+    store_colors_free: bool,
+    /// Undying earn store: store colors of dye packs every account owns.
+    free_store: HashSet<u8>,
+    /// Undying earn store: each sold store color and the dye packs that sell it.
+    sold: HashMap<u8, Vec<String>>,
 }
 
 impl DyeCatalog {
@@ -309,12 +383,64 @@ impl DyeCatalog {
                 .into_iter()
                 .map(|(item_id, color)| (item_id.to_lowercase(), color))
                 .collect(),
+            store_colors_free: false,
+            free_store: HashSet::new(),
+            sold: HashMap::new(),
         }
     }
 
-    /// Whether color `index` may be used: a known color that is no entitlement.
+    /// Undying earn store: the colors of the dye packs `free` (dye item ids) may be used by all,
+    /// those of `sold` (pack entitlement, dye item id) by an account that holds the pack.
+    /// Returns how many colors are sold.
+    pub fn lock<'a>(
+        &mut self,
+        sold: impl IntoIterator<Item = (&'a str, &'a str)>,
+        free: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
+        for item in free {
+            if let Some(color) = self.color_of(item) {
+                self.free_store.insert(color);
+            }
+        }
+        for (pack, item) in sold {
+            if let Some(color) = self.color_of(item).filter(|color| !self.free_store.contains(color)) {
+                self.sold.entry(color).or_default().push(pack.to_owned());
+            }
+        }
+        self.sold.len()
+    }
+
+    /// Whether an account that holds what `holds` says may use color `index`. A held pack's
+    /// color takes no dye item (packs are not counted down on this server).
+    pub fn may_use(&self, index: u8, holds: impl Fn(&str) -> bool) -> bool {
+        self.is_free_color(index)
+            || self
+                .sold
+                .get(&index)
+                .is_some_and(|packs| packs.iter().any(|pack| holds(pack)))
+    }
+
+    /// Whether color `index` may be used: a known color that is no entitlement, or any known
+    /// color once the store colors are free.
     pub fn is_free_color(&self, index: u8) -> bool {
-        self.colors.get(&index) == Some(&false)
+        self.colors.get(&index).is_some_and(|store| {
+            !store || self.store_colors_free || self.free_store.contains(&index)
+        })
+    }
+
+    /// Every store color may be used, and needs no dye item (`[shop] all_cosmetics_free`, T075:
+    /// every account holds every dye pack).
+    pub fn free_store_colors(&mut self) {
+        self.store_colors_free = true;
+    }
+
+    /// Whether a channel set to color `index` takes a dye item: every color but a free store
+    /// color.
+    pub fn takes_dye_item(&self, index: u8) -> bool {
+        let usable = self.store_colors_free
+            || self.free_store.contains(&index)
+            || self.sold.contains_key(&index);
+        !(usable && self.colors.get(&index) == Some(&true))
     }
 
     /// The color of dye item `item_id` (any case); `None` for an item that is no dye.
@@ -378,7 +504,62 @@ mod tests {
                 Some("Conquistador_Chest".to_owned()),
             )],
             free_items: vec!["Skin_Head_HideHelmet".to_owned(), "NoSuchItem".to_owned()],
+            granted_items: vec!["2hBowT4".to_owned()],
         })
+    }
+
+    #[test]
+    fn the_entitlement_skins_are_everyone_s_only_while_granted() {
+        let mut catalog = catalog();
+        let store_bow = lowercase_crc32("2hBowT4");
+        assert_eq!(catalog.granted_count(), 1);
+        assert!(!catalog.is_granted(store_bow), "not granted by default");
+        catalog.grant_all();
+        assert!(catalog.is_granted(store_bow));
+        assert!(
+            !catalog.is_granted(lowercase_crc32("Cloth_Shirt_T1")),
+            "an item's own look still needs collecting"
+        );
+    }
+
+    #[test]
+    fn a_sold_skin_or_color_is_owned_once_its_entitlement_is_held() {
+        let mut catalog = catalog();
+        catalog.grant_all();
+        let store_bow = lowercase_crc32("2hBowT4");
+        assert_eq!(catalog.lock([("Ent_Bow", "2hBowT4")], []), 1);
+        assert!(!catalog.is_granted(store_bow));
+        assert!(!catalog.is_owned(store_bow, |_| false));
+        assert!(catalog.is_owned(store_bow, |held| held == "Ent_Bow"));
+        let mut free = self::tests::catalog();
+        free.grant_all();
+        assert_eq!(free.lock([("Ent_Bow", "2hBowT4")], ["2hBowT4"]), 0, "also free");
+        assert!(free.is_owned(store_bow, |_| false));
+
+        const PLAIN: u8 = 4;
+        const STORE: u8 = 148;
+        const GIFT: u8 = 149;
+        let mut dyes = DyeCatalog::build(
+            [(PLAIN, false), (STORE, true), (GIFT, true)],
+            [("DyeA148".to_owned(), STORE), ("DyeA149".to_owned(), GIFT)],
+        );
+        assert_eq!(dyes.lock([("gold_dye", "DyeA148")], ["DyeA149"]), 1);
+        assert!(dyes.may_use(GIFT, |_| false) && !dyes.takes_dye_item(GIFT));
+        assert!(!dyes.may_use(STORE, |_| false));
+        assert!(dyes.may_use(STORE, |held| held == "gold_dye") && !dyes.takes_dye_item(STORE));
+        assert!(dyes.may_use(PLAIN, |_| false) && dyes.takes_dye_item(PLAIN));
+    }
+
+    #[test]
+    fn free_store_colors_need_no_dye_item() {
+        const PLAIN: u8 = 4;
+        const STORE: u8 = 148;
+        let mut dyes = DyeCatalog::build([(PLAIN, false), (STORE, true)], Vec::new());
+        assert!(!dyes.is_free_color(STORE) && dyes.takes_dye_item(STORE));
+        dyes.free_store_colors();
+        assert!(dyes.is_free_color(STORE) && !dyes.takes_dye_item(STORE));
+        assert!(dyes.is_free_color(PLAIN) && dyes.takes_dye_item(PLAIN));
+        assert!(!dyes.is_free_color(5), "an unknown color stays refused");
     }
 
     #[test]

@@ -16,7 +16,9 @@
 //! reactions and its death come from the timeline as for every creature, and a reaction's start
 //! goes back to its tree ([`MobFrame::reaction_ms`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations, ReactionPace};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
@@ -58,6 +60,11 @@ const TICKS_PER_SECOND: u64 = 30;
 const MS_PER_SECOND: u64 = 1000;
 /// How long the spawn fragment plays (retail sailor 1: first state at 16198 ms, idle at 17548).
 const SPAWN_MS: u64 = 1350;
+/// Undying (T520): how long after its spawn a mob that first comes into view still comes as a
+/// fresh spawn, playing `Spawn`; later it comes as a living mob. `Spawn` plays the azoth
+/// dissolve-in (`spawn` material override of `npc_boar_anims.adb`), a blue glow over the body.
+/// Observed: of 1,085 retail open world mob cards of `MSQ19-lv65`, 1,008 carried a state.
+const NEWBORN_MS: u64 = SPAWN_MS;
 /// How long an attack fragment plays (retail: the next full-body fragment 1.5 s after
 /// `Attack_Close_1H_Sword_01` starts).
 const ATTACK_MS: u64 = 1500;
@@ -141,6 +148,9 @@ const SIDE_ENDS: [(HitSide, &str); 3] = [
 ];
 /// The sides a hit comes from.
 const HIT_SIDES: usize = 4;
+/// Undying (mob behaviour 3): the hit power levels a creature's reaction table is read for, 0
+/// to 8 (`r_Stun`); a hit of a higher level plays the light and heavy reactions.
+const POWER_LEVELS: usize = 9;
 const SIDES: [HitSide; HIT_SIDES] = [HitSide::Front, HitSide::Back, HitSide::Left, HitSide::Right];
 
 /// Where a hit on a mob comes from, by its facing.
@@ -271,6 +281,12 @@ pub(super) enum Fragment {
     ReactLight(HitSide),
     /// It reels from a second hit, from that side.
     ReactHeavy(HitSide),
+    /// Undying (mob behaviour 3): it reels from a hit of this power level, from that side
+    /// ([`Animations::power_reactions`]).
+    React(HitSide, u8),
+    /// Undying (mob behaviour 4): it reels from a hit of this power level that its block took,
+    /// from that side ([`Animations::blocked_reactions`]).
+    Blocked(HitSide, u8),
     /// It dies.
     Death,
     /// It plays a move of its pace (an attack of a boss).
@@ -334,6 +350,13 @@ pub(super) struct Animations {
     death: FragmentEntry,
     /// The full-body reactions to a first and a second hit; `None` when it has none.
     reactions: Option<(SideReactions, SideReactions)>,
+    /// Undying (mob behaviour 3): the reactions of its reaction table to a hit of each power
+    /// level below [`POWER_LEVELS`] (`CreatureAnimation::reaction_to`); `None` for a level its
+    /// table or its files have none of.
+    power_reactions: [Option<SideReactions>; POWER_LEVELS],
+    /// Undying (mob behaviour 4): the same for a hit its block took
+    /// (`CreatureAnimation::blocked_reaction_to`).
+    blocked_reactions: [Option<SideReactions>; POWER_LEVELS],
     /// The alert when it first sees its target; `None` for a creature that has none.
     alert: Option<FragmentEntry>,
     /// The look pose that plays while it fights (its scope bit and entry); `None` for a
@@ -373,6 +396,8 @@ impl Animations {
             Fragment::Death => self.death,
             Fragment::ReactLight(side) => self.reactions?.0.of_side(side),
             Fragment::ReactHeavy(side) => self.reactions?.1.of_side(side),
+            Fragment::React(side, level) => self.power_reaction(level)?.of_side(side),
+            Fragment::Blocked(side, level) => self.blocked_reaction(level)?.of_side(side),
             Fragment::Play(played) => entry(played.fragment, played.action, played.tail),
             Fragment::Tree(played) => entry(
                 played.fragment,
@@ -439,8 +464,26 @@ impl Animations {
         match fragment {
             Fragment::ReactLight(side) => light.pace_of_side(side),
             Fragment::ReactHeavy(side) => heavy.pace_of_side(side),
+            Fragment::React(side, level) => self.power_reaction(level)?.pace_of_side(side),
+            Fragment::Blocked(side, level) => self.blocked_reaction(level)?.pace_of_side(side),
             _ => None,
         }
+    }
+
+    /// The reaction to a hit of power level `level` ([`Self::power_reactions`]).
+    fn power_reaction(&self, level: u8) -> Option<SideReactions> {
+        self.power_reactions
+            .get(usize::from(level))
+            .copied()
+            .flatten()
+    }
+
+    /// The reaction to a blocked hit of power level `level` ([`Self::blocked_reactions`]).
+    fn blocked_reaction(&self, level: u8) -> Option<SideReactions> {
+        self.blocked_reactions
+            .get(usize::from(level))
+            .copied()
+            .flatten()
     }
 
     /// The last byte of a retail entry of fragment `fragment`, when retail showed one; else
@@ -496,6 +539,30 @@ impl Animations {
             )
         });
         let death = pick(Role::Death).unwrap_or(idle);
+        // A row of the table plays through the light reaction's action, with the tail of the
+        // retail entry of the same fragment.
+        let table_reactions = |blocked: bool| -> [Option<SideReactions>; POWER_LEVELS] {
+            std::array::from_fn(|level| {
+                let (light, heavy) = reactions?;
+                let level = u32::try_from(level).ok()?;
+                let name = if blocked {
+                    creature.blocked_reaction_to(level)?
+                } else {
+                    creature.reaction_to(level)?
+                };
+                let fragment = creature.fragment(name)?;
+                let tail = [light.front, heavy.front]
+                    .into_iter()
+                    .find(|known| known.fragment == fragment)
+                    .map_or(DEFAULT_ENTRY_TAIL, |known| known.tail);
+                Some(SideReactions::of(
+                    entry(fragment, light.front.action, tail),
+                    creature,
+                ))
+            })
+        };
+        let power_reactions = table_reactions(false);
+        let blocked_reactions = table_reactions(true);
         let fights_quietly = retail.is_some_and(|retail| retail.fights_quietly);
         let look_pose = pick(Role::LookPose)
             .zip(creature.scope_bit(LOOK_POSE))
@@ -510,6 +577,8 @@ impl Animations {
             attack: pick(Role::Attack).unwrap_or(combat_idle),
             death,
             reactions,
+            power_reactions,
+            blocked_reactions,
             alert: pick(Role::Alert).filter(|_| !fights_quietly),
             look_pose,
             calm_tags: creature.tag_state(&[], &[]),
@@ -913,6 +982,19 @@ struct MobTimeline {
 }
 
 impl MobTimeline {
+    /// Undying (T520): a mob alive before `now_ms` that comes into view: its card carries a
+    /// state, its fragment is its idle, no `Spawn` and no draw.
+    fn alive(now_ms: u64, position: Position) -> Self {
+        Self {
+            id: FIRST_STATE_ID,
+            born_ms: now_ms.saturating_sub(SPAWN_MS),
+            fragment: Fragment::Idle,
+            started: true,
+            states: DRAW_STATES + 1,
+            ..Self::new(now_ms, position)
+        }
+    }
+
     /// A mob that spawns at `now_ms`: its card carries no state; its first state starts the
     /// spawn fragment ([`FIRST_STATE_DELAY_MS`]).
     fn new(now_ms: u64, position: Position) -> Self {
@@ -1091,7 +1173,7 @@ impl MobTimeline {
         &mut self,
         now_ms: u64,
         animations: &Animations,
-        (side, hit_stun): (HitSide, u32),
+        (side, hit_stun, power_level, blocked): (HitSide, u32, Option<u32>, bool),
         limiter_count: u8,
     ) -> Option<u64> {
         if now_ms.saturating_sub(self.last_hurt_ms) >= REACTION_LIMIT_MS {
@@ -1106,10 +1188,21 @@ impl MobTimeline {
         self.reactions_in_chain = chained.saturating_add(1);
         self.reacted = true;
         let heavy = chained > 0;
-        let fragment = if heavy {
-            Fragment::ReactHeavy(side)
-        } else {
-            Fragment::ReactLight(side)
+        // Undying (mob behaviour 3): its reaction table's row of the hit's power level, as
+        // retail; the chain rule only without one. Undying (mob behaviour 4): a hit its block
+        // took reads the table as blocked (its `r_B*` rows).
+        let level = power_level.and_then(|level| u8::try_from(level).ok());
+        let fragment = match level
+            .filter(|level| blocked && animations.blocked_reaction(*level).is_some())
+            .map(|level| Fragment::Blocked(side, level))
+            .or_else(|| {
+                level
+                    .filter(|level| animations.power_reaction(*level).is_some())
+                    .map(|level| Fragment::React(side, level))
+            }) {
+            Some(fragment) => fragment,
+            None if heavy => Fragment::ReactHeavy(side),
+            None => Fragment::ReactLight(side),
         };
         if chained >= limiter_count {
             self.reactions_in_chain = 0;
@@ -1335,22 +1428,74 @@ fn distance(a: Position, b: Position) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
 }
 
+/// Undying (loop3): one mob's timeline out of [`MobTimelines`] for a frame
+/// ([`MobTimelines::take`]).
+#[derive(Debug)]
+pub(super) struct TimelineSlot {
+    timeline: MobTimeline,
+    attacked: bool,
+    played: Option<(MoveFragment, u64)>,
+    hurt: Option<(Position, u8, u32, Option<u32>, bool)>,
+    /// The length of the reaction this frame started.
+    reaction_ms: Option<u64>,
+}
+
+impl TimelineSlot {
+    /// The frame of the mob in `pose` at server time `now_ms` ([`MobTimelines::advance`]).
+    pub(super) fn advance(
+        &mut self,
+        now_ms: u64,
+        pose: &MobPose,
+        animations: Option<&Animations>,
+    ) -> MobFrame {
+        let timeline = &mut self.timeline;
+        if self.attacked {
+            timeline.attack_until_ms = now_ms + ATTACK_MS;
+        }
+        if let Some((fragment, length_ms)) = self.played.take() {
+            timeline.play = Some((fragment, now_ms + length_ms));
+        }
+        let facing = pose.tree.and_then(|tree| tree.facing).or(timeline.yaw);
+        if let Some((from, limiter_count, hit_stun, power_level, blocked)) = self.hurt.take()
+            && let Some(reeling) = animations.filter(|animations| animations.reactions.is_some())
+            && !pose.dead
+            && let Some(length_ms) = timeline.hurt(
+                now_ms,
+                reeling,
+                (
+                    HitSide::of(timeline.position, facing, from),
+                    hit_stun,
+                    power_level,
+                    blocked,
+                ),
+                limiter_count,
+            )
+        {
+            self.reaction_ms = Some(length_ms);
+        }
+        timeline.advance(now_ms, pose, animations)
+    }
+}
+
 /// The timelines of the mobs a sim shows.
 #[derive(Debug, Clone, Default)]
 pub(super) struct MobTimelines {
-    by_mob: HashMap<u64, MobTimeline>,
+    /// Undying (loop3): the fast hash, as every map here (looked up by entity, never iterated).
+    by_mob: FxHashMap<u64, MobTimeline>,
     /// Mobs that swung since the last frame.
-    attacked: HashSet<u64>,
+    attacked: FxHashSet<u64>,
     /// Mobs that a player hit since the last frame, where the player stood, the mob's limiter
     /// count ([`limiter_chain_count`]) and the hit's stun in frames
     /// ([`Animations::reaction_timing`]).
-    hurt: HashMap<u64, (Position, u8, u32)>,
+    hurt: FxHashMap<u64, (Position, u8, u32, Option<u32>, bool)>,
     /// Mobs that started a move since the last frame: its fragment and length.
-    played: HashMap<u64, (MoveFragment, u64)>,
+    played: FxHashMap<u64, (MoveFragment, u64)>,
     /// When each mob last started a reaction (server ms).
-    reeled_ms: HashMap<u64, u64>,
+    reeled_ms: FxHashMap<u64, u64>,
     /// The reactions that started in the last frames and their lengths, until taken.
-    reactions: HashMap<u64, u64>,
+    reactions: FxHashMap<u64, u64>,
+    /// Undying (T520): mobs that spawned in the last [`NEWBORN_MS`], and when (server ms).
+    born_ms: FxHashMap<u64, u64>,
 }
 
 impl MobTimelines {
@@ -1366,9 +1511,27 @@ impl MobTimelines {
 
     /// A player at `from` hit mob `mob`, whose reaction limiter starts at `limiter_count`
     /// ([`limiter_chain_count`]), with a hit that stuns a creature `hit_stun` frames
-    /// ([`Animations::reaction_timing`]).
+    /// ([`Animations::reaction_timing`]); no power level: the light and heavy reactions.
+    #[cfg(test)]
     pub(super) fn hurt(&mut self, mob: u64, from: Position, limiter_count: u8, hit_stun: u32) {
-        self.hurt.insert(mob, (from, limiter_count, hit_stun));
+        self.hurt
+            .insert(mob, (from, limiter_count, hit_stun, None, false));
+    }
+
+    /// Undying (mob behaviour 3): [`Self::hurt`] by a hit of power level `power_level`
+    /// (`AttackRow::creature_power_level`), which picks the reaction of the mob's table; a hit
+    /// the mob's block took when `blocked` (Undying, mob behaviour 4).
+    pub(super) fn hurt_with_power(
+        &mut self,
+        mob: u64,
+        from: Position,
+        limiter_count: u8,
+        (hit_stun, power_level, blocked): (u32, u32, bool),
+    ) {
+        self.hurt.insert(
+            mob,
+            (from, limiter_count, hit_stun, Some(power_level), blocked),
+        );
     }
 
     /// The frame of mob `mob` in `pose` at server time `now_ms` (ms since 2000-01-01); its first
@@ -1380,31 +1543,73 @@ impl MobTimelines {
         pose: &MobPose,
         animations: Option<&Animations>,
     ) -> MobFrame {
+        let mut slot = self.take(mob, now_ms, pose.position);
+        let frame = slot.advance(now_ms, pose, animations);
+        self.put(mob, slot, now_ms);
+        frame
+    }
+
+    /// Undying (loop3): mob `mob`'s timeline (a new one at `position`) and what came for it since
+    /// the last frame, out of the maps, for [`TimelineSlot::advance`] on another thread; then
+    /// [`Self::put`]. The three are [`Self::advance`].
+    pub(super) fn take(&mut self, mob: u64, now_ms: u64, position: Position) -> TimelineSlot {
         let timeline = self
             .by_mob
-            .entry(mob)
-            .or_insert_with(|| MobTimeline::new(now_ms, pose.position));
-        if self.attacked.remove(&mob) {
-            timeline.attack_until_ms = now_ms + ATTACK_MS;
+            .remove(&mob)
+            .unwrap_or_else(|| MobTimeline::new(now_ms, position));
+        self.slot(mob, timeline)
+    }
+
+    /// Undying (T520): [`Self::take`] for a mob in view: a new timeline is a fresh spawn's for
+    /// a personal mob (`owned`) or one that spawned in the last [`NEWBORN_MS`]
+    /// ([`Self::born`]), else a living mob's ([`MobTimeline::alive`]).
+    pub(super) fn take_in_view(
+        &mut self,
+        mob: u64,
+        now_ms: u64,
+        position: Position,
+        owned: bool,
+    ) -> TimelineSlot {
+        let timeline = self.by_mob.remove(&mob).unwrap_or_else(|| {
+            let newborn = self
+                .born_ms
+                .remove(&mob)
+                .is_some_and(|at| now_ms.saturating_sub(at) <= NEWBORN_MS);
+            if owned || newborn {
+                MobTimeline::new(now_ms, position)
+            } else {
+                MobTimeline::alive(now_ms, position)
+            }
+        });
+        self.slot(mob, timeline)
+    }
+
+    /// Undying (T520): `mobs` spawned at `now_ms`; births older than [`NEWBORN_MS`] go.
+    pub(super) fn born(&mut self, mobs: impl IntoIterator<Item = u64>, now_ms: u64) {
+        self.born_ms
+            .retain(|_, at| now_ms.saturating_sub(*at) <= NEWBORN_MS);
+        for mob in mobs {
+            self.born_ms.insert(mob, now_ms);
         }
-        if let Some((fragment, length_ms)) = self.played.remove(&mob) {
-            timeline.play = Some((fragment, now_ms + length_ms));
+    }
+
+    fn slot(&mut self, mob: u64, timeline: MobTimeline) -> TimelineSlot {
+        TimelineSlot {
+            timeline,
+            attacked: self.attacked.remove(&mob),
+            played: self.played.remove(&mob),
+            hurt: self.hurt.remove(&mob),
+            reaction_ms: None,
         }
-        let facing = pose.tree.and_then(|tree| tree.facing).or(timeline.yaw);
-        if let Some((from, limiter_count, hit_stun)) = self.hurt.remove(&mob)
-            && let Some(reeling) = animations.filter(|animations| animations.reactions.is_some())
-            && !pose.dead
-            && let Some(length_ms) = timeline.hurt(
-                now_ms,
-                reeling,
-                (HitSide::of(timeline.position, facing, from), hit_stun),
-                limiter_count,
-            )
-        {
+    }
+
+    /// Undying (loop3): puts back the slot of mob `mob` advanced at `now_ms`.
+    pub(super) fn put(&mut self, mob: u64, slot: TimelineSlot, now_ms: u64) {
+        self.by_mob.insert(mob, slot.timeline);
+        if let Some(length_ms) = slot.reaction_ms {
             self.reeled_ms.insert(mob, now_ms);
             self.reactions.insert(mob, length_ms);
         }
-        timeline.advance(now_ms, pose, animations)
     }
 
     /// The length of the hit reaction mob `mob` started in its last frame, when one started (a
@@ -1423,7 +1628,7 @@ impl MobTimelines {
     }
 
     /// Forgets the mobs not in `shown`.
-    pub(super) fn keep_only(&mut self, shown: &HashSet<u64>) {
+    pub(super) fn keep_only(&mut self, shown: &FxHashSet<u64>) {
         self.by_mob.retain(|mob, _| shown.contains(mob));
         self.attacked.retain(|mob| shown.contains(mob));
         self.hurt.retain(|mob, _| shown.contains(mob));
@@ -1554,9 +1759,100 @@ mod tests {
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
             weapon_animation_database: None,
+            reactions: Vec::new(),
+            blocked_reactions: Vec::new(),
         };
         let table = CreatureAnimations::of_rows(vec![row]).expect("table");
         Animations::of(&ASSET, table.get(&ASSET).expect("row")).expect("animations")
+    }
+
+    /// Undying (mob behaviour 3): a hit plays its creature's reaction table row of the hit's
+    /// power level (Observed: wolf_black `r_R2_F` for levels 0 to 2,
+    /// `r_R3_F` for 3; retail rows `0:r_R2_F 1:r_R2_F 2:r_R2_F 3:r_R3_F *:r_R3_F`); a level
+    /// the table has no row of keeps the light and heavy reactions. Undying (mob behaviour 4):
+    /// a hit its block took plays the table's blocked row of the level (Observed: power level 0
+    /// and 1 hits `r_B1_F` 188 of 216, level 2 `r_B2_F` 33 of 48 that did not break the guard;
+    /// retail rows `0:r_B1_F 1:r_B1_F 2:r_B2_F *:r_B3_F`).
+    #[test]
+    fn a_hit_plays_the_reaction_of_its_power_level() {
+        const ASSET: [u8; ASSET_ID_LEN] = [9; ASSET_ID_LEN];
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        let row = nw_content::creature_animations::CreatureRow {
+            asset: "09".repeat(ASSET_ID_LEN),
+            slice: "slices/characters/test_wolf.dynamicslice".to_owned(),
+            fragments: names(&[
+                "Spawn", "Idle", "Combat_Idle", "Move", "r_Death", "r_R2_F", "r_R2_B", "r_R3_F",
+                "r_R4_F", "r_B1_F", "r_B2_F",
+            ]),
+            scopes: names(&["FullBody"]),
+            actions: names(&["Spawn", "Idle_No_Task", "Combat_Idle", "Move", "Death", "Reaction"]),
+            tags: std::collections::BTreeMap::new(),
+            default_tags: Vec::new(),
+            fragment_ticks: std::collections::BTreeMap::new(),
+            reaction_paces: std::collections::BTreeMap::new(),
+            collider_radius_mm: None,
+            skinnable: false,
+            skin_gatherable: None,
+            spawned_vitals: Vec::new(),
+            weapon_animation_database: None,
+            reactions: vec![
+                (Some(0), "r_R2_F".to_owned()),
+                (Some(1), "r_R2_F".to_owned()),
+                (Some(2), "r_R2_F".to_owned()),
+                (Some(3), "r_R3_F".to_owned()),
+                (Some(4), "r_R4_F".to_owned()),
+                (None, "r_R3_F".to_owned()),
+            ],
+            blocked_reactions: vec![
+                (Some(0), "r_B1_F".to_owned()),
+                (Some(1), "r_B1_F".to_owned()),
+                (Some(2), "r_B2_F".to_owned()),
+                (None, "r_B3_F".to_owned()),
+            ],
+        };
+        let table = CreatureAnimations::of_rows(vec![row]).expect("table");
+        let creature = table.get(&ASSET).expect("row");
+        let wolf = Animations::of(&ASSET, creature).expect("animations");
+        let fighting = pose(1.0, true);
+        let mut timelines = MobTimelines::default();
+        timelines.advance(MOB, START, &fighting, Some(&wolf));
+        let mut now = START + SPAWN_MS;
+        let mut hit = |level: Option<u32>, blocked: bool| {
+            match level {
+                Some(level) => timelines.hurt_with_power(
+                    MOB,
+                    at(0.0),
+                    OTHER_LIMITER_CHAIN_COUNT,
+                    (NO_STUN, level, blocked),
+                ),
+                None => timelines.hurt(MOB, at(0.0), OTHER_LIMITER_CHAIN_COUNT, NO_STUN),
+            }
+            timelines.advance(MOB, now, &fighting, Some(&wolf));
+            now += REACTION_LIMIT_MS + TICK_MS;
+            let (fragment, _) = timelines.by_mob[&MOB].reaction.expect("a reaction");
+            let played = wolf.entry(fragment).expect("an entry").fragment;
+            let name = &creature.fragments()[usize::from(played) - 1];
+            name.clone()
+        };
+        let mut played = |level: Option<u32>| hit(level, false);
+        assert_eq!(played(Some(0)), "r_R2_F");
+        assert_eq!(played(Some(3)), "r_R3_F", "a level 3 hit");
+        assert_eq!(played(Some(1)), "r_R2_F");
+        assert_eq!(played(Some(4)), "r_R4_F");
+        assert_eq!(played(Some(8)), "r_R3_F", "the table's every-level row");
+        assert_eq!(
+            played(Some(20)),
+            "r_R2_F",
+            "past the levels read: the chain's first, light reaction"
+        );
+        let mut blocked = |level: u32| hit(Some(level), true);
+        assert_eq!(blocked(0), "r_B1_F");
+        assert_eq!(blocked(2), "r_B2_F");
+        assert_eq!(
+            blocked(3),
+            "r_R3_F",
+            "a blocked row the files have no fragment of: the unblocked row"
+        );
     }
 
     /// The tag state that starts with `bytes`.
@@ -1907,6 +2203,52 @@ mod tests {
             frame.animation.and_then(|animation| animation.look_pose),
             None
         );
+    }
+
+    /// Undying (T520): the frame of mob `MOB` coming into view at `at`, through
+    /// [`MobTimelines::take_in_view`].
+    fn in_view(timelines: &mut MobTimelines, at: u64, owned: bool, sailor: &Animations) -> MobFrame {
+        let mut slot = timelines.take_in_view(MOB, at, pose(1.0, false).position, owned);
+        let frame = slot.advance(at, &pose(1.0, false), Some(sailor));
+        timelines.put(MOB, slot, at);
+        frame
+    }
+
+    #[test]
+    fn a_living_mob_that_comes_into_view_carries_a_state_and_plays_no_spawn() {
+        let sailor = sailor();
+        let mut timelines = MobTimelines::default();
+        let card = in_view(&mut timelines, START, false, &sailor);
+        assert!(!card.fresh, "retail: 1,008 of 1,085 open world cards carried a state");
+        assert_ne!(card.stamp.id, CARD_STATE_ID);
+        let animation = card.animation.expect("its fragment goes with the card");
+        assert_ne!(animation.entry.fragment, sailor.spawn.fragment, "no azoth spawn glow");
+        assert!(!card.drawing);
+        let later = in_view(&mut timelines, START + IDLE_STATE_MS, false, &sailor);
+        assert_ne!(
+            later.animation.map(|animation| animation.entry.fragment),
+            Some(sailor.spawn.fragment)
+        );
+    }
+
+    #[test]
+    fn a_mob_that_just_spawned_or_a_personal_one_comes_fresh() {
+        let sailor = sailor();
+        let mut timelines = MobTimelines::default();
+        timelines.born([MOB], START);
+        assert!(in_view(&mut timelines, START + TICK_MS, false, &sailor).fresh);
+        let mut late = MobTimelines::default();
+        late.born([MOB], START);
+        assert!(
+            !in_view(&mut late, START + NEWBORN_MS + 1, false, &sailor).fresh,
+            "its spawn fragment would have ended"
+        );
+        let mut personal = MobTimelines::default();
+        assert!(in_view(&mut personal, START, true, &sailor).fresh);
+        let mut old = MobTimelines::default();
+        old.born([MOB], START);
+        old.born([], START + NEWBORN_MS + 1);
+        assert!(old.born_ms.is_empty(), "old births go");
     }
 
     #[test]
@@ -2274,7 +2616,7 @@ mod tests {
             .step
             .expect("due");
         assert_eq!(after.scope, None, "then only the clock");
-        timelines.keep_only(&HashSet::new());
+        timelines.keep_only(&FxHashSet::default());
         let again = timelines.advance(MOB, later, &idle, None);
         assert_eq!(
             (again.stamp.id, again.fresh),

@@ -1230,7 +1230,8 @@ const NO_COMPANY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 /// The board word of a bot in no company.
 const IN_NO_COMPANY: &str = "none";
 
-/// The step that asks for the bot's own company (5492) and notes it under `key`: its id, or
+/// The step that asks for the bot's own company (5492, as the retail client does) and notes it
+/// under `key` from its own company state (3147; retail answered no 5492, 28 of 28): its id, or
 /// [`IN_NO_COMPANY`] when `note_none` (else nothing for no company). A bot of an earlier run is
 /// still in the company it made or joined then (runs9 2026-11-30: each war and invasion check
 /// of the same accounts stopped at its new company, which a player in a company does not make),
@@ -1248,7 +1249,7 @@ fn own_company_step(board: &Arc<SystemsBoard>, key: &'static str, note_none: boo
         })],
         Proof::Check(
             Box::new(move |sight| {
-                let guild = company_answer(sight.messages)?;
+                let guild = sight.world.own_company()?;
                 if guild != NO_COMPANY {
                     board.post(key, HEXLOWER.encode(&guild));
                 } else if note_none {
@@ -1256,7 +1257,7 @@ fn own_company_step(board: &Arc<SystemsBoard>, key: &'static str, note_none: boo
                 }
                 Some(Ok(()))
             }),
-            "the own company's id (5429)".to_owned(),
+            "the own company's id (3147)".to_owned(),
         ),
         STEP_WAIT,
     )

@@ -138,6 +138,34 @@ pub(crate) mod tests {
         Uuid::parse_str(COMMITTED_WORLD).expect("uuid")
     }
 
+    /// Undying (T390): daggers are a player weapon of this client build (`1hDaggerT2` to `T5`,
+    /// stance `1H_Melee,Dagger`, `DaggerAbilityTable`, `Dagger_Primary` and `Dagger_Heavy`), but
+    /// retail's CognitoId layer disables the `Dagger` item class, so no one could wear one
+    /// (`!gearup` left `1hDaggerT2` in the bag, run 1203-132639). Our world layer, merged last,
+    /// lifts that ban; the retail layer stays as captured.
+    #[test]
+    fn the_world_layer_lets_daggers_be_worn() {
+        let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let config = load_gameplay(&committed_edge_config(&folder, &AS_COMMITTED), world())
+            .expect("gameplay");
+        assert!(
+            config.disabled_item_classes.is_empty(),
+            "{:?}",
+            config.disabled_item_classes
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let retail = std::fs::read_to_string(
+            root.join("config/remote-config/publicGameplay-CognitoId.json"),
+        )
+        .expect("retail layer");
+        assert!(
+            retail.contains("\"Dagger\""),
+            "the retail layer stays as captured"
+        );
+        std::fs::remove_dir_all(&folder).expect("removed");
+    }
+
     #[test]
     fn the_committed_sets_give_normal_experience_and_the_retail_gameplay_values() {
         let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
@@ -151,17 +179,50 @@ pub(crate) mod tests {
                 "{id}"
             );
         }
-        assert_eq!(config.disabled_item_classes, ["Dagger"]);
+        assert!(
+            config.disabled_item_classes.is_empty(),
+            "our world layer lifts the dagger ban"
+        );
         assert_eq!(config.wallet_cap, Some(1_000_000_000));
         assert_eq!(config.paid_loadouts, Some(27));
         assert_eq!(config.territory_entry_requirement, Some(false));
         assert_eq!(config.house_level_reqs, [15, 35, 55, 55, 55]);
         assert_eq!(config.transmog_own_all, Some(true));
-        assert_eq!(config.datatable_overrides.len(), 12);
+        // 12 retail lines, then the season screen: the name and 101 track levels.
+        assert_eq!(config.datatable_overrides.len(), 12 + 1 + 101);
         assert_eq!(config.schedule_overrides.len(), 13);
         assert_eq!(config.red_button.traffic_mitigation_disabled, Some(false));
         assert_eq!(config.twitch_system, Some(false));
         assert_eq!(config.game_modes.matchmaking_modes.len(), 6);
+        std::fs::remove_dir_all(&folder).expect("removed");
+    }
+
+    /// Season screen (2026-12-06): every committed override line applies to the real tables
+    /// (a line that does not stops the sim at its start), and the season pass track is empty.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_committed_overrides_apply_to_the_real_tables_and_empty_the_track() {
+        let folder = std::env::temp_dir().join(format!("sim-gameplay-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let config = load_gameplay(&committed_edge_config(&folder, &AS_COMMITTED), world())
+            .expect("gameplay");
+        let mut bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let before = nw_content::seasons::SeasonCatalog::from_tables(&bundle.tables);
+        assert!(before.rewards.iter().any(|reward| reward.level.is_some()));
+        nw_content::datatable_overrides::apply(&mut bundle.tables, &config.datatable_overrides)
+            .expect("every line applies");
+        let after = nw_content::seasons::SeasonCatalog::from_tables(&bundle.tables);
+        assert_eq!(after.season, "Season10");
+        assert!(after.rewards.iter().all(|reward| reward.level.is_none()));
+        let season = bundle
+            .tables
+            .seasons_rewards_season_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .find(|row| row.season_id == "Season10")
+            .expect("season 10");
+        assert_eq!(season.name, "Seasonal Rewards");
         std::fs::remove_dir_all(&folder).expect("removed");
     }
 

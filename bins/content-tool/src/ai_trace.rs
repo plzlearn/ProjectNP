@@ -276,9 +276,9 @@ pub struct TraceStats {
 
 /// One group of a payload: its interest and the members that were read.
 #[derive(Debug, Clone, PartialEq)]
-struct ReadGroup {
-    interest: u16,
-    members: Vec<BundleMember>,
+pub(crate) struct ReadGroup {
+    pub(crate) interest: u16,
+    pub(crate) members: Vec<BundleMember>,
 }
 
 /// A group whose members go on at a payload offset: its interest and the members still unread.
@@ -304,7 +304,7 @@ struct Pass {
 /// The groups of `payload`. The walk starts at the payload start; a member whose class
 /// `nw-messages` cannot read is passed with [`extra_members::read_body`]; when that fails too,
 /// the walk looks for the next group one byte at a time ([`resync_pass`]).
-fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
+pub(crate) fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
     let mut groups = Vec::new();
     let mut at = 0;
     let mut open = None;
@@ -335,6 +335,78 @@ fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
         };
         match pass_extra_member(payload, at) {
             Some(next) => {
+                at = next;
+                group.left -= 1;
+                open = (group.left > 0).then_some(group);
+            }
+            None => {
+                stats.resyncs += 1;
+                (at, open, in_chain) = (at + 1, None, false);
+            }
+        }
+    }
+    groups
+}
+
+/// Undying (dng-amrine): [`payload_groups`] that keeps each member read by
+/// [`extra_members`] as a recorded state (its class and body bytes) in its group.
+pub(crate) fn payload_groups_keeping(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
+    let mut groups: Vec<ReadGroup> = Vec::new();
+    let mut at = 0;
+    let mut open: Option<OpenGroup> = None;
+    let mut in_chain = true;
+    while at < payload.len() {
+        let pass = if in_chain {
+            pass(payload, at, open)
+        } else {
+            resync_pass(payload, at)
+        };
+        let Some(pass) = pass.filter(|pass| pass.end > at || pass.open.is_some()) else {
+            if in_chain {
+                stats.resyncs += 1;
+            }
+            (at, open, in_chain) = (at + 1, None, false);
+            continue;
+        };
+        let continued = open.map(|group| group.interest);
+        for (index, group) in pass.groups.into_iter().enumerate() {
+            match groups.last_mut() {
+                Some(last) if index == 0 && continued == Some(group.interest) && last.interest == group.interest => {
+                    last.members.extend(group.members);
+                }
+                _ => groups.push(group),
+            }
+        }
+        at = pass.end;
+        open = pass.open;
+        in_chain = true;
+        let Some(mut group) = open else {
+            if at < payload.len() {
+                stats.resyncs += 1;
+                (at, in_chain) = (at + 1, false);
+            }
+            continue;
+        };
+        let mut reader = Reader::new(&payload[at..]);
+        let read = extra_members::read_member_header(&mut reader).and_then(|(component, class)| {
+            let start = payload.len() - reader.remaining();
+            extra_members::read_body(class, &mut reader)?;
+            let end = payload.len() - reader.remaining();
+            Some((component, class, payload[start..end].to_vec(), end))
+        });
+        match read {
+            Some((component, class, body, next)) => {
+                let member = BundleMember {
+                    component,
+                    state: MemberState::Recorded { class, body },
+                };
+                match groups.last_mut() {
+                    Some(last) if last.interest == group.interest => last.members.push(member),
+                    _ => groups.push(ReadGroup {
+                        interest: group.interest,
+                        members: vec![member],
+                    }),
+                }
                 at = next;
                 group.left -= 1;
                 open = (group.left > 0).then_some(group);
@@ -468,7 +540,7 @@ fn is_boundary(payload: &[u8], at: usize) -> bool {
 /// The yaw of a `rotation` quat in smallest-three form: a tag with the index of the derived part
 /// in bits 5 and 6, its sign in bit 0 and a zero flag per part in bits 1 to 4, then one byte per
 /// other part that is not zero.
-fn quat_yaw(bytes: &[u8]) -> Option<f32> {
+pub(crate) fn quat_yaw(bytes: &[u8]) -> Option<f32> {
     let (&tag, mut rest) = bytes.split_first()?;
     let derived = usize::from(tag >> QUAT_DERIVED_SHIFT & QUAT_DERIVED_MASK);
     let mut parts = [0.0_f32; QUAT_PARTS];
@@ -1024,6 +1096,8 @@ mod tests {
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
             weapon_animation_database: None,
+            reactions: Vec::new(),
+            blocked_reactions: Vec::new(),
         }]
     }
 

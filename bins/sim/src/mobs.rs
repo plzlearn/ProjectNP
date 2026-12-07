@@ -29,6 +29,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicU64};
+use std::time::{Duration, Instant};
 
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
@@ -66,6 +68,16 @@ const AWAY_FROM_HOME_M: f32 = 10.0;
 /// player online; live 2026-11-27: a mob in `ResetToHome` for 5 hours). What retail does with a
 /// mob that cannot walk home is Unknown; no player is near to see it.
 const STRANDED_MS: u64 = 120_000;
+/// Undying (T152): a mob whose reset (`ResetAI`, it walks home and takes no hit) lasts this long
+/// is made anew at its spawn, also with a player near, ms (our engineering limit, as
+/// [`STRANDED_MS`]: a walk home from the farthest leash takes less). The tracker's report: five
+/// mobs looped in their reset for 30 minutes beside a bot; live 2026-11-27 one stood in
+/// `ResetToHome` for 5 hours.
+const RESET_LOOP_MS: u64 = 120_000;
+/// Undying (T152): a mob that lands more than this under or over its spawn height logs it, m:
+/// the vertical threshold of the trees' `ResetToHome` (`Spawn_Pos GreaterThan 1.0` with a 2 m
+/// `VerticalThreshold`), beyond which a home of the spawn height was never reached.
+const HOME_GAP_LOG_M: f32 = 2.0;
 /// A player scans for mobs to wake again after moving this far (about 2 s of running); far less
 /// than the wake radius, so a mob wakes before the player can reach it.
 pub const WAKE_RESCAN_M: f32 = 10.0;
@@ -87,7 +99,152 @@ const NO_SPAWN_CATEGORY: u32 = 0;
 /// costs about as much to start as a few hundred mind steps on flat ground, but on the level's
 /// floors a step that checks its walk lines costs far more; live hunt 2026-10-31: about 1,000
 /// awake mobs ran on one thread at 512, with a mob tick of 33 to 100 ms).
-pub const MIN_MOBS_PER_THREAD: usize = 128;
+/// Undying (tail1): 32, not 128: live 2026-12-05, 214 awake mobs ran on the loop thread alone
+/// with mob ticks of 30 to 250 ms. `UNDYING_MIN_MOBS_PER_THREAD` overrides it.
+pub const MIN_MOBS_PER_THREAD: usize = 32;
+
+/// Undying (tail1): [`MIN_MOBS_PER_THREAD`] or its override from the environment.
+fn min_mobs_per_thread() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("UNDYING_MIN_MOBS_PER_THREAD")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&value: &usize| value > 0)
+            .unwrap_or(MIN_MOBS_PER_THREAD)
+    })
+}
+
+/// Undying (tail1): each tick thread's budget for judging walk map cells (our engineering limit;
+/// `UNDYING_JUDGE_BUDGET_US`, 0 for none). The rest go to the map's judge thread.
+const JUDGE_BUDGET_US: u64 = 2_000;
+
+/// Undying (tail1): [`JUDGE_BUDGET_US`] or its override from the environment.
+fn judge_budget() -> Option<Duration> {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let micros = *BUDGET.get_or_init(|| {
+        std::env::var("UNDYING_JUDGE_BUDGET_US")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(JUDGE_BUDGET_US)
+    });
+    (micros > 0).then(|| Duration::from_micros(micros))
+}
+
+/// Undying (mob cost): metric: wall time of each part of [`Mobs::tick`], by `part`, in
+/// microseconds.
+pub const METRIC_MOB_TICK_PART_MICROS: &str = "sim_mob_tick_part_microseconds_total";
+/// Undying (mob cost): metric: the CPU time of the minds' steps summed over the tick threads.
+pub const METRIC_MOB_THINK_CPU_MICROS: &str = "sim_mob_think_cpu_microseconds_total";
+/// Undying (mob cost): metric: the tree minds stepped (each awake tree mob, each tick).
+pub const METRIC_MOB_THINKS: &str = "sim_mob_thinks_total";
+/// Undying (mob cost): metric: the awake mobs at the last tick.
+pub const METRIC_MOBS_AWAKE: &str = "sim_mobs_awake";
+/// Undying (mob cost): metric: the live mobs the tick walked to find the awake ones.
+pub const METRIC_MOB_LIVE_SCANNED: &str = "sim_mob_live_scanned_total";
+/// Undying (mob cost): metric: time of the minds' ground checks by `kind`.
+pub const METRIC_MOB_GROUND_MICROS: &str = "sim_mob_ground_microseconds_total";
+/// Undying (mob cost): metric: number of the minds' ground checks by `kind`.
+pub const METRIC_MOB_GROUND_CHECKS: &str = "sim_mob_ground_checks_total";
+
+/// Undying (mob cost): metric: walk map cells by `kind`: `asked` (each look-up) and `judged`
+/// (not kept: the rule ran).
+pub const METRIC_WALK_MAP_CELLS: &str = "sim_walk_map_cells_total";
+/// Undying (mob cost): metric: the time the walk map's rule ran, in microseconds (all threads).
+pub const METRIC_WALK_MAP_JUDGE_MICROS: &str = "sim_walk_map_judge_microseconds_total";
+/// Undying (mob cost): metric: how often a walk map forgot all its kept cells.
+pub const METRIC_WALK_MAP_FORGOT: &str = "sim_walk_map_forgot_total";
+
+/// Undying (mob cost): the nanoseconds since `started`.
+fn nanos_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Undying (mob cost): times the parts of one [`Mobs::tick`] one after another.
+struct PartClock(Instant);
+
+impl PartClock {
+    fn new() -> Self {
+        Self(Instant::now())
+    }
+
+    /// The part `part` ended now: its wall time goes to [`METRIC_MOB_TICK_PART_MICROS`].
+    fn part(&mut self, part: &'static str) {
+        let now = Instant::now();
+        let micros = u64::try_from(now.duration_since(self.0).as_micros()).unwrap_or(u64::MAX);
+        metrics::counter!(METRIC_MOB_TICK_PART_MICROS, "part" => part).increment(micros);
+        crate::tail_trace::mob_part(part, micros.saturating_mul(1_000));
+        self.0 = now;
+    }
+}
+
+/// Undying (T152): watches `mob`'s reset at `now_ms`: a mob that is dead or not in its reset
+/// forgets when its reset began; one in its reset keeps when it began. Whether its reset has
+/// lasted [`RESET_LOOP_MS`] ([`Mobs::end_endless_reset`]). Undying (mob cost): the tick runs it
+/// at the end of each mind's step on the tick threads and calls `end_endless_reset` only for the
+/// mobs it gives `true`; that call runs it again with the same answer.
+fn reset_watch(mob: &mut Mob, ai: &MobAi, now_ms: u64) -> bool {
+    if mob.dead_since_ms.is_some() || !mob.returning(ai) {
+        mob.returning_since_ms = None;
+        return false;
+    }
+    let since_ms = *mob.returning_since_ms.get_or_insert(now_ms);
+    now_ms.saturating_sub(since_ms) >= RESET_LOOP_MS
+}
+
+/// Undying (mob cost): the awake mobs in order, with a bit per mob index beside them, so that
+/// the tick's walk over the live mobs tests a bit and not the mob.
+#[derive(Debug, Clone, Default)]
+struct AwakeSet {
+    ordered: BTreeSet<u32>,
+    bits: Vec<u64>,
+}
+
+impl AwakeSet {
+    /// The word and the bit of `index`.
+    const fn word_bit(index: u32) -> (usize, u64) {
+        ((index / 64) as usize, 1 << (index % 64))
+    }
+
+    fn insert(&mut self, index: u32) -> bool {
+        let (word, bit) = Self::word_bit(index);
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= bit;
+        self.ordered.insert(index)
+    }
+
+    fn remove(&mut self, index: &u32) -> bool {
+        let (word, bit) = Self::word_bit(*index);
+        if let Some(bits) = self.bits.get_mut(word) {
+            *bits &= !bit;
+        }
+        self.ordered.remove(index)
+    }
+
+    fn contains(&self, index: &u32) -> bool {
+        let (word, bit) = Self::word_bit(*index);
+        self.bits.get(word).is_some_and(|bits| bits & bit != 0)
+    }
+
+    fn len(&self) -> usize {
+        self.ordered.len()
+    }
+
+    fn iter(&self) -> std::collections::btree_set::Iter<'_, u32> {
+        self.ordered.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a AwakeSet {
+    type Item = &'a u32;
+    type IntoIter = std::collections::btree_set::Iter<'a, u32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ordered.iter()
+    }
+}
 
 /// How long the grid of the awake mobs for the group aggro serves before it is made again (our
 /// engineering limit), and how far a mob may have moved since (a run of 7 m/s for a second,
@@ -163,16 +320,22 @@ pub struct Mob {
     grounded: bool,
     /// Its corpse went (`SimWorld::bury_corpses`): it is not shown until its respawn.
     buried: bool,
+    /// Undying (T152): since when it is in its reset ([`RESET_LOOP_MS`]).
+    returning_since_ms: Option<u64>,
 }
 
 impl Mob {
-    /// Puts it on the floor of `ground` under its spawn place once ([`Mob::grounded`]).
-    fn land(&mut self, ground: &dyn Ground) {
-        if !self.grounded {
-            let at = self.position;
-            self.position.z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
-            self.grounded = true;
+    /// Puts it on the floor of `ground` under its spawn place once ([`Mob::grounded`]); the
+    /// height it had before, when it landed now. Where the level has no floor there it keeps
+    /// its spawn height.
+    fn land(&mut self, ground: &dyn Ground) -> Option<f32> {
+        if self.grounded {
+            return None;
         }
+        let at = self.position;
+        self.position.z = ground.floor_at(at.x, at.y, at.z).unwrap_or(at.z);
+        self.grounded = true;
+        Some(at.z)
     }
 
     /// Its state for the snapshot.
@@ -411,6 +574,15 @@ struct Personal {
     leash_m: f32,
 }
 
+/// The respawn time of spawn `index`: its design override's in `overrides`, else `respawn_ms`.
+fn respawn_ms_of(overrides: &[Option<SpawnAi>], respawn_ms: u64, index: u32) -> u64 {
+    overrides
+        .get(index as usize)
+        .and_then(Option::as_ref)
+        .and_then(|overrides| overrides.respawn_ms)
+        .unwrap_or(respawn_ms)
+}
+
 /// The mobs of one sim.
 pub struct Mobs {
     spawns: Arc<[VitalsSpawn]>,
@@ -433,10 +605,20 @@ pub struct Mobs {
     wake_radius_m: f32,
     sleep_after_ms: u64,
     respawn_ms: u64,
+    /// Undying (dng-amrine2): its dead mobs stay dead ([`Self::set_no_respawns`]).
+    no_respawns: bool,
+    /// Undying (T479): the respawn time of a named mob or boss.
+    named_respawn_ms: u64,
     /// Looked up many times per awake mob on every tick, so with a fast hash.
-    live: FxHashMap<u32, Mob>,
+    live: FxHashMap<u32, Box<Mob>>,
+    /// Undying (T389): no dead world or GM mob is due to respawn before this server ms
+    /// ([`Self::respawn_due`]): until then a tick does not scan every live mob for one.
+    respawn_check_ms: u64,
+    /// Undying (T389): every dead, unburied mob that is not personal (and maybe a few more):
+    /// while it is empty, [`Self::corpses`] does not scan every live mob.
+    corpse_watch: FxHashSet<u32>,
     owned: FxHashSet<u32>,
-    awake: BTreeSet<u32>,
+    awake: AwakeSet,
     spawn_grid: Option<SpatialGrid<u32>>,
     /// The awake mobs by place for the group aggro, and when it was made.
     aggro_grid: Option<(u64, SpatialGrid<u32>)>,
@@ -451,6 +633,8 @@ pub struct Mobs {
     respawned: Vec<u64>,
     /// Mobs that fell asleep since the last [`Mobs::take_slept`].
     slept: Vec<u64>,
+    /// Undying (T520): GM and summoned mobs made since the last [`Mobs::take_born`].
+    born: Vec<u64>,
     /// The encounter events the mobs' trees sent since the last
     /// [`Mobs::take_encounter_events`]: (mob, event id).
     encounter_events: Vec<(u64, String)>,
@@ -634,6 +818,8 @@ struct Step {
     status_changes: Vec<(NameId, bool)>,
     /// The spells its clips cast.
     casts: Vec<SpellCast>,
+    /// Undying (mob cost): its reset has lasted [`RESET_LOOP_MS`] ([`reset_watch`]).
+    reset_due: bool,
 }
 
 /// A mob that a tree spawned.
@@ -674,8 +860,18 @@ impl TickView<'_> {
     }
 
     /// One step of the tree mob `index`.
+    /// Undying (mob cost): [`Self::step_mind`], then the reset watch ([`reset_watch`]) on this
+    /// thread, while the mob is in the cache: the tick then looks at a mob's reset only when it
+    /// is due.
     fn think(&self, index: u32, mob: &mut Mob) -> Step {
+        let mut step = self.step_mind(index, mob);
+        step.reset_due = reset_watch(mob, self.ai, self.now_ms);
+        step
+    }
+
+    fn step_mind(&self, index: u32, mob: &mut Mob) -> Step {
         let mut step = Step {
+            reset_due: false,
             index,
             hits: Vec::new(),
             acquired: None,
@@ -697,11 +893,37 @@ impl TickView<'_> {
         }
         let seen = self.seen(index, mob.position);
         step.sleeps = seen.is_empty();
+        if let Mind::Tree(mind) = &mut mob.mind {
+            let at = mob.position;
+            let reach_m = self.wake_m + self.ai.rates().unseen_margin_m;
+            mind.set_alone(
+                seen.is_empty()
+                    && !self
+                        .players
+                        .near(at)
+                        .any(|(_, position)| position.horizontal_distance(at) <= reach_m),
+            );
+        }
         if !step.sleeps {
             mob.near_ms = self.now_ms;
         }
-        if matches!(mob.mind, Mind::Tree(_)) {
-            mob.land(self.ground);
+        if matches!(mob.mind, Mind::Tree(_))
+            && let Some(spawn_z) = mob.land(self.ground)
+        {
+            let at = mob.position;
+            if let Mind::Tree(mind) = &mut mob.mind
+                && mind.settle_home(at)
+                && (spawn_z - at.z).abs() > HOME_GAP_LOG_M
+            {
+                tracing::info!(
+                    mob = mob_entity(index),
+                    x = at.x,
+                    y = at.y,
+                    spawn_z,
+                    floor_z = at.z,
+                    "mob spawn height has no floor; its home is the floor it landed on"
+                );
+            }
         }
         let Mind::Tree(mind) = &mut mob.mind else {
             return step;
@@ -773,9 +995,13 @@ impl Mobs {
             wake_radius_m: combat.wake_radius_m,
             sleep_after_ms: combat.sleep_after_ms,
             respawn_ms: combat.mob_respawn_ms,
+            no_respawns: false,
+            named_respawn_ms: combat.named_respawn_ms,
             live: FxHashMap::default(),
+            respawn_check_ms: 0,
+            corpse_watch: FxHashSet::default(),
             owned: FxHashSet::default(),
-            awake: BTreeSet::new(),
+            awake: AwakeSet::default(),
             spawn_grid: None,
             aggro_grid: None,
             dice: Dice::new(combat.seed),
@@ -785,6 +1011,7 @@ impl Mobs {
             left: Vec::new(),
             respawned: Vec::new(),
             slept: Vec::new(),
+            born: Vec::new(),
             encounter_events: Vec::new(),
             triggers: Vec::new(),
             held: FxHashMap::default(),
@@ -830,6 +1057,19 @@ impl Mobs {
     ) -> std::io::Result<()> {
         let threads = crate::mob_path::pool_threads(threads);
         self.paths = Some(PathPool::new(ground, threads, PATH_ASK_LIFE)?);
+        // Undying (mob cost): the names of the archetype numbers of the ask log.
+        if tracing::enabled!(target: crate::mob_path::PATH_ASK_LOG, tracing::Level::DEBUG) {
+            let mut archetype = 0;
+            while let Some(arch) = self.ai.arch(archetype) {
+                tracing::debug!(
+                    target: crate::mob_path::PATH_ASK_LOG,
+                    archetype,
+                    slice = self.ai.name(arch.slice),
+                    "path archetype"
+                );
+                archetype += 1;
+            }
+        }
         Ok(())
     }
 
@@ -839,6 +1079,7 @@ impl Mobs {
             return;
         };
         for answer in paths.answers() {
+            crate::tail_trace::PATHS_APPLIED.fetch_add(1, atomic::Ordering::Relaxed);
             let Some(mob) = spawn_index(answer.mob).and_then(|index| self.live.get_mut(&index))
             else {
                 continue;
@@ -860,6 +1101,12 @@ impl Mobs {
         std::mem::take(&mut self.left)
     }
 
+    /// Undying (dng-amrine2): whether its dead mobs stay dead (an expedition: a killed mob stays
+    /// dead until the instance closes; a wipe's reset of a script fight spawns anew).
+    pub const fn set_no_respawns(&mut self, on: bool) {
+        self.no_respawns = on;
+    }
+
     /// The mobs that respawned since the last call, by entity number: each is a new spawn with a
     /// new id and card, as on retail (GDE id note).
     pub fn take_respawned(&mut self) -> Vec<u64> {
@@ -867,11 +1114,17 @@ impl Mobs {
     }
 
     /// The mobs that fell asleep since the last call, by entity number: when a player comes near
-    /// again each spawns afresh for its clients, as on retail (mobs note 2026-10-31: a beach
-    /// sailor left alone showed the `Spawn` fragment again when the player came back, 960.76 s,
-    /// with no death; Inferred: its id and place stay).
+    /// again each gets a new timeline. Undying (T520): it shows as living, not as a fresh spawn
+    /// (Observed: 1,008 of 1,085 retail open world mob cards of `MSQ19-lv65` carried a state;
+    /// the beach sailor of the mobs note 2026-10-31 is a personal mob, which never sleeps).
     pub fn take_slept(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.slept)
+    }
+
+    /// Undying (T520): the GM and summoned mobs made since the last call, by entity number
+    /// (respawns are in [`Self::take_respawned`]).
+    pub fn take_born(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.born)
     }
 
     /// The encounter events the mobs' trees sent since the last call: (mob, event id).
@@ -949,6 +1202,7 @@ impl Mobs {
             near_ms: 0,
             grounded: false,
             buried: false,
+            returning_since_ms: None,
         })
     }
 
@@ -978,7 +1232,7 @@ impl Mobs {
         }
         let swing_gap_ms = pace.map_or(0, |pace| pace.swing_gap_ms.0);
         self.next_personal = index.checked_add(1)?;
-        self.live.insert(index, mob);
+        self.live.insert(index, Box::new(mob));
         self.wake_index(index);
         self.personal.insert(
             index,
@@ -1001,6 +1255,8 @@ impl Mobs {
     /// The design overrides of the spawn list, in spawn order; set before the first cells.
     pub fn set_ai(&mut self, overrides: Arc<[Option<SpawnAi>]>) {
         self.overrides = overrides;
+        // Undying (T389): the respawn times may change: the next tick looks again.
+        self.respawn_check_ms = 0;
     }
 
     /// Spawns a GM mob of `spawn` with the design overrides `ai` (a script mob's waypoints),
@@ -1024,9 +1280,10 @@ impl Mobs {
         if let Some(asset) = asset {
             self.gm_assets.insert(index, asset);
         }
-        self.live.insert(index, mob);
+        self.live.insert(index, Box::new(mob));
         self.wake_index(index);
         self.gm.insert(index, spawn);
+        self.born.push(mob_entity(index));
         Some(mob_entity(index))
     }
 
@@ -1076,7 +1333,7 @@ impl Mobs {
             if let Some(Mob {
                 mind: Mind::Chase(brain),
                 ..
-            }) = self.live.get_mut(index)
+            }) = self.live.get_mut(index).map(|mob| &mut **mob)
             {
                 brain.wait_to_attack(now_ms);
             }
@@ -1410,8 +1667,9 @@ impl Mobs {
                 return;
             };
             self.next_personal = next;
-            self.live.insert(index, mob);
+            self.live.insert(index, Box::new(mob));
             self.wake_index(index);
+            self.born.push(mob_entity(index));
             self.summoned.insert(
                 index,
                 Summoned {
@@ -1445,7 +1703,7 @@ impl Mobs {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
                         // it stays awake.
-                        self.live.insert(index, mob);
+                        self.live.insert(index, Box::new(mob));
                         if self.patrols(index) {
                             self.wake_index(index);
                         }
@@ -1469,7 +1727,9 @@ impl Mobs {
             .filter_map(|index| self.spawn_of(*index))
             .map(|spawn| self.leash_of(spawn, None))
             .fold(0.0_f32, f32::max);
-        self.spawn_grid = SpatialGrid::new(self.wake_radius_m + leash_m).map(|mut grid| {
+        // Undying (think rate): and the unseen margin around it ([`Mobs::wake_near`]).
+        let reach_m = leash_m + self.ai.rates().unseen_margin_m;
+        self.spawn_grid = SpatialGrid::new(self.wake_radius_m + reach_m).map(|mut grid| {
             for index in self.live.keys() {
                 if let Some(spawn) = self.spawn_of(*index) {
                     grid.insert(*index, position_of(spawn));
@@ -1507,7 +1767,7 @@ impl Mobs {
                 {
                     grid.insert(index, at);
                 }
-                self.live.insert(index, mob);
+                self.live.insert(index, Box::new(mob));
                 self.respawned.push(mob_entity(index));
             }
         }
@@ -1535,20 +1795,44 @@ impl Mobs {
         threads: usize,
     ) -> Vec<MobAttackIntent> {
         let wake_m = self.wake_radius_m;
-        let Some(mut player_grid) = SpatialGrid::new(wake_m) else {
+        // Undying (think rate): buckets as wide as the wake radius plus the unseen margin, so
+        // that a mob finds every player within both.
+        let Some(mut player_grid) = SpatialGrid::new(wake_m + self.ai.rates().unseen_margin_m)
+        else {
             return Vec::new();
         };
+        let mut clock = PartClock::new();
+        // Undying (tail1): cell judging over the budget waits for the map's judge thread.
+        let _budget = nw_sim_core::walk_map::TickBudget::start(judge_budget());
         for player in players {
             player_grid.insert(player.entity, player.position);
         }
         self.respawn_due(now_ms);
+        clock.part("respawn");
         self.wake_near(players);
+        clock.part("wake");
         self.take_path_answers();
         let tagged = self.tagged_mobs();
+        clock.part("answers_tags");
+        metrics::gauge!(METRIC_MOBS_AWAKE).set(f64::from(
+            u32::try_from(self.awake.len()).unwrap_or(u32::MAX),
+        ));
+        crate::tail_trace::AWAKE.store(self.awake.len() as u64, atomic::Ordering::Relaxed);
+        metrics::counter!(METRIC_MOB_LIVE_SCANNED)
+            .increment(u64::try_from(self.live.len()).unwrap_or(u64::MAX));
+        let think_nanos = AtomicU64::new(0);
         let mut chasers: Vec<u32> = Vec::new();
         let steps: Vec<Step> = {
             let mut trees: Vec<(u32, &mut Mob)> = Vec::new();
+            let awake = &self.awake;
+            // Undying (mob cost): the walk over the live mobs (in the same order as before)
+            // reads a mob only when its bit says it is awake: the map holds boxes, so the walk
+            // no longer streams every mob through the cache (0.8 ms a tick for 54,000 mobs).
             for (index, mob) in &mut self.live {
+                if !awake.contains(index) {
+                    continue;
+                }
+                let mob = &mut **mob;
                 if !mob.awake || mob.dead_since_ms.is_some() || mob.health.is_dead() {
                     continue;
                 }
@@ -1578,6 +1862,10 @@ impl Mobs {
                 }
             }
             self.brain_runs += u64::try_from(chasers.len()).unwrap_or(u64::MAX);
+            clock.part("select");
+            metrics::counter!(METRIC_MOB_THINKS)
+                .increment(u64::try_from(trees.len()).unwrap_or(u64::MAX));
+            let think_nanos = &think_nanos;
             let view = TickView {
                 ai: &self.ai,
                 players: &player_grid,
@@ -1589,37 +1877,111 @@ impl Mobs {
                 held: &self.held,
                 paths: self.paths.as_ref(),
             };
-            let threads = threads.min(trees.len() / MIN_MOBS_PER_THREAD).max(1);
+            let threads = threads.min(trees.len() / min_mobs_per_thread()).max(1);
             if threads == 1 {
-                trees
+                let started = Instant::now();
+                let steps = trees
                     .into_iter()
                     .map(|(index, mob)| view.think(index, mob))
-                    .collect()
+                    .collect();
+                think_nanos.fetch_add(nanos_since(started), atomic::Ordering::Relaxed);
+                steps
+            } else if crate::tick_pool::on() {
+                // Undying (t-04): small runs of mobs to whichever thread is free, the loop thread
+                // among them, each thread with its own judge budget; the steps in the mobs' order.
+                let budget = judge_budget();
+                let site = crate::tail_trace::JOIN_THINK;
+                let piece = crate::tick_pool::piece(site, trees.len(), threads);
+                crate::tick_pool::map_pieces_around(
+                    site,
+                    trees,
+                    threads,
+                    piece,
+                    |run| {
+                        let _budget = nw_sim_core::walk_map::TickBudget::start(budget);
+                        let started = Instant::now();
+                        run();
+                        think_nanos.fetch_add(nanos_since(started), atomic::Ordering::Relaxed);
+                    },
+                    |part| {
+                        part.into_iter()
+                            .map(|(index, mob)| view.think(index, mob))
+                            .collect::<Vec<Step>>()
+                    },
+                )
+                .into_iter()
+                .flatten()
+                .collect()
             } else {
-                let chunk = trees.len().div_ceil(threads);
+                // Undying (tail1): every n-th mob to the same thread, not runs of neighbours:
+                // the costly minds stand together (a fight, new ground) and one run held the join.
+                let mut parts: Vec<Vec<(usize, u32, &mut Mob)>> =
+                    (0..threads).map(|_| Vec::new()).collect();
+                for (place, (index, mob)) in trees.into_iter().enumerate() {
+                    parts[place % threads].push((place, index, mob));
+                }
+                let budget = judge_budget();
                 std::thread::scope(|scope| {
-                    let handles: Vec<_> = trees
-                        .chunks_mut(chunk)
+                    let spawning = Instant::now();
+                    let handles: Vec<_> = parts
+                        .into_iter()
                         .map(|part| {
                             let view = &view;
                             scope.spawn(move || {
-                                part.iter_mut()
-                                    .map(|(index, mob)| view.think(*index, mob))
-                                    .collect::<Vec<Step>>()
+                                crate::tail_trace::pin(crate::tail_trace::Role::Work);
+                                let _budget = nw_sim_core::walk_map::TickBudget::start(budget);
+                                let started = Instant::now();
+                                let steps = part
+                                    .into_iter()
+                                    .map(|(place, index, mob)| (place, view.think(index, mob)))
+                                    .collect::<Vec<(usize, Step)>>();
+                                think_nanos
+                                    .fetch_add(nanos_since(started), atomic::Ordering::Relaxed);
+                                steps
                             })
                         })
                         .collect();
-                    handles
+                    crate::tail_trace::spawned(spawning);
+                    // Undying (tail1): here the loop thread only waits, so this is the whole think.
+                    let waiting = Instant::now();
+                    let mut steps: Vec<(usize, Step)> = handles
                         .into_iter()
                         .flat_map(|handle| {
                             handle
                                 .join()
                                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                         })
-                        .collect()
+                        .collect();
+                    crate::tail_trace::join_wait(crate::tail_trace::JOIN_THINK, waiting);
+                    // The steps in the mobs' order, as on one thread.
+                    steps.sort_unstable_by_key(|(place, _)| *place);
+                    steps.into_iter().map(|(_, step)| step).collect()
                 })
             }
         };
+        clock.part("think");
+        metrics::counter!(METRIC_MOB_THINK_CPU_MICROS)
+            .increment(think_nanos.load(atomic::Ordering::Relaxed) / 1_000);
+        for (kind, work) in [
+            ("reach", &crate::mob_ai::tick_ground::REACH),
+            ("move", &crate::mob_ai::tick_ground::MOVE),
+        ] {
+            let (nanos, calls) = crate::mob_ai::tick_ground::take(work);
+            metrics::counter!(METRIC_MOB_GROUND_MICROS, "kind" => kind).increment(nanos / 1_000);
+            metrics::counter!(METRIC_MOB_GROUND_CHECKS, "kind" => kind).increment(calls);
+        }
+        let (asked, judged, judged_nanos, forgot, at_feet) = nw_sim_core::walk_map::walk_map_work();
+        metrics::counter!(METRIC_WALK_MAP_CELLS, "kind" => "at_feet").absolute(at_feet);
+        metrics::counter!(METRIC_WALK_MAP_CELLS, "kind" => "asked").absolute(asked);
+        metrics::counter!(METRIC_WALK_MAP_CELLS, "kind" => "judged").absolute(judged);
+        metrics::counter!(METRIC_WALK_MAP_JUDGE_MICROS).absolute(judged_nanos / 1_000);
+        metrics::counter!(METRIC_WALK_MAP_FORGOT).absolute(forgot);
+        // Undying (walk map file): the asks the built file answered.
+        metrics::counter!(METRIC_WALK_MAP_CELLS, "kind" => "from_file")
+            .absolute(nw_sim_core::walk_map::walk_map_file_hits());
+        // Undying (tail1): the asks over the tick's judge budget.
+        metrics::counter!(METRIC_WALK_MAP_CELLS, "kind" => "deferred")
+            .absolute(nw_sim_core::walk_map::walk_map_deferred());
         let mut intents = Vec::new();
         let mut acquired = Vec::new();
         for step in steps {
@@ -1660,11 +2022,17 @@ impl Mobs {
             if step.sleeps {
                 self.sleep_if_alone(step.index, now_ms);
             }
+            if step.reset_due {
+                self.end_endless_reset(step.index, now_ms);
+            }
         }
+        clock.part("apply");
         self.share_aggro(&acquired, now_ms);
+        clock.part("share_aggro");
         for index in chasers {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
         }
+        clock.part("chase");
         intents
     }
 
@@ -1703,7 +2071,7 @@ impl Mobs {
         let found: Vec<SliceTriggerRef> = self
             .live
             .get(&spawn_index(target).unwrap_or(u32::MAX))
-            .and_then(Mob::tree)
+            .and_then(|mob| mob.tree())
             .and_then(|mind| self.ai.arch(mind.archetype()))
             .map(|arch| {
                 arch.triggers_named(name, |id| self.ai.name(id))
@@ -1739,43 +2107,75 @@ impl Mobs {
     }
 
     /// Respawns the dead world and GM mobs whose respawn time came.
+    ///
+    /// Undying (T389): the scan of every live mob (some 54,000 on the open world) runs only from
+    /// the earliest respawn time of the dead mobs on ([`Self::respawn_check_ms`], lowered by
+    /// [`Self::died`]); the scan itself, and so the order of the respawns, is as before.
     fn respawn_due(&mut self, now_ms: u64) {
+        let live = &self.live;
+        self.corpse_watch.retain(|index| {
+            live.get(index)
+                .is_some_and(|mob| mob.dead_since_ms.is_some() && !mob.buried)
+        });
+        if self.no_respawns || now_ms < self.respawn_check_ms {
+            return;
+        }
+        let mut next_ms = u64::MAX;
         let due: Vec<u32> = self
             .live
             .iter()
             .filter(|(index, mob)| {
-                !self.personal.contains_key(index)
-                    && !self.summoned.contains_key(index)
-                    && mob.dead_since_ms.is_some_and(|since| {
-                        now_ms.saturating_sub(since) >= self.respawn_ms_of(**index)
-                    })
+                if self.personal.contains_key(index) || self.summoned.contains_key(index) {
+                    return false;
+                }
+                let Some(since) = mob.dead_since_ms else {
+                    return false;
+                };
+                let respawn_ms = self.respawn_ms_of(**index);
+                let due = now_ms.saturating_sub(since) >= respawn_ms;
+                if !due {
+                    next_ms = next_ms.min(since.saturating_add(respawn_ms));
+                }
+                due
             })
             .map(|(index, _)| *index)
             .collect();
         for index in due {
             let Some(spawn) = self.spawn_of(index).cloned() else {
+                // Undying (T389): it stays dead and due: the next tick looks again, as before.
+                next_ms = 0;
                 continue;
             };
             if let Some(mut mob) = self.make(index, &spawn, None) {
                 mob.awake = self.awake.contains(&index);
-                self.live.insert(index, mob);
+                self.live.insert(index, Box::new(mob));
                 self.respawned.push(mob_entity(index));
+            } else {
+                next_ms = 0;
             }
         }
+        self.respawn_check_ms = next_ms;
     }
 
-    /// The respawn time of spawn `index`: its design override's, else the sim's.
+    /// The respawn time of spawn `index`: its design override's, else the sim's (the named one
+    /// for a named mob or boss, T479).
     fn respawn_ms_of(&self, index: u32) -> u64 {
-        self.overrides
-            .get(index as usize)
-            .and_then(Option::as_ref)
-            .and_then(|overrides| overrides.respawn_ms)
-            .unwrap_or(self.respawn_ms)
+        let named = self
+            .spawn_of(index)
+            .and_then(|spawn| self.data.mob_type(spawn.vitals_id))
+            .is_some_and(|mob_type| mob_type.named);
+        let respawn_ms = if named {
+            self.named_respawn_ms
+        } else {
+            self.respawn_ms
+        };
+        respawn_ms_of(&self.overrides, respawn_ms, index)
     }
 
     /// Wakes the mobs near the players that moved far enough since their last scan.
     fn wake_near(&mut self, players: &[Seen]) {
         let wake_m = self.wake_radius_m;
+        let reach_m = wake_m + self.ai.rates().unseen_margin_m;
         let mut scanned = HashMap::with_capacity(players.len());
         for player in players {
             if let Some(last) = self
@@ -1795,11 +2195,18 @@ impl Mobs {
                 .flat_map(|grid| grid.near(player.position))
                 .map(|(index, _)| index);
             for index in by_spawn.chain(self.gm.keys().copied()) {
-                if let Some(mob) = self
-                    .live
-                    .get_mut(&index)
-                    .filter(|mob| mob.position.horizontal_distance(player.position) <= wake_m)
+                let Some(mob) = self.live.get_mut(&index) else {
+                    continue;
+                };
+                let distance = mob.position.horizontal_distance(player.position);
+                // Undying (think rate): a mob that was alone steps at once when a player that
+                // moved comes within the margin (a run or a teleport into its range).
+                if distance <= reach_m
+                    && let Mind::Tree(mind) = &mut mob.mind
                 {
+                    mind.not_alone();
+                }
+                if distance <= wake_m {
                     mob.awake = true;
                     self.awake.insert(index);
                 }
@@ -1840,6 +2247,39 @@ impl Mobs {
         }
     }
 
+    /// Undying (T152): mob `index`, in its reset since [`RESET_LOOP_MS`], is made anew at its
+    /// spawn, awake, and it is logged: it found no way to end its walk home (a home it cannot
+    /// reach, a floor that has a hole there), and a player near kept it from
+    /// [`Self::home_if_stranded`]. What retail does with such a mob is Unknown.
+    fn end_endless_reset(&mut self, index: u32, now_ms: u64) {
+        let Some(mob) = self.live.get_mut(&index) else {
+            return;
+        };
+        if !reset_watch(mob, &self.ai, now_ms) {
+            return;
+        }
+        let at = mob.position;
+        let Some(spawn) = self.spawn_of(index).cloned() else {
+            return;
+        };
+        let asset = self.asset(mob_entity(index));
+        if let Some(mut fresh) = self.make(index, &spawn, asset) {
+            tracing::info!(
+                mob = mob_entity(index),
+                x = at.x,
+                y = at.y,
+                z = at.z,
+                spawn = ?spawn.position,
+                "mob stuck in its reset made anew at its spawn"
+            );
+            fresh.awake = true;
+            fresh.near_ms = now_ms;
+            self.live.insert(index, Box::new(fresh));
+            self.respawned.push(mob_entity(index));
+            self.unsummon(index);
+        }
+    }
+
     /// Mob `index`, away from its spawn with no player near since [`STRANDED_MS`], is made anew
     /// at its spawn and sleeps: it found no way home.
     fn home_if_stranded(&mut self, index: u32, now_ms: u64) {
@@ -1858,7 +2298,7 @@ impl Mobs {
                 mob = mob_entity(index),
                 "stranded mob made anew at its spawn"
             );
-            self.live.insert(index, mob);
+            self.live.insert(index, Box::new(mob));
             self.awake.remove(&index);
             self.respawned.push(mob_entity(index));
             self.unsummon(index);
@@ -1928,7 +2368,7 @@ impl Mobs {
                 if let Some(Mob {
                     mind: Mind::Tree(mind),
                     ..
-                }) = self.live.get_mut(&other)
+                }) = self.live.get_mut(&other).map(|mob| &mut **mob)
                     && mind.target().is_none()
                 {
                     mind.share_target(target);
@@ -2052,7 +2492,10 @@ impl Mobs {
 
     /// The dead world and GM mobs whose corpse is still shown, with when they died.
     pub fn corpses(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.live.iter().filter_map(|(index, mob)| {
+        // Undying (T389): no scan of every live mob while no corpse is watched; else the scan
+        // as before, in the same order.
+        let live = (!self.corpse_watch.is_empty()).then_some(&self.live);
+        live.into_iter().flatten().filter_map(|(index, mob)| {
             let died_ms = mob.dead_since_ms.filter(|_| !mob.buried)?;
             (!self.personal.contains_key(index)).then(|| (mob_entity(*index), died_ms))
         })
@@ -2080,8 +2523,16 @@ impl Mobs {
             return;
         };
         let ai = Arc::clone(&self.ai);
+        let respawn_ms = self.respawn_ms_of(index);
         if let Some(mob) = self.live.get_mut(&index) {
             mob.dead_since_ms = Some(now_ms);
+            // Undying (T389): its respawn and its corpse are watched.
+            self.respawn_check_ms = self
+                .respawn_check_ms
+                .min(now_ms.saturating_add(respawn_ms));
+            if !self.personal.contains_key(&index) {
+                self.corpse_watch.insert(index);
+            }
             let at = mob.position;
             match &mut mob.mind {
                 Mind::Tree(mind) => mind.died(&ai, at, now_ms),
@@ -2213,14 +2664,27 @@ impl Mobs {
         })
     }
 
+    /// Undying (loop3): the awake mobs of [`Self::awake_states`], in its order and with its
+    /// filter, borrowed: a caller builds the ghost state only of a mob it sends.
+    pub fn awake_with_spawns(&self) -> impl Iterator<Item = (u64, &Mob, &VitalsSpawn)> + '_ {
+        self.awake.iter().filter_map(|index| {
+            let mob: &Mob = self.live.get(index)?;
+            if mob.buried {
+                return None;
+            }
+            let spawn = self.spawn_of(*index)?;
+            Some((mob_entity(*index), mob, spawn))
+        })
+    }
+
     /// The mob with entity number `entity`.
     pub fn get_mut(&mut self, entity: u64) -> Option<&mut Mob> {
-        self.live.get_mut(&spawn_index(entity)?)
+        self.live.get_mut(&spawn_index(entity)?).map(|mob| &mut **mob)
     }
 
     /// The mob with entity number `entity`.
     pub fn get(&self, entity: u64) -> Option<&Mob> {
-        self.live.get(&spawn_index(entity)?)
+        self.live.get(&spawn_index(entity)?).map(|mob| &**mob)
     }
 
     /// Marks the mob `entity` awake (a hit woke it).
@@ -2291,7 +2755,7 @@ impl Mobs {
     fn awake_mobs(&self) -> impl Iterator<Item = (u32, &Mob)> + '_ {
         self.awake
             .iter()
-            .filter_map(|index| self.live.get(index).map(|mob| (*index, mob)))
+            .filter_map(|index| self.live.get(index).map(|mob| (*index, &**mob)))
     }
 
     /// Tree runs and paced steps since the start.
@@ -2302,6 +2766,11 @@ impl Mobs {
     /// Wake scans of players since the start.
     pub const fn wake_scans(&self) -> u64 {
         self.wake_scans
+    }
+
+    /// Undying: the off-tick path asks so far and waiting (`!stats`); `None`: paths in the tick.
+    pub fn path_load(&self) -> Option<(u64, usize)> {
+        self.paths.as_ref().map(PathPool::load)
     }
 }
 
@@ -2677,6 +3146,50 @@ mod tests {
         assert!(at(&mobs, 0).horizontal_distance(player.position) <= TEST_REACH_M);
     }
 
+    /// Undying (mob behaviour 2): a run starts from rest and speeds up at half its config's
+    /// acceleration, with no jump to the config's minimum speed. Retail, runs from rest of the
+    /// configs of 30 m/s² (minimum 2 to 6 m/s): median speed in the first 100 ms 1.55 to 1.56
+    /// m/s; slope over the first 300 ms 15.0 to 16.1 m/s² (dryad_archer n=24, plague rat
+    /// n=119, ghost n=30, ancientguardian_reaver n=31).
+    #[test]
+    fn a_tree_mob_run_starts_from_rest_at_half_its_config_acceleration() {
+        const START_M: f32 = 15.0;
+        const RETAIL_FIRST_100_MS_MPS: f32 = 1.56;
+        const RETAIL_SLOPE_MPS2: (f32, f32) = (15.0, 16.1);
+        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        spawn.position[2] = 0.0;
+        let mut mobs = mobs(vec![spawn]);
+        mobs.set_cells(every);
+        let player = player_at(SPAWN_X + START_M);
+        let mut last = at(&mobs, 0);
+        let mut speeds = Vec::new();
+        for now in (0..10_000).step_by(TICK_MS as usize) {
+            tick(&mut mobs, &[player], now);
+            let here = at(&mobs, 0);
+            let step = here.horizontal_distance(last);
+            if step > 0.0 || !speeds.is_empty() {
+                speeds.push(step * MS_PER_S / TICK_MS as f32);
+            }
+            last = here;
+            if speeds.len() >= 12 {
+                break;
+            }
+        }
+        assert_eq!(speeds.len(), 12, "it ran");
+        // The config's minimum is 2 m/s (the boar's numbers).
+        assert!(
+            speeds[0] < RETAIL_FIRST_100_MS_MPS,
+            "first step {:.2} m/s",
+            speeds[0]
+        );
+        let ticks = 6.0;
+        let slope = (speeds[7] - speeds[1]) / (ticks * TICK_MS as f32 / MS_PER_S);
+        assert!(
+            (RETAIL_SLOPE_MPS2.0 - 1.0..=RETAIL_SLOPE_MPS2.1 + 1.0).contains(&slope),
+            "slope {slope:.1} m/s2, speeds {speeds:?}"
+        );
+    }
+
     /// A stun the sim holds on a tree mob keeps it where it stands and its tree still; a root
     /// keeps it in place while its tree runs; once they end it runs to its target.
     #[test]
@@ -2747,6 +3260,56 @@ mod tests {
         mobs.set_cells(every);
         run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
         assert_eq!(at(&mobs, 0).z, HEIGHT);
+    }
+
+    /// Undying (T152): a mob that lands far under its spawn height (a floor with a hole: the
+    /// structure under the spawn is not in the floor data) takes the floor it landed on as its
+    /// home, so its tree's home is a place it can stand at.
+    #[test]
+    fn a_mob_landed_far_under_its_spawn_takes_that_floor_as_its_home() {
+        const OVER_M: f32 = 5.0;
+        let mut spawn = spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL);
+        spawn.position[2] = HEIGHT + OVER_M;
+        let mut mobs = mobs(vec![spawn]);
+        mobs.set_cells(every);
+        run(&mut mobs, &[player_at(SPAWN_X + 10.0)], 0, 0);
+        assert_eq!(at(&mobs, 0).z, HEIGHT);
+        let home = mobs.tree(mob_entity(0)).expect("tree").home();
+        assert_eq!(home.z, HEIGHT, "the home is on the floor");
+    }
+
+    /// Undying (T152): a mob held in its reset with a player near is made anew at its spawn
+    /// after [`RESET_LOOP_MS`], not left looping.
+    #[test]
+    fn a_mob_stuck_in_its_reset_is_made_anew_at_its_spawn() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let near = player_at(SPAWN_X + 30.0);
+        tick(&mut mobs, &[near], 0);
+        // Held in its reset: the tree's own walk home never ends it.
+        let mut now = TICK_MS;
+        while now < RESET_LOOP_MS + 2 * TICK_MS {
+            if let Some(Mob {
+                mind: Mind::Tree(mind),
+                ..
+            }) = mobs.live.get_mut(&0).map(|mob| &mut **mob)
+                && !mind.returning(&mobs.ai)
+            {
+                mind.hold_reset_for_test(&mobs.ai);
+            }
+            if now < RESET_LOOP_MS {
+                assert_eq!(mobs.state(entity), Some(MobState::Return), "at {now}");
+            }
+            tick(&mut mobs, &[near], now);
+            now += TICK_MS;
+        }
+        assert_ne!(
+            mobs.state(entity),
+            Some(MobState::Return),
+            "made anew, out of its reset"
+        );
+        assert!(mobs.respawned.contains(&entity));
     }
 
     #[test]
@@ -3103,7 +3666,16 @@ mod tests {
         };
         let one = positions(1);
         assert!(one.1 > 0, "the mobs near the player fought");
-        assert_eq!(positions(THREADS), one);
+        let runs = crate::tick_pool::runs();
+        assert_eq!(crate::tick_pool::with_pool(true, || positions(THREADS)), one, "shared pieces");
+        assert!(crate::tick_pool::runs() > runs, "the shared pieces ran");
+        let scoped = crate::tick_pool::with_mode(crate::tick_pool::Mode::Scoped, || {
+            positions(THREADS)
+        });
+        assert_eq!(scoped, one, "scoped threads");
+        let runs = crate::tick_pool::runs();
+        assert_eq!(crate::tick_pool::with_pool(false, || positions(THREADS)), one, "fixed chunks");
+        assert_eq!(crate::tick_pool::runs(), runs, "UNDYING_TICK_POOL=0 keeps the fixed chunks");
     }
 
     #[test]
@@ -3168,7 +3740,7 @@ mod tests {
         data.archetypes[0].combat_vision = combat;
         let ai = crate::mob_ai::MobAi::new(
             data,
-            crate::mob_ai::AiRates::default(),
+            crate::mob_ai::AiRates::default().without_notice_hold(),
             [(
                 lowercase_crc32(TEST_MOB),
                 crate::mob_ai::test_support::TEST_ASSET,
@@ -3434,6 +4006,52 @@ mod tests {
         );
     }
 
+    /// Kills world mob 0 of `mobs` at 0; the first of `at_ms` at which it is back.
+    fn respawned_by(mobs: &mut Mobs, at_ms: &[u64]) -> Option<u64> {
+        mobs.set_cells(every);
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, 0);
+        at_ms.iter().copied().find(|now| {
+            tick(mobs, &[], *now);
+            !mobs.take_respawned().is_empty()
+        })
+    }
+
+    #[test]
+    fn t479_a_named_mob_respawns_after_the_named_time_and_a_plain_one_does_not() {
+        let combat = test_combat();
+        let (plain_ms, named_ms) = (combat.mob_respawn_ms, combat.named_respawn_ms);
+        assert!(named_ms > plain_ms);
+        let times = [plain_ms - 1, plain_ms, named_ms - 1, named_ms];
+        let mut plain = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        assert_eq!(respawned_by(&mut plain, &times), Some(plain_ms), "a plain mob keeps its time");
+        let mut source = crate::combat::test_support::test_source();
+        source.base_types = vec![(
+            TEST_MOB.to_owned(),
+            nw_content::combat::MobType {
+                named: true,
+                ..nw_content::combat::MobType::PLAIN
+            },
+        )];
+        let data = nw_content::combat::CombatData::build(
+            source,
+            &nw_content::combat::CombatRows::default(),
+        )
+        .expect("rows")
+        .with_player_attacks(crate::combat::test_support::test_player_attacks());
+        let named_combat = crate::combat::CombatSettings {
+            data: Arc::new(data),
+            ..test_combat()
+        };
+        let mut named = Mobs::new(
+            vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)].into(),
+            &named_combat,
+        );
+        assert_eq!(respawned_by(&mut named, &times), Some(named_ms), "a named mob waits longer");
+    }
+
     #[test]
     fn a_dead_world_mob_respawns_after_its_time() {
         let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
@@ -3451,6 +4069,64 @@ mod tests {
         assert_eq!(at(&mobs, 0).x, SPAWN_X);
         let mob = mobs.get(entity).expect("mob");
         assert_eq!(mob.health.current(), mob.health.max());
+    }
+
+    /// Undying (dng-amrine2): with respawns off a dead mob stays dead past its time.
+    #[test]
+    fn with_respawns_off_a_dead_mob_stays_dead() {
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        mobs.set_no_respawns(true);
+        let entity = mob_entity(0);
+        let mob = mobs.get_mut(entity).expect("mob");
+        mob.health.take(mob.health.max());
+        mobs.died(entity, 0);
+        let respawn_ms = test_combat().named_respawn_ms.max(test_combat().mob_respawn_ms);
+        tick(&mut mobs, &[], respawn_ms * 3);
+        assert!(mobs.take_respawned().is_empty());
+        assert_eq!(mobs.state(entity), Some(MobState::Dead));
+    }
+
+    /// Undying (T389): with no dead mob a tick does not look for respawns or corpses; a death
+    /// sets the next look to its respawn time, and the corpse is watched until it is buried.
+    #[test]
+    fn respawns_and_corpses_are_looked_for_only_while_a_mob_is_dead() {
+        const DIED_MS: u64 = 100;
+        let mut mobs = mobs(vec![
+            spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+            spawn_at(SPAWN_X + 50.0, TEST_MOB, TEST_LEVEL),
+        ]);
+        mobs.set_cells(every);
+        tick(&mut mobs, &[], 10);
+        assert_eq!(mobs.respawn_check_ms, u64::MAX, "nothing to respawn");
+        assert_eq!(mobs.corpses().count(), 0);
+        let respawn_ms = test_combat().mob_respawn_ms;
+        for (index, died_ms) in [(0, DIED_MS), (1, DIED_MS + 5)] {
+            let entity = mob_entity(index);
+            let mob = mobs.get_mut(entity).expect("mob");
+            mob.health.take(mob.health.max());
+            mobs.died(entity, died_ms);
+        }
+        assert_eq!(mobs.respawn_check_ms, DIED_MS + respawn_ms, "the first death");
+        let mut corpses: Vec<(u64, u64)> = mobs.corpses().collect();
+        corpses.sort_unstable();
+        assert_eq!(
+            corpses,
+            [(mob_entity(0), DIED_MS), (mob_entity(1), DIED_MS + 5)]
+        );
+        mobs.bury(mob_entity(1));
+        tick(&mut mobs, &[], DIED_MS + respawn_ms - 1);
+        assert!(mobs.take_respawned().is_empty());
+        assert_eq!(mobs.corpse_watch.len(), 1, "the buried corpse is no longer watched");
+        tick(&mut mobs, &[], DIED_MS + respawn_ms);
+        assert_eq!(mobs.take_respawned(), [mob_entity(0)]);
+        assert_eq!(mobs.respawn_check_ms, DIED_MS + 5 + respawn_ms, "the second death");
+        tick(&mut mobs, &[], DIED_MS + 5 + respawn_ms);
+        assert_eq!(mobs.take_respawned(), [mob_entity(1)]);
+        assert_eq!(mobs.respawn_check_ms, u64::MAX);
+        tick(&mut mobs, &[], DIED_MS + 6 + respawn_ms);
+        assert!(mobs.corpse_watch.is_empty());
+        assert_eq!(mobs.corpses().count(), 0);
     }
 
     #[test]
@@ -3544,7 +4220,8 @@ mod tests {
             "awake until its sleep time"
         );
         // It falls asleep at its next tree tick after the sleep time.
-        let next_tick_ms = sleep_ms + crate::mob_ai::RETAIL_AI_RATES.idle_interval_ms;
+        let rates = crate::mob_ai::RETAIL_AI_RATES;
+        let next_tick_ms = sleep_ms + rates.idle_interval_ms.max(rates.unseen_interval_ms);
         run(
             &mut mobs,
             &[player_at(FAR_M * 4.0)],
@@ -3563,6 +4240,110 @@ mod tests {
         assert_eq!(awake, Some((MobState::Asleep, 3)));
     }
 
+    /// Undying (think rate): an awake mob with no player within the wake radius plus the margin
+    /// steps once a second; a hit brings its step at once, and with a target it steps every
+    /// tick (never slowed).
+    #[test]
+    fn an_alone_mob_steps_slowly_but_a_hit_mob_runs_at_full_rate() {
+        let rates = crate::mob_ai::RETAIL_AI_RATES;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        tick(&mut mobs, &[player_at(SPAWN_X + 50.0)], 0);
+        let away = SPAWN_X + mobs.wake_radius_m + rates.unseen_margin_m + 30.0;
+        let far = [player_at(away)];
+        const SETTLE_MS: u64 = 2_000;
+        run(&mut mobs, &far, TICK_MS, SETTLE_MS);
+        let before = mobs.brain_runs();
+        let until = SETTLE_MS + 3 * rates.unseen_interval_ms;
+        run(&mut mobs, &far, SETTLE_MS + TICK_MS, until);
+        let alone = mobs.brain_runs() - before;
+        assert!((2..=3).contains(&alone), "alone 3 s: {alone} steps");
+        let now = until + TICK_MS;
+        assert!(mobs.hurt(mob_entity(0), PLAYER, far[0].position, 1, now));
+        let before = mobs.brain_runs();
+        tick(&mut mobs, &far, now);
+        assert_eq!(mobs.brain_runs() - before, 1, "the hit mob steps at once");
+        // The attacker comes in: the mob takes it and steps every tick.
+        let near = [player_at(SPAWN_X + TEST_SIGHT_M / 2.0)];
+        tick(&mut mobs, &near, now + TICK_MS);
+        const TICKS: u64 = 10;
+        let before = mobs.brain_runs();
+        let from = now + 2 * TICK_MS;
+        run(&mut mobs, &near, from, from + (TICKS - 1) * TICK_MS);
+        assert!(
+            matches!(
+                mobs.state(mob_entity(0)),
+                Some(MobState::Chase | MobState::Attack)
+            ),
+            "{:?}",
+            mobs.state(mob_entity(0))
+        );
+        assert_eq!(mobs.brain_runs() - before, TICKS, "with a target, every tick");
+    }
+
+    /// Undying (think rate): a player running in from far is noticed as soon as without the
+    /// unseen rate (the margin puts the mob back on its rate long before its sight), and within
+    /// the recorded reaction (ledgers, `latency.out`: hostile cone p90 1,751 ms, crawler).
+    #[test]
+    fn an_approaching_player_is_noticed_as_without_the_unseen_rate() {
+        const RECORDED_CONE_P90_MS: u64 = 1_751;
+        const START_M: f32 = 400.0;
+        const MOUNT_MPS: f32 = 12.0;
+        const ALONE_MS: u64 = 5_000;
+        let noticed = |rates: crate::mob_ai::AiRates| {
+            let ai = crate::mob_ai::MobAi::new(
+                crate::mob_ai::test_support::test_ai_data(),
+                rates,
+                [(
+                    lowercase_crc32(TEST_MOB),
+                    crate::mob_ai::test_support::TEST_ASSET,
+                )]
+                .into_iter()
+                .collect(),
+            );
+            let combat = crate::combat::CombatSettings {
+                ai: Arc::new(ai),
+                ..test_combat()
+            };
+            let mut mobs = Mobs::new(
+                vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)].into(),
+                &combat,
+            );
+            mobs.set_cells(every);
+            tick(&mut mobs, &[player_at(SPAWN_X + 60.0)], 0);
+            run(&mut mobs, &[player_at(SPAWN_X + START_M)], TICK_MS, ALONE_MS);
+            let mut sight_ms = None;
+            let mut now = ALONE_MS + TICK_MS;
+            loop {
+                let run_s = (now - ALONE_MS) as f32 / MS_PER_S;
+                let distance = (START_M - MOUNT_MPS * run_s).max(0.0);
+                if distance <= TEST_SIGHT_M && sight_ms.is_none() {
+                    sight_ms = Some(now);
+                }
+                tick(&mut mobs, &[player_at(SPAWN_X + distance)], now);
+                if matches!(
+                    mobs.state(mob_entity(0)),
+                    Some(MobState::Chase | MobState::Attack)
+                ) {
+                    return now - sight_ms.unwrap_or(now);
+                }
+                assert!(now < ALONE_MS + 60_000, "never noticed");
+                now += TICK_MS;
+            }
+        };
+        let rates = crate::mob_ai::RETAIL_AI_RATES;
+        let slow = noticed(rates);
+        let off = noticed(crate::mob_ai::AiRates {
+            unseen_interval_ms: 0,
+            ..rates
+        });
+        assert!(
+            slow <= off + rates.idle_interval_ms,
+            "unseen rate {slow} ms, without {off} ms"
+        );
+        assert!(slow <= RECORDED_CONE_P90_MS, "{slow} ms");
+    }
+
     #[test]
     fn a_mob_away_from_home_does_not_fall_asleep() {
         const AWAY_M: f32 = 30.0;
@@ -3578,7 +4359,8 @@ mod tests {
         );
         mobs.get_mut(mob_entity(1)).expect("mob").position.x += AWAY_M;
         let sleep_ms = test_combat().sleep_after_ms;
-        let next_tick_ms = sleep_ms + crate::mob_ai::RETAIL_AI_RATES.idle_interval_ms;
+        let rates = crate::mob_ai::RETAIL_AI_RATES;
+        let next_tick_ms = sleep_ms + rates.idle_interval_ms.max(rates.unseen_interval_ms);
         let nobody = [player_at(FAR_M * 4.0)];
         run(&mut mobs, &nobody, TICK_MS, next_tick_ms + TICK_MS);
         assert_eq!(mobs.state(mob_entity(0)), Some(MobState::Asleep), "at home");
@@ -4032,7 +4814,90 @@ mod retail_tests {
     }
 
     fn retail_data() -> AiData {
-        AiData::load(&nw_content::layout::repo_layout()).expect("run `content-tool ai-data` first")
+        // `HARNESS_CONTENT_DIR`: measure an AI data file built elsewhere.
+        let layout = match std::env::var("HARNESS_CONTENT_DIR") {
+            Ok(dir) => {
+                let live = nw_content::layout::repo_layout();
+                nw_content::layout::ContentLayout::open(dir, live.client_build())
+                    .expect("content layout")
+            }
+            Err(_) => nw_content::layout::repo_layout(),
+        };
+        AiData::load(&layout).expect("run `content-tool ai-data` first")
+    }
+
+    /// Undying (missing trees): one `INV` line per creature slice whose named tree Server.pak
+    /// lacks: slice, named tree, how it runs, the tree it runs, mob-table rows, spawns (open
+    /// world, other levels).
+    fn inventory_trees() {
+        const JANSZOON: &str = "damned_firstmate_2h_anchor_basebehavior";
+        let data = retail_data();
+        let layout = nw_content::layout::repo_layout();
+        let prefabs = nw_content::mob_prefabs::MobPrefabs::load(&layout).expect("mob prefabs");
+        let arch_of = |asset: &[u8; ASSET_ID_LEN]| {
+            data.creatures
+                .binary_search_by(|creature| creature.asset.cmp(asset))
+                .ok()
+                .map(|index| data.creatures[index].archetype as usize)
+        };
+        let mut rows = vec![0_u32; data.archetypes.len()];
+        for ((_, asset), prefab) in prefabs.iter() {
+            if !prefab.is_object()
+                && let Some(arch) = arch_of(&asset)
+            {
+                rows[arch] += 1;
+            }
+        }
+        let defaults: HashMap<u32, [u8; ASSET_ID_LEN]> = prefabs.default_assets().collect();
+        let mut spawns = vec![(0_u32, 0_u32); data.archetypes.len()];
+        for level in layout
+            .levels_with(nw_content::layout::WORLD)
+            .expect("levels")
+        {
+            let Ok(world) = nw_world::WorldFile::load(&layout, &level) else {
+                continue;
+            };
+            for vitals in &world.vitals {
+                if let Some(arch) = defaults.get(&vitals.vitals_id).and_then(|a| arch_of(a)) {
+                    if level == "newworld_vitaeeterna" {
+                        spawns[arch].0 += 1;
+                    } else {
+                        spawns[arch].1 += 1;
+                    }
+                }
+            }
+        }
+        for (index, arch) in data.archetypes.iter().enumerate() {
+            for reference in &arch.trees {
+                let named = data.name(reference.path);
+                let bound = reference
+                    .tree
+                    .map(|tree| data.name(data.trees[tree as usize].path));
+                let rebuilt = reference
+                    .tree
+                    .and_then(|tree| data.trees[tree as usize].root)
+                    .is_some_and(|root| {
+                        data.name(data.nodes[root as usize].name)
+                            .starts_with("Undying_Reconstructed_")
+                    });
+                let status = match bound {
+                    None => "none",
+                    Some(path) if path.contains("#grid:") => "grid",
+                    Some(_) if rebuilt => "reconstructed",
+                    Some(path) if path == named && path.contains(JANSZOON) => "stand-in",
+                    Some(path) if path == named => continue,
+                    Some(_) => "sibling",
+                };
+                println!(
+                    "INV\t{}\t{named}\t{status}\t{}\t{}\t{}\t{}",
+                    data.name(arch.slice),
+                    bound.unwrap_or("-"),
+                    rows[index],
+                    spawns[index].0,
+                    spawns[index].1
+                );
+            }
+        }
     }
 
     /// Mobs of the vitals ids `kinds`, each shown with its slice asset, on the retail trees.
@@ -4049,7 +4914,21 @@ mod retail_tests {
         );
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
-        combat.ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
+        let animations = nw_content::creature_animations::CreatureAnimations::load(
+            &nw_content::layout::repo_layout(),
+        )
+        .unwrap_or_default();
+        combat.ai = Arc::new(
+            MobAi::new(retail_data(), AiRates::default(), looks)
+                .with_collider_radii(
+                    animations.iter().filter_map(|(asset, creature)| {
+                        Some((*asset, creature.collider_radius_m()?))
+                    }),
+                )
+                .with_standoffs(animations.iter().filter_map(|(asset, creature)| {
+                    Some((*asset, crate::mob_ai::standoff_m(&creature.slice)?))
+                })),
+        );
         let mut mobs = Mobs::new(spawns.into(), &combat);
         mobs.set_cells(every);
         mobs
@@ -4132,6 +5011,53 @@ mod retail_tests {
         }
         assert!(rises > 0, "it raises its block while it fights");
         assert!(attacks > 0, "it attacks while it fights");
+    }
+
+    /// Undying (T152): a retail boar whose spawn stands 5 m over the floor (a structure the
+    /// floor data lacks: a hole) lands on the floor; its tree's `ResetToHome`
+    /// (`Spawn_Pos GreaterThan 1.0`, the height counted beyond 2 m) must not hold it in a reset
+    /// forever at its home. Content-needing.
+    #[test]
+    #[ignore]
+    fn a_retail_boar_over_a_floor_hole_does_not_loop_its_reset() {
+        const BOAR_ID: &str = "Retail_Boar";
+        const OVER_M: f32 = 5.0;
+        const MINUTE_MS: u64 = 60_000;
+        // Out of its ambient sight (12 m) and in the wake radius.
+        let watcher = player_at(SPAWN_X + 50.0);
+        // `old_home`: the home put back at the spawn height after the landing (the rule before).
+        let run_one = |old_home: bool| {
+            let mut spawn = spawn_at(SPAWN_X, BOAR_ID, TEST_LEVEL);
+            spawn.position[2] = HEIGHT + OVER_M;
+            let mut mobs = retail_mobs(vec![spawn], &[(BOAR_ID, asset(BOAR))]);
+            let mut returning = 0_u32;
+            let mut ticks = 0_u32;
+            for now in (0..MINUTE_MS).step_by(TICK_MS as usize) {
+                mobs.tick(&[watcher], now, &Flat, 1);
+                if now == 0 && old_home {
+                    if let Some(Mob {
+                        mind: Mind::Tree(mind),
+                        ..
+                    }) = mobs.live.get_mut(&0).map(|mob| &mut **mob)
+                    {
+                        let mut home = mind.home();
+                        home.z = HEIGHT + OVER_M;
+                        mind.set_home_for_test(home);
+                    }
+                }
+                ticks += 1;
+                if mobs.state(mob_entity(0)) == Some(MobState::Return) {
+                    returning += 1;
+                }
+            }
+            (returning, ticks, at(&mobs, 0).z)
+        };
+        let (old_returning, ticks, _) = run_one(true);
+        println!("T152 boar over a hole, home at the spawn height (before): {old_returning} of {ticks} ticks in a reset");
+        let (returning, ticks, z) = run_one(false);
+        println!("T152 boar over a hole, home on the floor (after): {returning} of {ticks} ticks in a reset");
+        assert_eq!(z, HEIGHT, "it stands on the floor");
+        assert!(returning * 10 < ticks, "{returning} of {ticks} ticks in a reset");
     }
 
     #[test]
@@ -6592,7 +7518,11 @@ mod retail_tests {
         ];
 
         let data = retail_data();
-        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ai = MobAi::new(
+            data,
+            AiRates::default().without_notice_hold(),
+            LookAssets::new(),
+        );
         for ftue in FTUE_SLICES {
             if let Some(index) = ai
                 .data()
@@ -6819,5 +7749,734 @@ mod retail_tests {
             moved > WANDERS_M,
             "it wanders: {moved} m from its spawn at the most"
         );
+    }
+
+    /// The real ground of the open world with the walk map on or off (as [`real_ground`]).
+    fn real_ground_with_map(with_map: bool) -> RealGround {
+        let ground = real_ground();
+        nw_sim_core::walk_map::WalkMapGround::new(
+            ground.ground().clone(),
+            nw_sim_core::walk_map::MOB_BODY,
+            with_map,
+        )
+    }
+
+    /// Undying (T380): what one mob way search costs on the real level, near Janszoon's beach
+    /// (the sea is near): goals all around at 20, 40 and 60 m, with the walk map off, cold and
+    /// warm, and how much a tick thread's reads of the map slow while four searches build it.
+    /// Run with `cargo test --release -p sim --features local-data way_search_cost --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measure: prints the cost of real way searches"]
+    #[allow(clippy::print_stdout)]
+    fn way_search_cost_on_the_real_level() {
+        use nw_sim_core::walk_map::{MOB_BODY, SizedGround};
+
+        use crate::mob_path::find_path;
+        const DIRECTIONS: usize = 16;
+        let from = Position {
+            x: JANSZOON_SPAWN[0],
+            y: JANSZOON_SPAWN[1],
+            z: JANSZOON_SPAWN[2],
+        };
+        let goals: Vec<Position> = [20.0_f32, 40.0, 60.0]
+            .iter()
+            .flat_map(|&distance| {
+                (0..DIRECTIONS).map(move |turn| {
+                    let angle = turn as f32 * std::f32::consts::TAU / DIRECTIONS as f32;
+                    (distance, angle)
+                })
+            })
+            .map(|(distance, angle)| {
+                let (x, y) = (
+                    from.x + distance * angle.cos(),
+                    from.y + distance * angle.sin(),
+                );
+                Position { x, y, z: from.z }
+            })
+            .collect();
+        let level = real_ground_with_map(false);
+        let goals: Vec<Position> = goals
+            .into_iter()
+            .map(|goal| Position {
+                z: level.height_at(goal.x, goal.y).unwrap_or(goal.z),
+                ..goal
+            })
+            .collect();
+        for (label, with_map) in [("map off", false), ("map on", true)] {
+            let ground = real_ground_with_map(with_map);
+            let sized = SizedGround::new(&ground, MOB_BODY.radius_m);
+            for pass in ["cold", "warm"] {
+                let mut found = (0_u32, Duration::ZERO);
+                let mut none = (0_u32, Duration::ZERO, Duration::ZERO);
+                let mut lines = Duration::ZERO;
+                for goal in &goals {
+                    let started = Instant::now();
+                    let _ = crate::mob_ai::floor_line(&sized, from, *goal, None);
+                    lines += started.elapsed();
+                    let started = Instant::now();
+                    let plan = find_path(&sized, from, *goal, None, false);
+                    let took = started.elapsed();
+                    if plan.as_ref().is_some_and(|plan| plan.complete) {
+                        found.0 += 1;
+                        found.1 += took;
+                    } else {
+                        none.0 += 1;
+                        none.1 += took;
+                        none.2 = none.2.max(took);
+                    }
+                }
+                println!(
+                    "{label} {pass}: found {} avg {:?}; none {} avg {:?} max {:?}; straight lines avg {:?}",
+                    found.0,
+                    found.1 / found.0.max(1),
+                    none.0,
+                    none.1 / none.0.max(1),
+                    none.2,
+                    lines / u32::try_from(goals.len()).unwrap_or(1),
+                );
+            }
+        }
+        // A tick thread's reads of warm map cells, alone and while four searches build cold cells
+        // elsewhere on the level.
+        const READS: u32 = 200_000;
+        let ground = Arc::new(real_ground_with_map(true));
+        let sized = SizedGround::new(&*ground, MOB_BODY.radius_m);
+        let probes: Vec<Position> = (0..64)
+            .map(|step| Position {
+                x: from.x + (step % 8) as f32 * 0.25,
+                y: from.y + (step / 8) as f32 * 0.25,
+                z: from.z,
+            })
+            .collect();
+        let read_all = || {
+            let started = Instant::now();
+            let mut closed = 0_u32;
+            for read in 0..READS {
+                closed += u32::from(sized.no_stand(probes[read as usize % probes.len()]));
+            }
+            (started.elapsed(), closed)
+        };
+        let _ = read_all();
+        let (alone, _) = read_all();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let searchers: Vec<_> = (0..4)
+            .map(|thread| {
+                let (ground, stop) = (Arc::clone(&ground), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let sized = SizedGround::new(&*ground, MOB_BODY.radius_m);
+                    let mut searches = 0_u32;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Fresh places each time: 200 m apart, in a row per thread.
+                        let start = Position {
+                            x: from.x - 400.0 - 200.0 * searches as f32,
+                            y: from.y + 200.0 * thread as f32,
+                            z: from.z,
+                        };
+                        let start = Position {
+                            z: ground.height_at(start.x, start.y).unwrap_or(start.z),
+                            ..start
+                        };
+                        let goal = Position {
+                            x: start.x + 30.0,
+                            ..start
+                        };
+                        let _ = find_path(&sized, start, goal, None, false);
+                        searches += 1;
+                    }
+                    searches
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let (contended, _) = read_all();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let searches: u32 = searchers
+            .into_iter()
+            .map(|searcher| searcher.join().expect("a searcher"))
+            .sum();
+        println!(
+            "{READS} warm map reads: alone {alone:?}, with 4 cold searches {contended:?} ({searches} searches ran)"
+        );
+    }
+
+    /// Undying (mob behaviour from recordings): the measuring harness. One mob of each slice of
+    /// `HARNESS_SLICES` (`id:assethex,...`) against a scripted player on flat ground; prints one
+    /// `HARNESS` line per event. `cargo test -p sim --lib --features local-data harness_mob_behaviour
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measure: prints what retail-tree mobs do against a scripted player"]
+    fn harness_mob_behaviour() {
+        const RUN_MPS: f32 = 5.5;
+        const START_M: f32 = 40.0;
+        const STAND_M: f32 = 2.0;
+        const FIGHT_MS: u64 = 40_000;
+        const AWAY_MS: u64 = 60_000;
+        if let Ok(path) = std::env::var("HARNESS_TREE") {
+            let data = retail_data();
+            let tree = data.tree(&path).expect("tree");
+            for (index, name) in data.names.iter().enumerate() {
+                println!("NAME {index} {name}");
+            }
+            for (index, key) in data.keys.iter().enumerate() {
+                println!("KEY {index} {}", data.name(*key));
+            }
+            let mut stack: Vec<(nw_ai::node::NodeId, usize)> =
+                tree.root.into_iter().map(|root| (root, 0)).collect();
+            let mut printed = 0;
+            while let Some((id, depth)) = stack.pop() {
+                printed += 1;
+                if printed > 4000 {
+                    break;
+                }
+                let node = data.node(id);
+                let mut kind = format!("{:?}", node.kind);
+                kind.truncate(400);
+                println!(
+                    "TREE {}{} u={} {}",
+                    "  ".repeat(depth),
+                    data.name(node.name),
+                    node.utility,
+                    kind
+                );
+                let mut next: Vec<nw_ai::node::NodeId> = data.children(id).to_vec();
+                next.extend(node.kind.child());
+                for child in next.into_iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        if std::env::var("HARNESS_NAVSCAN").is_ok() {
+            let data = retail_data();
+            for arch in &data.archetypes {
+                for nav in &arch.nav_configs {
+                    println!(
+                        "NAVSCAN {} {} max={} min={} acc={}",
+                        data.name(arch.slice),
+                        data.name(nav.kind),
+                        nav.max_speed,
+                        nav.min_speed,
+                        nav.linear_acceleration
+                    );
+                }
+            }
+        }
+        if std::env::var("HARNESS_INVENTORY").is_ok() {
+            inventory_trees();
+        }
+        let list = std::env::var("HARNESS_SLICES").unwrap_or_default();
+        for item in list.split(',').filter(|item| !item.is_empty()) {
+            let (id, hex) = item.split_once(':').expect("id:asset");
+            // `@slice`: the first creature of that slice (file name without extension).
+            let named;
+            let hex = match hex.strip_prefix('@') {
+                Some(slice) => {
+                    let data = retail_data();
+                    let wanted = format!("/{slice}.dynamicslice").to_lowercase();
+                    let creature = data
+                        .creatures
+                        .iter()
+                        .find(|creature| {
+                            let arch = &data.archetypes[creature.archetype as usize];
+                            data.name(arch.slice).to_lowercase().ends_with(&wanted)
+                        })
+                        .expect("slice");
+                    named = creature
+                        .asset
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    println!("HARNESS {id} asset {named}");
+                    named.as_str()
+                }
+                None => hex,
+            };
+            {
+                let data = retail_data();
+                let arch_index = data
+                    .creatures
+                    .iter()
+                    .find(|creature| creature.asset == asset(hex))
+                    .map(|creature| creature.archetype as usize)
+                    .expect("creature");
+                let arch = &data.archetypes[arch_index];
+                println!(
+                    "HARNESS {id} vision ambient={:?} combat={:?} group={:?} delay={:?}",
+                    arch.ambient_vision,
+                    arch.combat_vision,
+                    arch.group_aggro_distance,
+                    arch.aggro_delay_override_s
+                );
+                for nav in &arch.nav_configs {
+                    println!(
+                        "HARNESS {id} nav {} max={} min={} turn={} acc={} dec={} arrive={} teleport={} start={:?} turnact={:?}",
+                        data.name(nav.kind),
+                        nav.max_speed,
+                        nav.min_speed,
+                        nav.turn_rate_deg,
+                        nav.linear_acceleration,
+                        nav.linear_deceleration,
+                        nav.arrival_threshold,
+                        nav.teleport,
+                        nav.start_action.map(|n| data.name(n)),
+                        nav.turn_action.map(|n| data.name(n))
+                    );
+                }
+                for (key, value) in &arch.config {
+                    println!("HARNESS {id} config {} {:?}", data.key_name(*key), value);
+                }
+                if let Some(grid) = arch.grid.and_then(|grid| data.grids.get(grid as usize)) {
+                    for (task, action) in &grid.tasks {
+                        let action = &data.cage_actions[*action as usize];
+                        for variant in &action.variants {
+                            let windows: Vec<String> = variant
+                                .windows
+                                .iter()
+                                .map(|w| {
+                                    let params: Vec<String> = w
+                                        .params
+                                        .iter()
+                                        .map(|(k, v)| {
+                                            format!("{}={}", data.name(*k), data.name(*v))
+                                        })
+                                        .collect();
+                                    format!(
+                                        "{}@{}..{:?}[{}]",
+                                        data.name(w.kind),
+                                        w.start_s,
+                                        w.end_s,
+                                        params.join(";")
+                                    )
+                                })
+                                .collect();
+                            println!(
+                                "HARNESS {id} task {} frag={} len={:?} tags={} windows={}",
+                                data.name(*task),
+                                data.name(action.fragment),
+                                variant.length,
+                                variant
+                                    .tags
+                                    .iter()
+                                    .map(|t| data.name(*t))
+                                    .collect::<Vec<_>>()
+                                    .join("+"),
+                                windows.join(" | ")
+                            );
+                        }
+                    }
+                }
+            }
+            for scenario in ["front", "behind", "walkbehind", "flee", "hurt"] {
+                let mut mobs =
+                    retail_mobs(vec![spawn_at(SPAWN_X, id, TEST_LEVEL)], &[(id, asset(hex))]);
+                let mob = mob_entity(0);
+                let home = at(&mobs, 0);
+                let sign = if scenario.contains("behind") {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let pace = if scenario == "walkbehind" {
+                    1.5
+                } else {
+                    RUN_MPS
+                };
+                let mut player = Position {
+                    y: home.y + sign * START_M,
+                    ..home
+                };
+                let mut serial = None;
+                let mut had = None;
+                let mut aggro_ms = None;
+                let mut last = home;
+                let mut away_from: Option<u64> = None;
+                let mut returning = false;
+                let end = match scenario {
+                    "flee" => FIGHT_MS + AWAY_MS,
+                    "front" => 3 * FIGHT_MS,
+                    _ => FIGHT_MS,
+                };
+                let mut now = 0;
+                while now <= end {
+                    let mob_at = at(&mobs, 0);
+                    match scenario {
+                        "hurt" => {
+                            player = Position {
+                                y: home.y + 6.0,
+                                ..home
+                            };
+                            if now == 0 {
+                                mobs.hurt(mob, PLAYER, player, 10, 0);
+                                // The hit's reaction, as the world plays it: the passive boar's
+                                // `Alerted` tag comes with it.
+                                mobs.react(mob, 0, 775);
+                                if let Some(m) = mobs.get_mut(mob) {
+                                    m.health.take(m.health.max() / 2);
+                                }
+                            }
+                        }
+                        _ if aggro_ms.is_some()
+                            && scenario == "flee"
+                            && now > aggro_ms.unwrap_or(0) + 3_000 =>
+                        {
+                            away_from.get_or_insert(now);
+                            player.y += RUN_MPS * TICK_MS as f32 / 1000.0;
+                        }
+                        _ => {
+                            let gap = player.horizontal_distance(mob_at);
+                            if gap > STAND_M {
+                                let step = (pace * TICK_MS as f32 / 1000.0).min(gap - STAND_M);
+                                player.x += (mob_at.x - player.x) / gap * step;
+                                player.y += (mob_at.y - player.y) / gap * step;
+                            }
+                        }
+                    }
+                    let seen = [Seen {
+                        entity: PLAYER,
+                        position: player,
+                    }];
+                    let hits = mobs.tick(&seen, now, &Flat, 1);
+                    let mob_at = at(&mobs, 0);
+                    let d = player.horizontal_distance(mob_at);
+                    let target = mobs.target(mob);
+                    let bearing = mobs.facing(mob).map_or(f32::NAN, |yaw| {
+                        nw_sim_core::yaw_gap(yaw, nw_sim_core::yaw_toward(mob_at, player))
+                            .to_degrees()
+                    });
+                    if target.is_some() && had.is_none() && aggro_ms.is_none() {
+                        aggro_ms = Some(now);
+                        println!("HARNESS {id} {scenario} aggro t={now} d={d:.2} b={bearing:.1}");
+                    }
+                    if aggro_ms.is_none() && now % 330 == 0 {
+                        println!("HARNESS {id} {scenario} look t={now} d={d:.2} b={bearing:.1}");
+                    }
+                    had = target;
+                    if let Some((shown, action, fragment)) = mobs.shown(mob)
+                        && serial != Some(shown.serial)
+                    {
+                        serial = Some(shown.serial);
+                        println!(
+                            "HARNESS {id} {scenario} frag t={} f={fragment} a={action} d={d:.2} home={:.2}",
+                            shown.started_ms,
+                            mob_at.horizontal_distance(home)
+                        );
+                    }
+                    for hit in hits {
+                        let since = mobs.shown(mob).map(|(shown, _, f)| {
+                            (now.saturating_sub(shown.started_ms), f.to_owned())
+                        });
+                        println!(
+                            "HARNESS {id} {scenario} hit t={now} row={} d={d:.2} since={since:?}",
+                            hit.strike
+                                .as_ref()
+                                .map_or("-", |strike| strike.row.as_str())
+                        );
+                    }
+                    let back = mobs.get(mob).is_some_and(|m| m.returning(mobs.ai()));
+                    if back != returning {
+                        returning = back;
+                        println!(
+                            "HARNESS {id} {scenario} returning={back} t={now} home={:.2} d={d:.2} health={:?}",
+                            mob_at.horizontal_distance(home),
+                            mobs.health(mob)
+                        );
+                    }
+                    let v = mob_at.horizontal_distance(last) / (TICK_MS as f32 / 1000.0);
+                    if now % 330 == 0 {
+                        println!(
+                            "HARNESS {id} {scenario} pos t={now} v={v:.2} d={d:.2} home={:.2} health={:?} x={:.2} y={:.2}",
+                            mob_at.horizontal_distance(home),
+                            mobs.health(mob),
+                            mob_at.x,
+                            mob_at.y
+                        );
+                    }
+                    last = mob_at;
+                    now += TICK_MS;
+                }
+            }
+        }
+    }
+
+    /// t-08: what the mobs' way searches ask the ground on the real level and how often the same
+    /// question comes again, over the search's own cache (a measure). Run with `cargo test
+    /// --release -p sim --lib --features local-data way_search_ground_asks -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "a measure: prints the ground asks of real way searches"]
+    #[allow(clippy::print_stdout, clippy::too_many_lines)]
+    fn way_search_ground_asks_on_the_real_level() {
+        use std::cell::RefCell;
+
+        use nw_sim_core::walk_map::{MOB_BODY, SizedGround};
+
+        use crate::mob_path::find_path;
+
+        #[derive(Default)]
+        struct Asks {
+            floors: Vec<([u32; 3], Option<f32>)>,
+            blocked: Vec<[u32; 6]>,
+            solids: u64,
+            no_stand: Vec<[u32; 3]>,
+            closed: Vec<[u32; 3]>,
+            nanos: [u128; 4],
+        }
+        struct Counted<G> {
+            ground: G,
+            asks: RefCell<Asks>,
+        }
+        fn bits(at: Position) -> [u32; 3] {
+            [at.x.to_bits(), at.y.to_bits(), at.z.to_bits()]
+        }
+        impl<G: Ground> Ground for Counted<G> {
+            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                self.ground.height_at(x, y)
+            }
+            fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+                let started = Instant::now();
+                let floor = self.ground.floor_at(x, y, z);
+                self.asks.borrow_mut().nanos[0] += started.elapsed().as_nanos();
+                self.asks
+                    .borrow_mut()
+                    .floors
+                    .push(([x.to_bits(), y.to_bits(), z.to_bits()], floor));
+                floor
+            }
+            fn blocked(&self, from: Position, to: Position) -> bool {
+                let ([a, b, c], [d, e, f]) = (bits(from), bits(to));
+                self.asks.borrow_mut().blocked.push([a, b, c, d, e, f]);
+                let started = Instant::now();
+                let blocked = self.ground.blocked(from, to);
+                self.asks.borrow_mut().nanos[1] += started.elapsed().as_nanos();
+                blocked
+            }
+            fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+                self.ground.wall(from, to)
+            }
+            fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+                self.asks.borrow_mut().solids += 1;
+                let started = Instant::now();
+                let solid = self.ground.first_solid(from, to);
+                self.asks.borrow_mut().nanos[3] += started.elapsed().as_nanos();
+                solid
+            }
+            fn road_share(&self, x: f32, y: f32) -> f32 {
+                self.ground.road_share(x, y)
+            }
+            fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
+                self.ground.water_surface(x, y, sea_level_m)
+            }
+            fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
+                self.ground.water_flags(x, y)
+            }
+            fn no_stand(&self, feet: Position) -> bool {
+                self.asks.borrow_mut().no_stand.push(bits(feet));
+                let started = Instant::now();
+                let no_stand = self.ground.no_stand(feet);
+                self.asks.borrow_mut().nanos[2] += started.elapsed().as_nanos();
+                no_stand
+            }
+            fn closed_by_walk_map(&self, feet: Position) -> bool {
+                self.asks.borrow_mut().closed.push(bits(feet));
+                self.ground.closed_by_walk_map(feet)
+            }
+            fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+                self.asks.borrow_mut().no_stand.push(bits(feet));
+                self.ground.no_stand_sized(feet, radius_m)
+            }
+            fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+                self.asks.borrow_mut().closed.push(bits(feet));
+                self.ground.closed_by_walk_map_sized(feet, radius_m)
+            }
+            fn walk_radius_m(&self) -> f32 {
+                self.ground.walk_radius_m()
+            }
+        }
+        fn hash_plan(hasher: &mut impl std::hash::Hasher, plan: Option<&crate::mob_path::PathPlan>) {
+            use std::hash::Hash;
+            plan.map(|plan| {
+                (
+                    plan.complete,
+                    plan.off_map,
+                    plan.points.iter().map(|point| bits(*point)).collect::<Vec<_>>(),
+                )
+            })
+            .hash(hasher);
+        }
+        const DIRECTIONS: usize = 8;
+        const STARTS: usize = 24;
+        let plain = real_ground();
+        let spawns: Vec<[f32; 3]> = plain
+            .ground()
+            .terrain()
+            .vitals
+            .iter()
+            .map(|spawn| spawn.position)
+            .collect();
+        let level = &plain;
+        let starts: Vec<Position> = std::iter::once(JANSZOON_SPAWN)
+            .chain(
+                spawns
+                    .iter()
+                    .step_by((spawns.len() / STARTS).max(1))
+                    .copied(),
+            )
+            .take(STARTS)
+            .map(|[x, y, z]| Position { x, y, z })
+            .collect();
+        let jobs: Vec<(Position, Position)> = starts
+            .iter()
+            .flat_map(|&from| {
+                [20.0_f32, 40.0].into_iter().flat_map(move |distance| {
+                    (0..DIRECTIONS).map(move |turn| {
+                        let angle = turn as f32 * std::f32::consts::TAU / DIRECTIONS as f32;
+                        let (x, y) = (
+                            from.x + distance * angle.cos(),
+                            from.y + distance * angle.sin(),
+                        );
+                        let z = level.height_at(x, y).unwrap_or(from.z);
+                        (from, Position { x, y, z })
+                    })
+                })
+            })
+            .collect();
+        for (label, with_map) in [("map off", false), ("map on", true)] {
+            let bottom = Counted {
+                ground: plain.ground().clone(),
+                asks: RefCell::default(),
+            };
+            let ground =
+                nw_sim_core::walk_map::WalkMapGround::new(&bottom, MOB_BODY, with_map);
+            let sized = SizedGround::new(&ground, MOB_BODY.radius_m);
+            for pass in ["cold", "warm"] {
+                *bottom.asks.borrow_mut() = Asks::default();
+                let top = Counted {
+                    ground: &sized as &dyn Ground,
+                    asks: RefCell::default(),
+                };
+                // Per search: asks, distinct columns of the floor asks, floor asks of a column
+                // asked before whose answer equals one of that column's, blocked asks whose
+                // reverse was asked.
+                let (mut columns, mut same_answer, mut near_answer, mut reverse) =
+                    (0_usize, 0_usize, 0_usize, 0_usize);
+                let mut z_cm = 0_usize;
+                let (mut all_floors, mut all_blocked) = (
+                    std::collections::HashSet::new(),
+                    std::collections::HashSet::new(),
+                );
+                let (mut floor_asks, mut blocked_asks, mut stand_asks, mut closed_asks) =
+                    (0_usize, 0_usize, 0_usize, 0_usize);
+                let mut stand_columns = 0_usize;
+                let mut found = 0_usize;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                let started = Instant::now();
+                for (from, to) in &jobs {
+                    *top.asks.borrow_mut() = Asks::default();
+                    let plan = find_path(&top, *from, *to, None, false);
+                    hash_plan(&mut hasher, plan.as_ref());
+                    found += usize::from(plan.is_some_and(|plan| plan.complete));
+                    let asks = top.asks.borrow();
+                    floor_asks += asks.floors.len();
+                    blocked_asks += asks.blocked.len();
+                    stand_asks += asks.no_stand.len();
+                    closed_asks += asks.closed.len();
+                    let mut by_column: HashMap<[u32; 2], Vec<Option<f32>>> = HashMap::new();
+                    let mut by_cm = std::collections::HashSet::new();
+                    for (key, floor) in &asks.floors {
+                        all_floors.insert(*key);
+                        let column = by_column.entry([key[0], key[1]]).or_default();
+                        if column
+                            .iter()
+                            .any(|known| known.map(f32::to_bits) == floor.map(f32::to_bits))
+                        {
+                            same_answer += 1;
+                        }
+                        if column.iter().any(|known| match (known, floor) {
+                            (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+                            (None, None) => true,
+                            _ => false,
+                        }) {
+                            near_answer += 1;
+                        }
+                        column.push(*floor);
+                        let z = f32::from_bits(key[2]);
+                        by_cm.insert([key[0], key[1], (z * 100.0).round().to_bits()]);
+                    }
+                    columns += by_column.len();
+                    z_cm += by_cm.len();
+                    let pairs: std::collections::HashSet<[u32; 6]> =
+                        asks.blocked.iter().copied().collect();
+                    for pair in &asks.blocked {
+                        all_blocked.insert(*pair);
+                        let [a, b, c, d, e, f] = *pair;
+                        reverse += usize::from(pairs.contains(&[d, e, f, a, b, c]));
+                    }
+                    let stand_xy: std::collections::HashSet<[u32; 2]> = asks
+                        .no_stand
+                        .iter()
+                        .map(|key| [key[0], key[1]])
+                        .collect();
+                    stand_columns += stand_xy.len();
+                }
+                let took = started.elapsed();
+                let below = bottom.asks.borrow();
+                println!(
+                    "ASKS {label} {pass}: {} searches ({found} found, ways {:016x}) in {took:?}; search asks: floor {floor_asks} (columns {columns}, same answer as an earlier ask of the column {same_answer}, within 1 mm {near_answer}, distinct at 1 cm z {z_cm}, distinct over all searches {}), blocked {blocked_asks} (reverse asked too {reverse}, distinct over all searches {}), no_stand {stand_asks} (columns {stand_columns}), closed {closed_asks}; level ground under the map: floor {}, blocked {}, first_solid {}, no_stand {}; ms floor {} blocked {} no_stand {} first_solid {}",
+                    jobs.len(),
+                    std::hash::Hasher::finish(&hasher),
+                    all_floors.len(),
+                    all_blocked.len(),
+                    below.floors.len(),
+                    below.blocked.len(),
+                    below.solids,
+                    below.no_stand.len(),
+                    below.nanos[0] / 1_000_000,
+                    below.nanos[1] / 1_000_000,
+                    below.nanos[2] / 1_000_000,
+                    below.nanos[3] / 1_000_000,
+                );
+            }
+        }
+        // The same searches on a pool thread, as the live sim runs them; "moved": each from its
+        // own place a fraction of a cell off its start, as a mob that walked asks again.
+        let moved: Vec<(Position, Position)> = jobs
+            .iter()
+            .enumerate()
+            .map(|(index, (from, to))| {
+                let shift = (index as f32 * 0.137).fract();
+                let x = from.x + shift;
+                let y = from.y + (index as f32 * 0.291).fract();
+                let z = level.height_at(x, y).unwrap_or(from.z);
+                (Position { x, y, z }, *to)
+            })
+            .collect();
+        for (label, with_map) in [("map off", false), ("map on", true)] {
+            let ground: Arc<dyn Ground + Send + Sync> = Arc::new(real_ground_with_map(with_map));
+            let pool = crate::mob_path::PathPool::new(ground, 1, Duration::from_secs(3_600))
+                .expect("a pool");
+            for (pass, asks) in [("cold", &jobs), ("warm", &jobs), ("moved", &moved)] {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                let mut found = 0_usize;
+                let started = Instant::now();
+                for (from, to) in asks {
+                    pool.ask(0, *from, *to, None, MOB_BODY.radius_m, false)
+                        .expect("room");
+                    let answer = loop {
+                        if let Some(answer) = pool.answers().pop() {
+                            break answer;
+                        }
+                        std::thread::sleep(Duration::from_micros(200));
+                    };
+                    hash_plan(&mut hasher, answer.plan.as_ref());
+                    found += usize::from(answer.plan.is_some_and(|plan| plan.complete));
+                }
+                println!(
+                    "POOL {label} {pass}: {} searches ({found} found, ways {:016x}) in {:?}",
+                    jobs.len(),
+                    std::hash::Hasher::finish(&hasher),
+                    started.elapsed(),
+                );
+            }
+        }
     }
 }

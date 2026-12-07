@@ -54,6 +54,15 @@ pub const REPORT_LIMIT: Limit = Limit {
     most: REPORTS_PER_WINDOW,
 };
 
+/// Undying (T383): the limit of group invites of one player: no gap (a raid leader clicks
+/// fast), at most 30 in 10 s. Inferred: a leader fills a players' raid of 20 in one burst; a
+/// script sends hundreds a second.
+pub const GROUP_INVITE_LIMIT: Limit = Limit {
+    min_gap_ms: 0,
+    window_ms: 10_000,
+    most: 30,
+};
+
 /// The recent uses of one player under one limit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Throttle {
@@ -114,6 +123,17 @@ mod tests {
     #[test]
     fn reports_need_the_gap_and_fit_the_hour() {
         uses_need_the_gap_and_fit_the_window(REPORT_LIMIT);
+    }
+
+    #[test]
+    fn group_invites_come_in_a_burst_and_fit_the_window() {
+        let limit = GROUP_INVITE_LIMIT;
+        let mut throttle = Throttle::default();
+        for _ in 0..limit.most {
+            assert!(throttle.allow(0, limit), "a burst at one time");
+        }
+        assert!(!throttle.allow(limit.window_ms - 1, limit), "one over the window");
+        assert!(throttle.allow(limit.window_ms, limit), "the burst left the window");
     }
 
     #[test]

@@ -128,6 +128,8 @@ restart_timeout_s = 600
 #   client_secret_env = "NW_SECRET_DISCORD_CLIENT_SECRET"
 [access]
 mode = "local"
+global_database = { url = "postgres://nw@127.0.0.1:5432/nw_global", max_connections = 5 }
+global_database_password_env = "NW_SECRET_GLOBAL_DATABASE_PASSWORD"
 
 # The staff page (/staff): the player reports queue, the world audit log, the coin and item rows
 # of a character, and warn, mute, kick, jail, bans and rollbacks. Leave this section out and the

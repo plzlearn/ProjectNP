@@ -13,7 +13,9 @@
 //! A gather with a tool runs for the gatherable's `BaseGatherTime` over the gather efficiency:
 //! the tool's (`MinGatherEFF` to `MaxGatherEFF` over its gear score range) plus the gathering
 //! efficiency of the tradeskill's rank (Inferred: added; retail skinned with the T1 knife, range
-//! 2 to 2, at Skinning rank 0 with efficiency 2.0 in 7.58 s for 15 s of work). A gather by hand
+//! 2 to 2, at Skinning rank 0 with efficiency 2.0 in 7.58 s for 15 s of work), in whole steps of
+//! 0.1 s; a gatherable that waits for the impact (`WaitForImpact` 1: ore, trees, some plants)
+//! ends on the first swing impact after its steps ([`tool_gather_ms`]). A gather by hand
 //! runs at efficiency 1. A gatherable may ask for a tradeskill rank or an item in the bag
 //! ([`nw_content::gathering::GatherRule`]); without them the request is refused. The gather's
 //! game event gives its tradeskill experience ([`SimWorld::grant_event`]).
@@ -21,10 +23,10 @@
 //! A gather with a tool may be done in a single swing: with the chance of the gatherer's held
 //! effects and attribute threshold effects for the tradeskill (`INS*`: Strength 300 "25% chance
 //! to mine an ore with a single swing", Constitution 300 "... to chop down a tree in a single
-//! swing", [`nw_content::status_effects::RewardMods::instant_gather`]) it ends at the server's
-//! next gather step ([`GATHER_TICK_MS`]) instead of after its work. Inferred: the client times
-//! the swing itself, as every mining and logging gatherable of build 25810808 has `WaitForImpact`
-//! 1; no retail capture holds a gather of a player with such an effect.
+//! swing", [`nw_content::status_effects::RewardMods::instant_gather`]) it ends on the first swing
+//! impact instead of after its work (Observed: retail chops of 0.50 s and a large orichalcum vein
+//! of 0.883 s, [`tool_gather_ms`]); one of a gatherable without impacts at the next tick
+//! ([`GATHER_TICK_MS`], Inferred).
 //!
 //! The gatherer's held status effects (status effect bonuses study 2026-11-11, [`LootBonuses`]):
 //! the gather's loot roll adds their luck for the tradeskill (`ROL_*`; a gather without a
@@ -65,7 +67,9 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
-use nw_content::corpse_times::{DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, corpse_ms};
+use nw_content::corpse_times::{
+    DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, UNSKINNED_CORPSE_MS, corpse_ms,
+};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
 use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
 use nw_content::resets::ResetCycle;
@@ -172,6 +176,18 @@ pub(super) const GATHER_BUSY: u8 = 2;
 pub(super) const GATHER_ACCEPTED: u8 = 1;
 /// The name an open-world gather's accept carries (retail: empty).
 const NO_NAME: &[u8] = &[];
+
+/// The refusal (3743, [`GATHER_BUSY`]) of player `number`'s open-world gather `request`: its
+/// id is all zero. Observed (gathering report 2026-12-04): 37 of 37 retail gather refusals in 9
+/// ledgers held a 3743 with a zero id (`gathering_attempt_while_node_is_busy` record 1642), 15
+/// of them a second one with an id; 1,462 of 1,462 accepts carried an id.
+fn gather_refusal(number: u64, request: InteractionRequest) -> ServerMessage {
+    let mut refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
+    if let ServerMessage::InteractionValidated(answer) = &mut refusal {
+        answer.id = [0; RAW_ID_LEN];
+    }
+    refusal
+}
 /// The server tick a hand gather ends on (retail flint 0.25 s ended 300 to 307 ms after the
 /// accept: the gather time rounded up to the tick, plus one).
 const GATHER_TICK_MS: u64 = 33;
@@ -184,6 +200,67 @@ const HAND_EFFICIENCY: f32 = 1.0;
 /// left 10.852 of 20 (74 steps), 6.34 s more left 3.064 (63 steps); 10 gathers stopped within
 /// 0.1 s of their start kept nothing.
 const PROGRESS_STEP_MS: u64 = 100;
+/// The swing impacts of a tool gather that waits for the impact
+/// ([`nw_content::gathering::Gatherables::waits_for_impact`]), by the gatherable's animation:
+/// the first impact and the time between two, ms after the accept. Observed (gathering report
+/// 2026-12-04, 3746 minus 3743 of retail tool gathers, a fit over every sample): `Mining`
+/// 864 + 1,700 k (238 of 244 gathers in 14 ledgers; `S8_ledger` record 12119: 15 at 3.234
+/// ended 5.975 s), `Chopping` 499 + 1,500 k (245 of 247 in 13; `20261008-121226-868` 7951: 45
+/// at 5.027, 9.500 s), `ChoppingVertical` 498 + 1,731 k (18 of 18 in 5) and `Cutting`
+/// 262 + 566 k (25 of 25 within 50 ms, in 7; `S8_ledger` 95037: 20 at 3.03, 7.059 s). The
+/// period does not change with the efficiency.
+const SWING_IMPACTS: [(&str, u64, u64); 4] = [
+    ("Mining", 864, 1_700),
+    ("Chopping", 499, 1_500),
+    ("ChoppingVertical", 498, 1_731),
+    ("Cutting", 262, 566),
+];
+
+/// The swing impacts ([`SWING_IMPACTS`]) of a gatherable whose gatherer plays `animation`.
+fn swing_impacts(animation: Option<&str>) -> Option<(u64, u64)> {
+    let animation = animation?;
+    SWING_IMPACTS
+        .iter()
+        .find(|(name, _, _)| name.eq_ignore_ascii_case(animation))
+        .map(|&(_, first_ms, period_ms)| (first_ms, period_ms))
+}
+
+/// How long after its accept a tool gather of `work_ms` at `efficiency` ends. Its work counts
+/// in whole [`PROGRESS_STEP_MS`] steps; with swing impacts `impacts` it ends on the first
+/// impact once the steps are done, a single swing on the first impact. Observed (gathering
+/// report): retail `Cutting` gathers that wait for no impact ended on the whole step (218 of
+/// 219 within 80 ms; `S8_ledger` 14250: 10 at 2.2, 4.601 s), `Dressing` too (150 of 185, the
+/// others 0.2 to 0.6 s later), and a node of 5 at 12.2 ended on
+/// the second chop (`Playthrough_Part_20`, 23 of 23: 0.409 s of work, 0.4 s of whole steps by
+/// the first impact) where 5 at 12.66 ended on the first (`gather_node_20260912_233949`).
+/// Retail single swings ended on the first impact (`Chopping` 0.50 s, 13 gathers;
+/// `gathering_S-M-L_orichalcum_nodes` record 4670: the large vein after 0.883 s). Inferred: a
+/// single swing without impacts ends at the next tick.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a gather of minutes at a positive efficiency"
+)]
+fn tool_gather_ms(
+    work_ms: u64,
+    efficiency: f32,
+    impacts: Option<(u64, u64)>,
+    single_swing: bool,
+) -> u64 {
+    let step_work = f64::from(efficiency) * PROGRESS_STEP_MS as f64;
+    let steps = (work_ms as f64 / step_work.max(f64::MIN_POSITIVE)).ceil() as u64;
+    let work_end_ms = steps.saturating_mul(PROGRESS_STEP_MS);
+    match impacts {
+        Some((first_ms, _)) if single_swing || work_end_ms <= first_ms => first_ms,
+        Some((first_ms, period_ms)) => {
+            let swings = (work_end_ms - first_ms).div_ceil(period_ms.max(1));
+            first_ms.saturating_add(swings.saturating_mul(period_ms))
+        }
+        None if single_swing => GATHER_TICK_MS,
+        None => work_end_ms.max(GATHER_TICK_MS),
+    }
+}
 /// The gatherer count a gather of a shared corpse or start object sends at its start, which one
 /// player gathers at a time (Observed: retail 1 for 795 of 795 gathers of a shared open-world
 /// object, [`nw_content::gathering::InstancedGathers`]); a node sends its own gatherers.
@@ -344,6 +421,11 @@ pub(super) struct OpenGather {
 }
 
 impl OpenGather {
+    /// Undying: the player that gathers, for a sim border that waits for its end.
+    pub(super) const fn number(&self) -> u64 {
+        self.number
+    }
+
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
     pub(super) const fn object(&self) -> Option<u64> {
         self.object
@@ -566,7 +648,7 @@ impl SimWorld {
         let Some(point) = point else {
             tracing::debug!(player = number, gatherable = %gatherable.id, "gather out of reach of any such node");
             if let Some(player) = self.world.get::<Player>(entity) {
-                let refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
+                let refusal = gather_refusal(number, request);
                 send_now(&mut self.combat_messages, &player.connection, &[refusal]);
             }
             return;
@@ -594,7 +676,7 @@ impl SimWorld {
         if let Err(refusal) = allowed {
             tracing::debug!(player = number, gatherable = %gatherable.id, ?refusal, "gather refused");
             if let Some(player) = self.world.get::<Player>(entity) {
-                let refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
+                let refusal = gather_refusal(number, request);
                 send_now(&mut self.combat_messages, &player.connection, &[refusal]);
             }
             return;
@@ -645,7 +727,7 @@ impl SimWorld {
             return;
         };
         let Ok(gatherers) = started else {
-            let refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
+            let refusal = gather_refusal(number, request);
             send_now(&mut self.combat_messages, &player.connection, &[refusal]);
             return;
         };
@@ -661,19 +743,18 @@ impl SimWorld {
         let amount = work_ms as f32 / MS_PER_SECOND;
         let (duration_ms, efficiency) = match tool_efficiency {
             Some(efficiency) => {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "a gather time of seconds over a positive efficiency"
-                )]
-                let tool_ms = (work_ms as f32 / efficiency) as u64;
+                // A group node's work ends its gathers ([`GroupWork`]).
+                let waits = group.is_none()
+                    && request
+                        .gatherable
+                        .is_some_and(|crc| self.content.gatherables.waits_for_impact(crc));
+                let impacts = if waits {
+                    swing_impacts(gatherable.animation.as_deref())
+                } else {
+                    None
+                };
                 (
-                    if single_swing {
-                        GATHER_TICK_MS
-                    } else {
-                        tool_ms
-                    },
+                    tool_gather_ms(work_ms, efficiency, impacts, single_swing),
                     efficiency,
                 )
             }
@@ -836,6 +917,18 @@ impl SimWorld {
         mob: Option<(u64, &'a [String])>,
         reached_limits: &'a [String],
     ) -> LootContext<'a> {
+        let mob = mob.map(|(mob, tags)| (self.mobs.level(mob), tags));
+        self.loot_context_at(number, mob, reached_limits)
+    }
+
+    /// Undying (T354): [`SimWorld::loot_context`] of a mob of the level given (a mob of another
+    /// sim, too).
+    pub(super) fn loot_context_at<'a>(
+        &mut self,
+        number: u64,
+        mob: Option<(Option<u32>, &'a [String])>,
+        reached_limits: &'a [String],
+    ) -> LootContext<'a> {
         let player = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
@@ -844,9 +937,7 @@ impl SimWorld {
                     .player_loot_levels
                     .of(u64::from(player.experience))
             });
-        let enemy = mob
-            .and_then(|(mob, _)| self.mobs.level(mob))
-            .map(loot_level);
+        let enemy = mob.and_then(|(level, _)| level).map(loot_level);
         LootContext {
             enemy,
             content: enemy,
@@ -904,7 +995,9 @@ impl SimWorld {
             .saturating_add(attribute_luck);
         bonuses.tags.extend(effects.loot_tags(rules));
         if let Some(tradeskill) = tradeskill {
-            bonuses.yield_scale = effects.yield_scale(rules, tradeskill) + attribute_yield;
+            // Undying (T079): times the server's gathering yield rate.
+            bonuses.yield_scale = (effects.yield_scale(rules, tradeskill) + attribute_yield)
+                * self.combat.rates.gather_yield;
         }
         bonuses
     }
@@ -1168,7 +1261,171 @@ impl SimWorld {
             } else {
                 0
             };
+            // Undying (T354): a node in another sim's cell is that sim's to deplete.
+            if let Some(sim) = self.node_owner_elsewhere(&gather)
+                && let Some(point) = self.nodes.point_of(&gather.request.target)
+            {
+                let respawn_in_ms = self.respawn_roll_ms(&gather.gatherable);
+                let claims = &mut self.gather_claims;
+                claims.next_id += 1;
+                let claim = nw_bus::GatherClaim {
+                    from: self.me.id.clone(),
+                    node: gather.request.target,
+                    point: u64::try_from(point).unwrap_or(u64::MAX),
+                    respawn_in_ms,
+                };
+                claims.out.push((sim, claims.next_id, claim));
+                claims.pending.push(PendingClaim {
+                    id: claims.next_id,
+                    gather,
+                    ended_before,
+                });
+                continue;
+            }
             self.end_gather(&gather, ended_before, now_ms);
+        }
+    }
+
+    /// Undying (T354): the sim that owns the cell of the node `gather` harvests, when that is
+    /// another sim and the gather depletes a shared level node.
+    fn node_owner_elsewhere(&self, gather: &OpenGather) -> Option<nw_bus::BusId> {
+        if gather.mob.is_some()
+            || gather.water
+            || gather.object.is_some()
+            || gather.instanced
+            || gather.group
+            || self.instance_sim
+            || self.is_tutorial()
+            || gather
+                .request
+                .gatherable
+                .is_some_and(|crc| !self.content.cyclic_gatherables.of(crc).is_empty())
+        {
+            return None;
+        }
+        let at = self.nodes.position_of(&gather.request.target)?;
+        let cells = self.cells.as_ref()?;
+        let owner = cells.owners.owner_at(at)?;
+        if owner == cells.me {
+            return None;
+        }
+        cells
+            .sims
+            .get(usize::from(owner))
+            .map(|slot| slot.id.clone())
+    }
+
+    /// Undying (T060): whether player `number` is in a gather.
+    pub(super) fn is_gathering(&self, number: u64) -> bool {
+        self.open_gathers
+            .iter()
+            .any(|gather| gather.number == number)
+    }
+
+    /// Undying (T354): the claims of harvests to send to the nodes' sims, with their ids.
+    pub fn take_gather_claims(&mut self) -> Vec<(nw_bus::BusId, u64, nw_bus::GatherClaim)> {
+        std::mem::take(&mut self.gather_claims.out)
+    }
+
+    /// Undying (T354): the node's sim answered claim `id` (`None`: no answer in time). A granted
+    /// harvest ends as any other; else the gather stops with nothing, and a node depleted there
+    /// is depleted here until it grows back.
+    pub fn gather_claim_answered(
+        &mut self,
+        id: u64,
+        reply: Option<nw_bus::GatherClaimReply>,
+        now_ms: u64,
+    ) {
+        let Some(at) = self
+            .gather_claims
+            .pending
+            .iter()
+            .position(|pending| pending.id == id)
+        else {
+            return;
+        };
+        let PendingClaim {
+            gather,
+            ended_before,
+            ..
+        } = self.gather_claims.pending.swap_remove(at);
+        if reply.is_some_and(|reply| reply.granted) {
+            self.end_gather(&gather, ended_before, now_ms);
+            return;
+        }
+        tracing::debug!(
+            player = gather.number,
+            ?reply,
+            "harvest refused by the node's sim"
+        );
+        self.tool_back_from_hand(gather.number);
+        self.nodes.release(&gather.request.target, gather.number);
+        if let Some(left_ms) = reply.and_then(|reply| reply.respawn_in_ms) {
+            self.nodes.deplete(
+                &gather.request.target,
+                now_ms,
+                now_ms.saturating_add(left_ms),
+            );
+        }
+        let Some(entity) = self.player_by_number(gather.number) else {
+            return;
+        };
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let end = ServerMessage::InteractionEnded(InteractionEndedMsg {
+            header: nw_messages::FacetHeader::of(
+                nw_messages::facet::component::INTERACTOR,
+                gather.number,
+            ),
+        });
+        send_now(&mut self.combat_messages, &player.connection, &[end]);
+        let stopped = gather.done_state(&mut player.gathers, 0);
+        player.extra_members.push(stopped);
+    }
+
+    /// Undying (T354): a player of another sim harvested a node in this sim's cells: granted
+    /// when the node is free here, and then depleted here.
+    pub fn gather_claim_in(
+        &mut self,
+        claim: &nw_bus::GatherClaim,
+        now_ms: u64,
+    ) -> nw_bus::GatherClaimReply {
+        let refused = nw_bus::GatherClaimReply {
+            granted: false,
+            respawn_in_ms: None,
+        };
+        if claim.from == self.me.id || self.instance_sim {
+            return refused;
+        }
+        let Ok(point) = usize::try_from(claim.point) else {
+            return refused;
+        };
+        let Some(at) = self.content.gather_points.position_of(point) else {
+            return refused;
+        };
+        if !self.owns_position(at) {
+            return refused;
+        }
+        let layout = self
+            .content
+            .gather_points
+            .kind_of(point)
+            .and_then(|crc| self.content.gatherables.get(crc))
+            .and_then(NodeLayout::of);
+        let respawn_at_ms = now_ms.saturating_add(claim.respawn_in_ms);
+        match self
+            .nodes
+            .claim((claim.node, point, at), layout, now_ms, respawn_at_ms)
+        {
+            Ok(()) => nw_bus::GatherClaimReply {
+                granted: true,
+                respawn_in_ms: None,
+            },
+            Err(grows_at) => nw_bus::GatherClaimReply {
+                granted: false,
+                respawn_in_ms: grows_at.map(|at_ms| at_ms.saturating_sub(now_ms)),
+            },
         }
     }
 
@@ -1255,30 +1512,22 @@ impl SimWorld {
         self.content.interact_tags.quest_gate(facet, gatherable)
     }
 
-    /// The corpses whose time came at `now_ms` go (`nw_content::corpse_times`): a
-    /// skinned one [`SKINNED_CORPSE_MS`] after its skinning, one that can be skinned stays until
-    /// then, any other after its creature's corpse time.
+    /// The corpses whose time came at `now_ms` go ([`corpse_gone_at_ms`]).
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
         let content = std::sync::Arc::clone(&self.content);
         let due: Vec<u64> = self
             .mobs
             .corpses()
             .filter(|&(mob, died_ms)| {
-                let gone_at_ms = if let Some(&skinned_ms) = self.skinned.get(&mob) {
-                    Some(skinned_ms + SKINNED_CORPSE_MS)
-                } else {
-                    let creature = self
-                        .mobs
-                        .vitals_of(mob)
-                        .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
-                        .and_then(|look| content.creature_animations.get(&look.asset.id));
-                    match creature {
-                        Some(creature) if creature.skinnable() => None,
-                        Some(creature) => Some(died_ms + corpse_ms(&creature.slice)),
-                        None => Some(died_ms + DEFAULT_CORPSE_MS),
-                    }
-                };
-                gone_at_ms.is_some_and(|gone_at_ms| now_ms >= gone_at_ms)
+                let skinned_ms = self.skinned.get(&mob).copied();
+                let creature = skinned_ms
+                    .is_none()
+                    .then(|| self.mobs.vitals_of(mob))
+                    .flatten()
+                    .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
+                    .and_then(|look| content.creature_animations.get(&look.asset.id))
+                    .map(|creature| (creature.skinnable(), creature.slice.as_str()));
+                now_ms >= corpse_gone_at_ms(died_ms, skinned_ms, creature)
             })
             .map(|(mob, _)| mob)
             .collect();
@@ -1352,7 +1601,10 @@ impl SimWorld {
                 self.expedition_object_used(object);
                 if !self.catacomb_chest_opened(object) {
                     self.encounter_objects.gathered(object, now_ms);
-                    self.gate_switch_used(object);
+                    // Undying: a teleporter of The Depths moves its user instead.
+                    if !self.depths_teleport(gather.number, object, now_ms) {
+                        self.gate_switch_used(object);
+                    }
                 }
                 self.erosion_gathered(gather.number, &gather.gatherable.id);
             }
@@ -1679,21 +1931,29 @@ impl SimWorld {
         mob: u64,
         drops: impl Fn(&ObjectiveRun, &str, &[String], &[u32]) -> Vec<(String, u32)>,
     ) -> Vec<(String, u32)> {
+        let (vitals, category) = (self.mobs.vitals_of(mob), self.mobs.category_of(mob));
+        self.quest_drops_of(number, vitals, category, drops)
+    }
+
+    /// Undying (T354): [`SimWorld::mob_quest_drops`] of a mob of vitals type `vitals` and spawn
+    /// category `category` (a mob of another sim, too).
+    pub(super) fn quest_drops_of(
+        &mut self,
+        number: u64,
+        vitals: Option<u32>,
+        category: Option<u32>,
+        drops: impl Fn(&ObjectiveRun, &str, &[String], &[u32]) -> Vec<(String, u32)>,
+    ) -> Vec<(String, u32)> {
         let quests = self.quests_of_player(number);
         if quests.is_empty() {
             return Vec::new();
         }
-        let Some((vitals_id, categories)) = self
-            .mobs
-            .vitals_of(mob)
-            .and_then(|vitals| self.content.kill_types.of(vitals))
+        let Some((vitals_id, categories)) =
+            vitals.and_then(|vitals| self.content.kill_types.of(vitals))
         else {
             return Vec::new();
         };
-        let spawn_categories = self
-            .content
-            .kill_types
-            .spawn_categories(self.mobs.category_of(mob));
+        let spawn_categories = self.content.kill_types.spawn_categories(category);
         let drops = quests
             .iter()
             .flat_map(|quest| drops(&quest.run, vitals_id, categories, &spawn_categories))
@@ -2251,6 +2511,23 @@ pub(super) enum NodeBusy {
     OtherNode,
 }
 
+/// Undying (T354): a harvest that waits for the sim of its node's cell.
+#[derive(Debug)]
+struct PendingClaim {
+    id: u64,
+    gather: OpenGather,
+    ended_before: u32,
+}
+
+/// Undying (T354): the harvests of nodes in other sims' cells: those that wait for an answer,
+/// and the claims to send.
+#[derive(Debug, Default)]
+pub(super) struct GatherClaims {
+    next_id: u64,
+    pending: Vec<PendingClaim>,
+    out: Vec<(nw_bus::BusId, u64, nw_bus::GatherClaim)>,
+}
+
 /// The gather nodes of one sim.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Nodes {
@@ -2283,26 +2560,7 @@ impl Nodes {
     ) -> Result<usize, NodeBusy> {
         let index = match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
             (Some(by_ref), Some(by_point)) if by_ref == by_point => *by_ref,
-            (None, None) => {
-                self.nodes.push(Node {
-                    gde_ref,
-                    point,
-                    position,
-                    gatherers: Vec::new(),
-                    group: None,
-                    respawn_at_ms: None,
-                    layout,
-                    timeline_ends_at_ms: None,
-                    timeline_version: 0,
-                    version: 0,
-                    last_change: NodeChange::States,
-                    unsaved: false,
-                });
-                let index = self.nodes.len() - 1;
-                self.by_ref.insert(gde_ref, index);
-                self.by_point.insert(point, index);
-                index
-            }
+            (None, None) => self.add(gde_ref, point, position, layout),
             _ => return Err(NodeBusy::OtherNode),
         };
         let node = &mut self.nodes[index];
@@ -2320,6 +2578,70 @@ impl Nodes {
             node.interactors_changed();
         }
         Ok(node.gatherers.len())
+    }
+
+    /// A node nobody gathered yet; its index.
+    fn add(
+        &mut self,
+        gde_ref: [u8; RAW_ID_LEN],
+        point: usize,
+        position: Position,
+        layout: Option<NodeLayout>,
+    ) -> usize {
+        self.nodes.push(Node {
+            gde_ref,
+            point,
+            position,
+            gatherers: Vec::new(),
+            group: None,
+            respawn_at_ms: None,
+            layout,
+            timeline_ends_at_ms: None,
+            timeline_version: 0,
+            version: 0,
+            last_change: NodeChange::States,
+            unsaved: false,
+        });
+        let index = self.nodes.len() - 1;
+        self.by_ref.insert(gde_ref, index);
+        self.by_point.insert(point, index);
+        index
+    }
+
+    /// Undying (T354): a player of another sim harvested node `gde_ref` (level point `point`
+    /// at `position`) at `now_ms`: it is depleted until `respawn_at_ms` unless it is depleted
+    /// already (`Err` with its growth time) or a player here gathers it (`Err(None)`).
+    pub(super) fn claim(
+        &mut self,
+        (gde_ref, point, position): ([u8; RAW_ID_LEN], usize, Position),
+        layout: Option<NodeLayout>,
+        now_ms: u64,
+        respawn_at_ms: u64,
+    ) -> Result<(), Option<u64>> {
+        match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
+            (Some(by_ref), Some(by_point)) if by_ref == by_point => {
+                let node = &self.nodes[*by_ref];
+                if node.depleted() {
+                    return Err(node.respawn_at_ms);
+                }
+                if !node.gatherers.is_empty() {
+                    return Err(None);
+                }
+            }
+            (None, None) => {
+                self.add(gde_ref, point, position, layout);
+            }
+            _ => return Err(None),
+        }
+        self.deplete(&gde_ref, now_ms, respawn_at_ms);
+        Ok(())
+    }
+
+    /// Undying (T354): the level point of node `gde_ref`; `None` for a node nobody gathered.
+    pub(super) fn point_of(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<usize> {
+        self.by_ref
+            .get(gde_ref)
+            .map(|index| self.nodes[*index].point)
     }
 
     /// The gather of node `gde_ref` by player `player` ends without a harvest (a cancel).
@@ -2535,6 +2857,23 @@ impl Nodes {
     }
 }
 
+/// When a corpse that died at `died_ms` goes (`nw_content::corpse_times`): a skinned one
+/// [`SKINNED_CORPSE_MS`] after its skinning at `skinned_ms`; one of a skinnable creature
+/// `(skinnable, slice)` that nobody skins as a skinned one at [`UNSKINNED_CORPSE_MS`]; any other
+/// after its creature's corpse time.
+fn corpse_gone_at_ms(
+    died_ms: u64,
+    skinned_ms: Option<u64>,
+    creature: Option<(bool, &str)>,
+) -> u64 {
+    match (skinned_ms, creature) {
+        (Some(skinned_ms), _) => skinned_ms + SKINNED_CORPSE_MS,
+        (None, Some((true, _))) => died_ms + UNSKINNED_CORPSE_MS + SKINNED_CORPSE_MS,
+        (None, Some((false, slice))) => died_ms + corpse_ms(slice),
+        (None, None) => died_ms + DEFAULT_CORPSE_MS,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
@@ -2553,6 +2892,27 @@ pub(crate) mod tests {
     use crate::player_content::PlayerContent;
     use crate::world::gear;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
+
+    /// Retail: an unskinned skinnable corpse went within 306.2 s of its death (528 of 528).
+    #[test]
+    fn an_unskinned_skinnable_corpse_goes_after_five_minutes() {
+        const DIED: u64 = 1_000;
+        const BOAR: &str = "slices/characters/boar.dynamicslice";
+        assert_eq!(
+            corpse_gone_at_ms(DIED, None, Some((true, BOAR))),
+            DIED + 305_530,
+            "not at the respawn"
+        );
+        assert_eq!(
+            corpse_gone_at_ms(DIED, Some(DIED + 2_000), Some((true, BOAR))),
+            DIED + 2_000 + SKINNED_CORPSE_MS
+        );
+        assert_eq!(
+            corpse_gone_at_ms(DIED, None, Some((false, BOAR))),
+            DIED + corpse_ms(BOAR)
+        );
+        assert_eq!(corpse_gone_at_ms(DIED, None, None), DIED + DEFAULT_CORPSE_MS);
+    }
 
     /// The retail threshold effects of Strength 25 and 250 and Constitution 50 (build 25810808)
     /// add mining efficiency, yield and luck to a player that holds their abilities.
@@ -2636,6 +2996,24 @@ pub(crate) mod tests {
         assert!((bonuses.yield_scale - 1.1).abs() < 1e-9);
         let kill = world.loot_bonuses(PLAYER, &[], None);
         assert_eq!(kill.luck, 0, "no global luck");
+    }
+
+    /// Undying (T079): the gathering yield rate scales a gather's yield, not a kill's loot.
+    #[test]
+    fn the_gathering_yield_rate_scales_a_gathers_yield() {
+        const PLAYER: u64 = 7;
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let plain = world.loot_bonuses(PLAYER, &[], Some("Mining")).yield_scale;
+        world.combat.rates.gather_yield = 2.0;
+        let doubled = world.loot_bonuses(PLAYER, &[], Some("Mining")).yield_scale;
+        assert!((doubled - 2.0 * plain).abs() < 1e-9, "{plain} -> {doubled}");
+        let kill = world.loot_bonuses(PLAYER, &[], None).yield_scale;
+        assert!((kill - NEUTRAL_MODIFIER).abs() < 1e-9, "a kill has no yield");
+        let mut low = |_: u32| 0;
+        assert_eq!(with_yield(3, doubled, &mut low), 6, "three ore make six");
     }
 
     #[test]
@@ -3265,6 +3643,237 @@ pub(crate) mod tests {
             mining(&world, entity),
             64,
             "Gather_MiningT1 under a neutral multiplier"
+        );
+    }
+
+    /// Retail tool gathers (gathering report 2026-12-04): work, efficiency and the 3746 time
+    /// after the 3743.
+    #[test]
+    fn a_tool_gather_ends_on_its_whole_steps_or_the_next_swing_impact() {
+        let mining = swing_impacts(Some("Mining"));
+        let chopping = swing_impacts(Some("chopping"));
+        let cutting = swing_impacts(Some("Cutting"));
+        assert_eq!(mining, Some((864, 1_700)));
+        assert_eq!(swing_impacts(Some("Dressing")), None);
+        assert_eq!(swing_impacts(None), None);
+        // (work ms, efficiency, impacts, single swing, ours ms, retail ms)
+        let cases = [
+            // `gathering_S-M-L_orichalcum_nodes` records 1233, 2030 and 4670: small, medium and
+            // the large vein in a single swing.
+            (85_000, 12.903_977, mining, false, 7_664, 7_648),
+            (110_000, 12.903_977, mining, false, 9_364, 9_369),
+            (135_000, 12.903_977, mining, true, 864, 883),
+            // `S8_ledger` 12119.
+            (15_000, 3.234, mining, false, 5_964, 5_975),
+            // `gather_node_20260912_233949` 0.495 s; `Playthrough_Part_20`: one chop more.
+            (5_000, 12.663_636, chopping, false, 499, 495),
+            (5_000, 12.225_548, chopping, false, 1_999, 1_999),
+            // `20261008-121226-868` 7951.
+            (45_000, 5.027, chopping, false, 9_499, 9_500),
+            // `S8_ledger` 95037, a plant that waits for the impact.
+            (20_000, 3.03, cutting, false, 7_054, 7_059),
+            // `S8_ledger` 14250 (cutting) and `20261004-175416-488` 23785 (skinning): no impact.
+            (10_000, 2.2, None, false, 4_600, 4_601),
+            (25_000, 5.901, None, false, 4_300, 4_324),
+        ];
+        for (work_ms, efficiency, impacts, single, ours_ms, retail_ms) in cases {
+            let ends_ms = tool_gather_ms(work_ms, efficiency, impacts, single);
+            assert_eq!(ends_ms, ours_ms, "{work_ms} at {efficiency}");
+            assert!(
+                ends_ms.abs_diff(retail_ms) <= GATHER_TICK_MS,
+                "{work_ms} at {efficiency}: retail {retail_ms}"
+            );
+        }
+        assert_eq!(tool_gather_ms(8_000, 2.0, None, true), GATHER_TICK_MS);
+    }
+
+    #[test]
+    fn a_gather_refusal_carries_a_zero_id() {
+        // Retail `gathering_attempt_while_node_is_busy` record 1642/1: kind 0x0e, status 2,
+        // name and extra empty, then 16 zero bytes.
+        let asked = request(1, 0x11, VEIN);
+        let ServerMessage::InteractionValidated(refusal) = gather_refusal(NUMBER, asked) else {
+            panic!("a 3743");
+        };
+        let ServerMessage::InteractionValidated(accept) =
+            gather_answer(NUMBER, asked, GATHER_ACCEPTED, NO_NAME)
+        else {
+            panic!("a 3743");
+        };
+        assert_eq!(refusal.status, GATHER_BUSY);
+        assert_eq!(refusal.id, [0; RAW_ID_LEN]);
+        assert_ne!(accept.id, [0; RAW_ID_LEN], "an accept carries an id");
+        assert_eq!(
+            (refusal.target, refusal.target_entity, refusal.interaction, refusal.kind),
+            (accept.target, accept.target_entity, accept.interaction, accept.kind)
+        );
+    }
+
+    #[test]
+    fn a_vein_that_waits_for_the_impact_ends_its_gather_on_a_swing() {
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([
+            Gatherable {
+                animation: Some("Mining".to_owned()),
+                ..gatherable(VEIN, false)
+            },
+            gatherable(BARREL, true),
+        ])
+        .with_wait_for_impact([VEIN]);
+        world.content = Arc::new(content);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        let [gather] = world.open_gathers.as_slice() else {
+            panic!("one gather runs: {:?}", world.open_gathers);
+        };
+        // 8 s of work at efficiency 2 is done at 4.0 s; the third impact is at 4.264 s.
+        assert_eq!(gather.end_ms, NOW + 4_264);
+        world.gathers_due(NOW + 4_000);
+        assert_eq!(world.open_gathers.len(), 1, "waits for the swing");
+        world.gathers_due(NOW + 4_264);
+        assert!(world.open_gathers.is_empty());
+        assert_eq!(mining(&world, entity), 64);
+    }
+
+    /// Undying (T354): a node in a cell of the other sim is that sim's: the harvest waits for its
+    /// claim; a granted claim gives the harvest, a refused one stops the gather with nothing and
+    /// the node stays depleted here until the other sim's growth time.
+    #[test]
+    fn a_node_in_the_other_sims_cell_is_harvested_only_when_its_sim_grants_it() {
+        const LEFT_MS: u64 = 1_000;
+        for granted in [true, false] {
+            let (mut world, entity) = admitted();
+            let other = crate::world::tests::slot("sim-b").id;
+            world
+                .set_table(&crate::world::tests::table(&["sim-b", "sim-a"]))
+                .expect("table");
+            world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+            let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+            world.gathers_due(end_ms);
+            assert_eq!(mining(&world, entity), 0, "no harvest before the claim");
+            let claims = world.take_gather_claims();
+            let [(sim, id, claim)] = claims.as_slice() else {
+                panic!("one claim: {claims:?}");
+            };
+            assert_eq!((sim, claim.node), (&other, [0x11; RAW_ID_LEN]));
+            assert_eq!(claim.respawn_in_ms, RESPAWN_AT_MS);
+            let reply = nw_bus::GatherClaimReply {
+                granted,
+                respawn_in_ms: (!granted).then_some(LEFT_MS),
+            };
+            world.gather_claim_answered(*id, Some(reply), end_ms);
+            let expected = if granted { 64 } else { 0 };
+            assert_eq!(mining(&world, entity), expected, "granted: {granted}");
+            if !granted {
+                assert!(world.gather_claims.pending.is_empty());
+                world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], end_ms);
+                assert!(world.open_gathers.is_empty(), "depleted here as there");
+                world.gathers_due(end_ms + LEFT_MS);
+                world.gather_open_world(
+                    entity,
+                    NUMBER,
+                    request(3, 0x11, VEIN),
+                    &[],
+                    end_ms + LEFT_MS,
+                );
+                assert_eq!(world.open_gathers.len(), 1, "grown back");
+            }
+        }
+    }
+
+    /// Undying (T060): a harvest across a border is claimed from the node's sim of the same
+    /// layer; the other layer's sims, named in the table without cells, are never asked.
+    #[test]
+    fn a_harvest_is_claimed_from_the_nodes_sim_of_the_same_layer() {
+        use crate::world::tests::{slot, table};
+        for layer in [1, 2] {
+            let (mut world, entity) = admitted();
+            world.settings.layer = layer;
+            let (own, other) = if layer == 1 {
+                ("sim-b", "l2-sim-b")
+            } else {
+                ("l2-sim-b", "sim-b")
+            };
+            let mut layered = table(&[own, "sim-a"]);
+            layered.layer = layer;
+            layered.sims.push(slot(other));
+            world.set_table(&layered).expect("table");
+            world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+            let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+            world.gathers_due(end_ms);
+            let claims = world.take_gather_claims();
+            let [(sim, _, _)] = claims.as_slice() else {
+                panic!("one claim: {claims:?}");
+            };
+            assert_eq!(sim, &slot(own).id, "layer {layer}");
+        }
+    }
+
+    /// Undying (T354): the node's sim grants a claim of another sim's player once, depletes the
+    /// node for its own players, and refuses a node out of its cells or one its player gathers.
+    #[test]
+    fn the_nodes_sim_grants_a_harvest_once_until_the_node_grows_back() {
+        let (mut world, entity) = admitted();
+        world
+            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
+            .expect("table");
+        let claim = nw_bus::GatherClaim {
+            from: crate::world::tests::slot("sim-b").id,
+            node: [0x11; RAW_ID_LEN],
+            point: 0,
+            respawn_in_ms: RESPAWN_AT_MS,
+        };
+        let granted = world.gather_claim_in(&claim, NOW);
+        assert_eq!((granted.granted, granted.respawn_in_ms), (true, None));
+        let again = world.gather_claim_in(&claim, NOW + 1);
+        assert_eq!(
+            (again.granted, again.respawn_in_ms),
+            (false, Some(RESPAWN_AT_MS - 1))
+        );
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW + 1);
+        assert!(
+            world.open_gathers.is_empty(),
+            "depleted for this sim's players"
+        );
+        let busy_at = world.content.gather_points.position_of(1).expect("point");
+        world
+            .nodes
+            .join([0x12; RAW_ID_LEN], 1, busy_at, NUMBER, None, None)
+            .expect("a player here gathers it");
+        let busy = nw_bus::GatherClaim {
+            node: [0x12; RAW_ID_LEN],
+            point: 1,
+            ..claim.clone()
+        };
+        assert_eq!(
+            world.gather_claim_in(&busy, NOW + 1),
+            nw_bus::GatherClaimReply {
+                granted: false,
+                respawn_in_ms: None
+            },
+            "gathered here"
+        );
+        let own = nw_bus::GatherClaim {
+            from: world.me.id.clone(),
+            node: [0x13; RAW_ID_LEN],
+            point: 2,
+            ..claim.clone()
+        };
+        assert!(
+            !world.gather_claim_in(&own, NOW + 1).granted,
+            "not from itself"
+        );
+        world
+            .set_table(&crate::world::tests::table(&["sim-b", "sim-a"]))
+            .expect("table");
+        let elsewhere = nw_bus::GatherClaim {
+            node: [0x13; RAW_ID_LEN],
+            point: 2,
+            ..claim
+        };
+        assert!(
+            !world.gather_claim_in(&elsewhere, NOW + 1).granted,
+            "not its cell"
         );
     }
 

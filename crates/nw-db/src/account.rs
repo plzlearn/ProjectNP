@@ -15,13 +15,17 @@ const DISCORD_LOGIN_ACCOUNT_KEY: &str = "discord_login_account_id_key";
 
 /// Columns of [`Account`], in this order, for `query_as`. An account is banned while its
 /// permanent ban is on or its temporary ban has not ended (global migration 0011).
-const ACCOUNT_COLUMNS: &str = "account.account_id, account.display_name, \
+/// Undying: an active email ban (global migration 0013) bans the account too.
+pub(crate) const ACCOUNT_COLUMNS: &str = "account.account_id, account.display_name, \
      CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), \
-     (account.banned OR COALESCE(account.banned_until > now(), false))";
+     (account.banned OR COALESCE(account.banned_until > now(), false) \
+      OR EXISTS (SELECT 1 FROM value_ban WHERE value_ban.kind = 'email' \
+      AND value_ban.value_hash = account.email_hash AND value_ban.lifted_at IS NULL \
+      AND (value_ban.expires_at IS NULL OR value_ban.expires_at > now())))";
 
-type AccountRow = (Uuid, String, i64, bool);
+pub(crate) type AccountRow = (Uuid, String, i64, bool);
 
-fn account_from_row((id, display_name, created_at_unix, banned): AccountRow) -> Account {
+pub(crate) fn account_from_row((id, display_name, created_at_unix, banned): AccountRow) -> Account {
     Account {
         id,
         display_name,
@@ -246,7 +250,7 @@ pub async fn account_by_discord(
     Ok(row.map(account_from_row))
 }
 
-async fn insert_account(
+pub(crate) async fn insert_account(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     display_name: &str,
 ) -> Result<Account, DbError> {

@@ -746,6 +746,11 @@ impl TravelRules {
             .any(|(charted, _)| charted.eq_ignore_ascii_case(achievement))
     }
 
+    /// The territories with a town's or outpost's fast travel point (the game master line `!chart`).
+    pub fn town_territories(&self) -> Vec<u16> {
+        self.town_points.iter().map(|town| town.territory).collect()
+    }
+
     /// Whether coming into territory `territory` gives a town's or outpost's fast travel point.
     pub fn is_town(&self, territory: u16) -> bool {
         self.town_points

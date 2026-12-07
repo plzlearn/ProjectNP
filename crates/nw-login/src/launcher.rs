@@ -14,21 +14,30 @@ use nw_db::Account;
 use nw_protocol::aws_mirror::AwsMirror;
 use nw_protocol::launcher_api::{
     AuthMode, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordPoll, DiscordPollReply, DiscordStart,
-    INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo, LauncherSession, NEWS_SOURCE_PATH,
-    NewsSource, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH,
+    EMAIL_PATH, EmailRequest, INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo, LauncherSession,
+    LoginStep, NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials, PlayReply,
+    REGISTER_PATH, RegisterRequest, SECOND_FACTOR_PATH, SecondFactorRequest, V2_LOGIN_PATH,
+    V2_REGISTER_PATH,
 };
 use serde::Deserialize;
 
-use crate::config::{AuthConfig, EdgeConfig};
+use crate::config::{AuthConfig, EdgeConfig, SecondFactorMode};
 use crate::discord::{DISCORD_CALLBACK_PATH, DiscordApi, authorize_url, login_scope};
 use crate::error::{ApiError, parse_json};
 use crate::keys::{is_launcher_token, new_game_session_key, new_random_token, token_hash};
-use crate::names::{check_password, normalize_username};
+use crate::names::{check_password, normalize_username, password_is_strong};
 use crate::password::PasswordHasher;
+use crate::pii::{PII_KEY_ENV, PiiKey, PiiKind, Sealed, normalize_email};
 use crate::store::{
     AccountStore, DiscordAttempt, DiscordStateStore, GameSessionStore, RateLimiter,
 };
+use crate::totp::{
+    CodeInput, DIGITS, ISSUER, PERIOD_SECONDS, new_recovery_codes, new_secret, otpauth_uri,
+    read_code, recovery_hash, secret_from_text, secret_text, verify,
+};
 use nw_common::time::unix_seconds;
+use nw_db::{BanKind, PendingPurpose};
+use uuid::Uuid;
 
 /// Lifetime of a launcher session: 30 days.
 pub const LAUNCHER_SESSION_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -70,6 +79,9 @@ pub struct LauncherState<A, G, R, D, X> {
     pub hasher: PasswordHasher,
     /// The certificate this server shows for the `[aws_mirror]` hosts, as PEM.
     pub aws_mirror_certificate_pem: Arc<str>,
+    /// Undying: key of emails and addresses at rest; `None`: sign-up refused, addresses not
+    /// recorded or checked.
+    pub pii: Option<PiiKey>,
 }
 
 /// The launcher routes.
@@ -86,6 +98,10 @@ where
         .route(NEWS_SOURCE_PATH, get(news_source::<A, G, R, D, X>))
         .route(REGISTER_PATH, post(register::<A, G, R, D, X>))
         .route(LOGIN_PATH, post(login::<A, G, R, D, X>))
+        .route(V2_REGISTER_PATH, post(v2_register::<A, G, R, D, X>))
+        .route(V2_LOGIN_PATH, post(v2_login::<A, G, R, D, X>))
+        .route(SECOND_FACTOR_PATH, post(v2_second_factor::<A, G, R, D, X>))
+        .route(EMAIL_PATH, post(v2_email::<A, G, R, D, X>))
         .route(PLAY_PATH, post(play::<A, G, R, D, X>))
         .route(LOGOUT_PATH, post(logout::<A, G, R, D, X>))
         .route(DISCORD_START_PATH, post(discord_start::<A, G, R, D, X>))
@@ -157,6 +173,30 @@ async fn reserve_attempt<R: RateLimiter>(
     }
 }
 
+/// Undying: seals the client address and refuses it when it has an active IP ban.
+async fn check_ip<A: AccountStore>(
+    accounts: &A,
+    pii: &PiiKey,
+    ip: IpAddr,
+) -> Result<Sealed, ApiError> {
+    let sealed = pii.seal_ip(ip).map_err(|_| ApiError::Unavailable)?;
+    if accounts
+        .value_ban(BanKind::Ip, sealed.hash)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Banned);
+    }
+    Ok(sealed)
+}
+
+/// Undying: stores the address of a sign-up or login; a failure is logged, not shown.
+async fn record_ip<A: AccountStore>(accounts: &A, account: Uuid, ip: &Sealed) {
+    if let Err(error) = accounts.record_ip(account, ip).await {
+        tracing::warn!(error = %error, "login address not recorded");
+    }
+}
+
 /// Starts a launcher session for an account that may log in.
 async fn new_launcher_session<A: AccountStore>(
     accounts: &A,
@@ -215,7 +255,22 @@ where
     A: AccountStore,
     R: RateLimiter,
 {
-    require_mode(&state, AuthMode::Password)?;
+    refuse_old_path(&state)?;
+    let (account, _) = register_account(&state, peer, &body).await?;
+    Ok(Json(new_launcher_session(&state.accounts, &account).await?))
+}
+
+/// The checks and insert of a password sign-up; records the address.
+async fn register_account<A, G, R, D, X>(
+    state: &LauncherState<A, G, R, D, X>,
+    peer: SocketAddr,
+    body: &Bytes,
+) -> Result<(Account, Option<Sealed>), ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    require_mode(state, AuthMode::Password)?;
     if !state.config.auth.allow_registration {
         return Err(ApiError::RegistrationClosed);
     }
@@ -225,19 +280,40 @@ where
         &format!("{REGISTER_IP_LIMIT_PREFIX}{}", limit_address(peer.ip())),
     )
     .await?;
-    let credentials: PasswordCredentials = parse_json(&body)?;
-    let username = normalize_username(&credentials.username)?;
-    check_password(&credentials.password)?;
+    let request: RegisterRequest = parse_json(body)?;
+    let username = normalize_username(&request.username)?;
+    let email = normalize_email(&request.email).map_err(|_| ApiError::InvalidEmail)?;
+    check_password(&request.password)?;
+    if !password_is_strong(&request.password, &username) {
+        return Err(ApiError::WeakPassword);
+    }
+    let Some(pii) = state.pii.as_ref() else {
+        tracing::error!("sign-up refused: {PII_KEY_ENV} is not set");
+        return Err(ApiError::Unavailable);
+    };
+    let ip = check_ip(&state.accounts, pii, peer.ip()).await?;
+    let email = pii
+        .seal(PiiKind::Email, &email)
+        .map_err(|_| ApiError::Unavailable)?;
+    if state
+        .accounts
+        .value_ban(BanKind::Email, email.hash)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Banned);
+    }
     let hash = state
         .hasher
-        .hash(credentials.password)
+        .hash(request.password)
         .await
         .map_err(|_| ApiError::Unavailable)?;
     let account = state
         .accounts
-        .create_password_account(&username, &hash)
+        .create_password_account_with_email(&username, &hash, &email)
         .await?;
-    Ok(Json(new_launcher_session(&state.accounts, &account).await?))
+    record_ip(&state.accounts, account.id, &ip).await;
+    Ok((account, Some(ip)))
 }
 
 async fn login<A, G, R, D, X>(
@@ -249,23 +325,49 @@ where
     A: AccountStore,
     R: RateLimiter,
 {
-    require_mode(&state, AuthMode::Password)?;
-    let credentials: PasswordCredentials = parse_json(&body)?;
+    refuse_old_path(&state)?;
+    let (account, _) = password_step(&state, peer, &body).await?;
+    Ok(Json(new_launcher_session(&state.accounts, &account).await?))
+}
+
+/// The password check of a login; records the address of a right password.
+async fn password_step<A, G, R, D, X>(
+    state: &LauncherState<A, G, R, D, X>,
+    peer: SocketAddr,
+    body: &Bytes,
+) -> Result<(Account, Option<Sealed>), ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    require_mode(state, AuthMode::Password)?;
+    let credentials: PasswordCredentials = parse_json(body)?;
     let username = normalize_username(&credentials.username).ok();
-    let mut limit_keys = vec![format!(
-        "{LOGIN_IP_LIMIT_PREFIX}{}",
-        limit_address(peer.ip())
-    )];
-    limit_keys.extend(
-        username
-            .as_ref()
-            .map(|name| format!("{LOGIN_USER_LIMIT_PREFIX}{name}")),
-    );
+    let ip_key = format!("{LOGIN_IP_LIMIT_PREFIX}{}", limit_address(peer.ip()));
+    let user_key = username
+        .as_ref()
+        .map(|name| format!("{LOGIN_USER_LIMIT_PREFIX}{name}"));
     // Every attempt is counted before the hash, so parallel requests cannot pass the limit
     // (review finding 2). A correct password takes its attempt back.
-    for key in &limit_keys {
-        reserve_attempt(&state.limits, &state.config.auth, key).await?;
-    }
+    // Undying (T383): the per-IP limit is the hard gate before the hash. The per-username limit
+    // is not: others could use it to lock the owner out. Over it, the password is still
+    // verified; a correct one logs in and a wrong one gets the same `rate_limited` as before.
+    // An unknown username runs the dummy hash and is counted alike, so neither the answer nor
+    // the time shows whether the account exists.
+    reserve_attempt(&state.limits, &state.config.auth, &ip_key).await?;
+    let ip = match &state.pii {
+        Some(pii) => Some(check_ip(&state.accounts, pii, peer.ip()).await?),
+        None => None,
+    };
+    let user_over_limit = match &user_key {
+        Some(key) => match reserve_attempt(&state.limits, &state.config.auth, key).await {
+            Ok(()) => false,
+            Err(ApiError::RateLimited) => true,
+            Err(error) => return Err(error),
+        },
+        None => false,
+    };
+    let limit_keys: Vec<&String> = std::iter::once(&ip_key).chain(&user_key).collect();
     let stored = match &username {
         Some(name) => state.accounts.password_login(name).await?,
         None => None,
@@ -281,13 +383,403 @@ where
         .map_err(|_| ApiError::Unavailable)?;
     match account {
         Some(account) if matches => {
-            for key in &limit_keys {
+            for key in limit_keys {
                 state.limits.release(key).await?;
             }
-            Ok(Json(new_launcher_session(&state.accounts, &account).await?))
+            if account.banned {
+                return Err(ApiError::Banned);
+            }
+            if let Some(ip) = &ip {
+                record_ip(&state.accounts, account.id, ip).await;
+            }
+            Ok((account, ip))
         }
+        _ if user_over_limit => Err(ApiError::RateLimited),
         _ => Err(ApiError::InvalidCredentials),
     }
+}
+
+/// Undying: lifetime of a pending sign-in (password done, code not yet).
+pub const PENDING_LOGIN_SECONDS: i64 = 300;
+const PENDING_PREFIX: &str = "p_";
+/// Undying: pending tokens of the email step.
+const EMAIL_PENDING_PREFIX: &str = "e_";
+const SECOND_FACTOR_IP_LIMIT_PREFIX: &str = "second-factor-ip:";
+const SECONDS_PER_MINUTE: i64 = 60;
+
+/// Undying: the old paths stop when the server needs the second step.
+fn refuse_old_path<A, G, R, D, X>(state: &LauncherState<A, G, R, D, X>) -> Result<(), ApiError> {
+    if state.config.launcher.second_factor == SecondFactorMode::Required {
+        Err(ApiError::UpdateLauncher)
+    } else {
+        Ok(())
+    }
+}
+
+fn locked(until_unix: i64) -> ApiError {
+    let minutes =
+        ((until_unix - unix_seconds()).max(1) + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE;
+    ApiError::SecondFactorLocked {
+        minutes: u64::try_from(minutes).unwrap_or(1),
+    }
+}
+
+fn session_step(session: LauncherSession) -> LoginStep {
+    LoginStep::Session {
+        launcher_token: session.launcher_token,
+        expires_at: session.expires_at,
+    }
+}
+
+/// Undying: what follows a right password: a session (second step off), an enrolment, or the
+/// code step.
+async fn after_password<A: AccountStore, G, R, D, X>(
+    state: &LauncherState<A, G, R, D, X>,
+    account: &Account,
+    ip: Option<&Sealed>,
+) -> Result<LoginStep, ApiError> {
+    // Undying: accounts from before sign-up asked for an email give one first.
+    if let (Some(_), Some(ip)) = (state.pii.as_ref(), ip)
+        && !state.accounts.account_has_email(account.id).await?
+    {
+        if account.banned {
+            return Err(ApiError::Banned);
+        }
+        let random = new_random_token().map_err(|_| ApiError::Unavailable)?;
+        let pending_token = format!("{EMAIL_PENDING_PREFIX}{random}");
+        let pending_expires_at = unix_seconds() + PENDING_LOGIN_SECONDS;
+        state
+            .accounts
+            .create_pending_login(
+                token_hash(&pending_token),
+                account.id,
+                ip.hash,
+                PendingPurpose::Login,
+                pending_expires_at,
+            )
+            .await?;
+        return Ok(LoginStep::EmailRequired {
+            pending_token,
+            pending_expires_at,
+        });
+    }
+    if state.config.launcher.second_factor == SecondFactorMode::Off {
+        return Ok(session_step(
+            new_launcher_session(&state.accounts, account).await?,
+        ));
+    }
+    if account.banned {
+        return Err(ApiError::Banned);
+    }
+    let (Some(pii), Some(ip)) = (state.pii.as_ref(), ip) else {
+        tracing::error!("second step refused: {PII_KEY_ENV} is not set");
+        return Err(ApiError::Unavailable);
+    };
+    let factor = state
+        .accounts
+        .second_factor(account.id)
+        .await?
+        .ok_or(ApiError::Unavailable)?;
+    if let Some(until) = factor.locked_until_unix {
+        return Err(locked(until));
+    }
+    let random = new_random_token().map_err(|_| ApiError::Unavailable)?;
+    let pending_token = format!("{PENDING_PREFIX}{random}");
+    let pending_expires_at = unix_seconds() + PENDING_LOGIN_SECONDS;
+    let purpose = if factor.confirmed() {
+        PendingPurpose::Login
+    } else {
+        PendingPurpose::Enrol
+    };
+    let enrol = if purpose == PendingPurpose::Enrol {
+        let secret = new_secret().map_err(|_| ApiError::Unavailable)?;
+        let text = secret_text(&secret);
+        let sealed = pii
+            .seal(PiiKind::TotpSecret, &text)
+            .map_err(|_| ApiError::Unavailable)?;
+        state
+            .accounts
+            .set_enrol_secret(account.id, &sealed.enc)
+            .await?;
+        Some(text)
+    } else {
+        None
+    };
+    state
+        .accounts
+        .create_pending_login(
+            token_hash(&pending_token),
+            account.id,
+            ip.hash,
+            purpose,
+            pending_expires_at,
+        )
+        .await?;
+    Ok(match enrol {
+        Some(secret) => LoginStep::Enrol {
+            otpauth_uri: otpauth_uri(&account.display_name, &secret).to_string(),
+            secret: secret.to_string(),
+            pending_token,
+            pending_expires_at,
+            issuer: ISSUER.to_owned(),
+            account_name: account.display_name.clone(),
+            digits: DIGITS,
+            period: PERIOD_SECONDS,
+        },
+        None => LoginStep::SecondFactor {
+            pending_token,
+            pending_expires_at,
+        },
+    })
+}
+
+/// Undying: `POST /launcher/v2/register`.
+async fn v2_register<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Json<LoginStep>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    let (account, ip) = register_account(&state, peer, &body).await?;
+    Ok(Json(after_password(&state, &account, ip.as_ref()).await?))
+}
+
+/// Undying: `POST /launcher/v2/login`.
+async fn v2_login<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Json<LoginStep>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    let (account, ip) = password_step(&state, peer, &body).await?;
+    Ok(Json(after_password(&state, &account, ip.as_ref()).await?))
+}
+
+/// Undying: checks the typed code. `Ok(None)`: wrong; `Ok(Some(codes))`: right, with the new
+/// recovery codes after an enrolment.
+async fn check_code<A: AccountStore>(
+    accounts: &A,
+    pii: &PiiKey,
+    account: Uuid,
+    purpose: PendingPurpose,
+    factor: &nw_db::SecondFactorRow,
+    code: &str,
+) -> Result<Option<Option<Vec<String>>>, ApiError> {
+    let secret = factor
+        .secret_enc
+        .as_deref()
+        .and_then(|enc| pii.open(PiiKind::TotpSecret, enc).ok())
+        .and_then(|text| secret_from_text(&text))
+        .ok_or(ApiError::PendingExpired)?;
+    let now = unix_seconds();
+    match (purpose, read_code(code)) {
+        (PendingPurpose::Enrol, Some(CodeInput::Totp(code))) => {
+            let Some(step) = verify(&secret, &code, now, None) else {
+                return Ok(None);
+            };
+            let codes = new_recovery_codes().map_err(|_| ApiError::Unavailable)?;
+            let hashes: Vec<[u8; 32]> = codes
+                .iter()
+                .map(|code| recovery_hash(pii, account, &code.replace('-', "")))
+                .collect();
+            Ok(accounts
+                .confirm_totp(account, step, &hashes)
+                .await?
+                .then(|| codes.iter().map(|code| code.to_string()).collect()))
+            .map(|done: Option<Vec<String>>| done.map(Some))
+        }
+        (PendingPurpose::Login, Some(CodeInput::Totp(code))) if factor.confirmed() => {
+            match verify(&secret, &code, now, factor.last_step) {
+                Some(step) if accounts.accept_totp_step(account, step).await? => Ok(Some(None)),
+                _ => Ok(None),
+            }
+        }
+        (PendingPurpose::Login, Some(CodeInput::Recovery(code))) if factor.confirmed() => {
+            if accounts
+                .use_recovery_code(account, recovery_hash(pii, account, &code))
+                .await?
+            {
+                accounts
+                    .security_event(account, "recovery_code_used", None)
+                    .await?;
+                Ok(Some(None))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Undying: `POST /launcher/v2/email`: the email of an account that has none, then the next
+/// step as after the password.
+async fn v2_email<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Json<LoginStep>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    require_mode(&state, AuthMode::Password)?;
+    reserve_attempt(
+        &state.limits,
+        &state.config.auth,
+        &format!("{REGISTER_IP_LIMIT_PREFIX}{}", limit_address(peer.ip())),
+    )
+    .await?;
+    let request: EmailRequest = parse_json(&body)?;
+    let Some(pii) = state.pii.as_ref() else {
+        return Err(ApiError::Unavailable);
+    };
+    if !request.pending_token.starts_with(EMAIL_PENDING_PREFIX) {
+        return Err(ApiError::PendingExpired);
+    }
+    let pending_hash = token_hash(&request.pending_token);
+    let pending = state
+        .accounts
+        .pending_login(pending_hash)
+        .await?
+        .ok_or(ApiError::PendingExpired)?;
+    let ip = check_ip(&state.accounts, pii, peer.ip()).await?;
+    if pending.ip_hash != ip.hash {
+        return Err(ApiError::PendingExpired);
+    }
+    let email = normalize_email(&request.email).map_err(|_| ApiError::InvalidEmail)?;
+    let email = pii
+        .seal(PiiKind::Email, &email)
+        .map_err(|_| ApiError::Unavailable)?;
+    if state
+        .accounts
+        .value_ban(BanKind::Email, email.hash)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Banned);
+    }
+    let account = state
+        .accounts
+        .account(pending.account_id)
+        .await?
+        .ok_or(ApiError::PendingExpired)?;
+    if account.banned {
+        return Err(ApiError::Banned);
+    }
+    if !state.accounts.add_account_email(account.id, &email).await? {
+        return Err(ApiError::PendingExpired);
+    }
+    if !state.accounts.take_pending_login(pending_hash).await? {
+        return Err(ApiError::PendingExpired);
+    }
+    record_ip(&state.accounts, account.id, &ip).await;
+    state
+        .accounts
+        .security_event(account.id, "email_added", Some(&ip))
+        .await?;
+    Ok(Json(after_password(&state, &account, Some(&ip)).await?))
+}
+
+/// Undying: `POST /launcher/v2/second-factor`.
+async fn v2_second_factor<A, G, R, D, X>(
+    State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Result<Json<LoginStep>, ApiError>
+where
+    A: AccountStore,
+    R: RateLimiter,
+{
+    require_mode(&state, AuthMode::Password)?;
+    let limit_key = format!(
+        "{SECOND_FACTOR_IP_LIMIT_PREFIX}{}",
+        limit_address(peer.ip())
+    );
+    reserve_attempt(&state.limits, &state.config.auth, &limit_key).await?;
+    let request: SecondFactorRequest = parse_json(&body)?;
+    let Some(pii) = state.pii.as_ref() else {
+        return Err(ApiError::Unavailable);
+    };
+    if !request.pending_token.starts_with(PENDING_PREFIX) {
+        return Err(ApiError::PendingExpired);
+    }
+    let pending_hash = token_hash(&request.pending_token);
+    let pending = state
+        .accounts
+        .pending_login(pending_hash)
+        .await?
+        .ok_or(ApiError::PendingExpired)?;
+    let ip = pii.seal_ip(peer.ip()).map_err(|_| ApiError::Unavailable)?;
+    if pending.ip_hash != ip.hash {
+        return Err(ApiError::PendingExpired);
+    }
+    let account = state
+        .accounts
+        .account(pending.account_id)
+        .await?
+        .ok_or(ApiError::PendingExpired)?;
+    if account.banned {
+        return Err(ApiError::Banned);
+    }
+    let factor = state
+        .accounts
+        .second_factor(account.id)
+        .await?
+        .ok_or(ApiError::PendingExpired)?;
+    if let Some(until) = factor.locked_until_unix {
+        return Err(locked(until));
+    }
+    let checked = check_code(
+        &state.accounts,
+        pii,
+        account.id,
+        pending.purpose,
+        &factor,
+        &request.code,
+    )
+    .await?;
+    let Some(recovery_codes) = checked else {
+        let launcher = &state.config.launcher;
+        if let Some(until) = state
+            .accounts
+            .second_factor_failure(
+                account.id,
+                launcher.second_factor_max_failures.max(1),
+                launcher.second_factor_lockout_seconds,
+            )
+            .await?
+        {
+            state
+                .accounts
+                .security_event(account.id, "second_factor_lockout", Some(&ip))
+                .await?;
+            return Err(locked(until));
+        }
+        return Err(ApiError::InvalidCode);
+    };
+    if !state.accounts.take_pending_login(pending_hash).await? {
+        return Err(ApiError::PendingExpired);
+    }
+    state.limits.release(&limit_key).await?;
+    let session = new_launcher_session(&state.accounts, &account).await?;
+    state
+        .accounts
+        .mark_session_verified(token_hash(&session.launcher_token))
+        .await?;
+    Ok(Json(match recovery_codes {
+        Some(recovery_codes) => LoginStep::Enrolled {
+            launcher_token: session.launcher_token,
+            expires_at: session.expires_at,
+            recovery_codes,
+        },
+        None => session_step(session),
+    }))
 }
 
 /// The account of the request's launcher session. Like a ban, a Discord user off the allow list
@@ -306,6 +798,13 @@ async fn session_account<A: AccountStore>(
     if account.banned {
         return Err(ApiError::Banned);
     }
+    // Undying: with the second step on, only sessions made after it count.
+    if config.auth.mode == AuthMode::Password
+        && config.launcher.second_factor == SecondFactorMode::Required
+        && !accounts.session_verified(token_hash(token)).await?
+    {
+        return Err(ApiError::NoSession);
+    }
     if config.auth.mode == AuthMode::Discord && config.discord.allow_list {
         let login = accounts.discord_login(account.id).await?;
         if !login.is_some_and(|login| config.discord.allows(&login.user_id, &login.guild_role_ids))
@@ -318,6 +817,7 @@ async fn session_account<A: AccountStore>(
 
 async fn play<A, G, R, D, X>(
     State(state): State<LauncherState<A, G, R, D, X>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<PlayReply>, ApiError>
 where
@@ -325,6 +825,10 @@ where
     G: GameSessionStore,
 {
     let account = session_account(&state.accounts, &state.config, &headers).await?;
+    // Undying: a banned address gets no game session key.
+    if let Some(pii) = &state.pii {
+        check_ip(&state.accounts, pii, peer.ip()).await?;
+    }
     let key = new_game_session_key().map_err(|_| ApiError::Unavailable)?;
     state
         .game_sessions
@@ -537,6 +1041,7 @@ pub(crate) mod tests {
             discord: (mode == AuthMode::Discord).then_some(FakeDiscord),
             hasher: PasswordHasher::new(ONE_HASH_AT_A_TIME).expect("hasher"),
             aws_mirror_certificate_pem: TEST_AWS_MIRROR_CERTIFICATE_PEM.into(),
+            pii: Some(crate::pii::tests::test_key()),
         }
     }
 
@@ -567,13 +1072,24 @@ pub(crate) mod tests {
         .expect("json")
     }
 
+    fn sign_up(username: &str, password: &str, email: &str) -> String {
+        serde_json::to_string(&RegisterRequest {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            email: email.to_owned(),
+        })
+        .expect("json")
+    }
+
+    const EMAIL: &str = "Ada@Example.org";
+
     async fn register_ok(app: &Router) -> LauncherSession {
         let (status, body) = send(
             app,
             "POST",
             REGISTER_PATH,
             None,
-            &credentials(USERNAME, PASSWORD),
+            &sign_up(USERNAME, PASSWORD, EMAIL),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -672,19 +1188,39 @@ pub(crate) mod tests {
         register_ok(&app).await;
         let cases = [
             (
-                credentials(USERNAME, PASSWORD),
+                sign_up(USERNAME, PASSWORD, "other@example.org"),
                 StatusCode::CONFLICT,
                 "username_taken",
             ),
             (
-                credentials("a b", PASSWORD),
+                sign_up("bob", PASSWORD, "ADA@example.org "),
+                StatusCode::CONFLICT,
+                "email_taken",
+            ),
+            (
+                sign_up("a b", PASSWORD, "bob@example.org"),
                 StatusCode::BAD_REQUEST,
                 "invalid_username",
             ),
             (
-                credentials("bob", "short"),
+                sign_up("bob", "short", "bob@example.org"),
                 StatusCode::BAD_REQUEST,
                 "invalid_password",
+            ),
+            (
+                sign_up("bob", "password123", "bob@example.org"),
+                StatusCode::BAD_REQUEST,
+                "weak_password",
+            ),
+            (
+                sign_up("bob", PASSWORD, "bob@example"),
+                StatusCode::BAD_REQUEST,
+                "invalid_email",
+            ),
+            (
+                credentials("bob", PASSWORD),
+                StatusCode::BAD_REQUEST,
+                "bad_request",
             ),
             (
                 "not json".to_owned(),
@@ -698,6 +1234,135 @@ pub(crate) mod tests {
         }
     }
 
+    fn peer_hash(kind: PiiKind, value: &str) -> [u8; 32] {
+        crate::pii::tests::test_key().lookup_hash(kind, value)
+    }
+
+    #[tokio::test]
+    async fn sign_up_and_login_record_the_address_and_seal_the_email() {
+        let state = state(AuthMode::Password);
+        let accounts = state.accounts.clone();
+        let app = app(state);
+        register_ok(&app).await;
+        let email_hash = peer_hash(PiiKind::Email, "ada@example.org");
+        let account = accounts
+            .email_account(email_hash)
+            .expect("email stored by hash");
+        let ip_hash = peer_hash(PiiKind::Ip, "192.0.2.7");
+        assert_eq!(accounts.ip_count(account, ip_hash), 1);
+        let (status, _) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accounts.ip_count(account, ip_hash), 2);
+        let (status, _) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, "wrong-pass"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            accounts.ip_count(account, ip_hash),
+            2,
+            "failed logins are not recorded"
+        );
+    }
+
+    #[tokio::test]
+    async fn banned_addresses_and_emails_are_refused() {
+        let state = state(AuthMode::Password);
+        let accounts = state.accounts.clone();
+        let app = app(state);
+        let session = register_ok(&app).await;
+        accounts.ban_value(
+            BanKind::Email,
+            peer_hash(PiiKind::Email, "eve@example.org"),
+            "fraud",
+        );
+        let (status, body) = send(
+            &app,
+            "POST",
+            REGISTER_PATH,
+            None,
+            &sign_up("eve", PASSWORD, "EVE@example.org"),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+        accounts.ban_value(BanKind::Ip, peer_hash(PiiKind::Ip, "192.0.2.7"), "spam");
+        let (status, body) = send(
+            &app,
+            "POST",
+            REGISTER_PATH,
+            None,
+            &sign_up("bob", PASSWORD, "bob@example.org"),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+        let (status, body) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+        let (status, body) = send(&app, "POST", PLAY_PATH, Some(&session.launcher_token), "").await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::FORBIDDEN, "banned")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_key_sign_up_is_refused_and_login_still_works() {
+        let keyed = state(AuthMode::Password);
+        let accounts = keyed.accounts.clone();
+        register_ok(&app(keyed)).await;
+        let mut keyless = state(AuthMode::Password);
+        keyless.accounts = accounts;
+        keyless.pii = None;
+        let app = app(keyless);
+        let (status, body) = send(
+            &app,
+            "POST",
+            REGISTER_PATH,
+            None,
+            &sign_up("bob", PASSWORD, "bob@example.org"),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        );
+        let (status, _) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
     #[tokio::test]
     async fn closed_registration_and_wrong_mode_are_refused() {
         let mut closed = state(AuthMode::Password);
@@ -709,7 +1374,7 @@ pub(crate) mod tests {
             "POST",
             REGISTER_PATH,
             None,
-            &credentials(USERNAME, PASSWORD),
+            &sign_up(USERNAME, PASSWORD, EMAIL),
         )
         .await;
         assert_eq!(
@@ -786,6 +1451,100 @@ pub(crate) mod tests {
             .count();
         let limit = usize::try_from(valid().auth.login_fail_limit).expect("small");
         assert_eq!(checked, limit);
+    }
+
+    #[tokio::test]
+    async fn the_owner_logs_in_when_other_addresses_used_up_the_username_limit() {
+        let shared = state(AuthMode::Password);
+        let home = app(shared.clone());
+        register_ok(&home).await;
+        let limit = valid().auth.login_fail_limit;
+        // One address for each attempt, so no address reaches its own limit.
+        let from = |attempt: u32| {
+            let last = u8::try_from(attempt).expect("small limit");
+            launcher_router(shared.clone()).layer(MockConnectInfo(SocketAddr::from((
+                [198, 51, 100, last],
+                40_000,
+            ))))
+        };
+        let login = |app: Router, username: &'static str, password: &'static str| async move {
+            let (status, body) = send(
+                &app,
+                "POST",
+                LOGIN_PATH,
+                None,
+                &credentials(username, password),
+            )
+            .await;
+            (status, error_code(&body))
+        };
+        let invalid = (StatusCode::UNAUTHORIZED, "invalid_credentials".to_owned());
+        let limited = (StatusCode::TOO_MANY_REQUESTS, "rate_limited".to_owned());
+        for attempt in 0..limit {
+            assert_eq!(
+                login(from(attempt), USERNAME, "wrong-password").await,
+                invalid
+            );
+            assert_eq!(
+                login(from(attempt), "Nobody", "wrong-password").await,
+                invalid
+            );
+        }
+        // Over the username limit: a wrong password, and any password of an unknown name, get
+        // the same answer as before.
+        assert_eq!(
+            login(from(limit), USERNAME, "wrong-password").await,
+            limited
+        );
+        assert_eq!(
+            login(from(limit), "Nobody", "wrong-password").await,
+            limited
+        );
+        assert_eq!(login(from(limit), "Nobody", PASSWORD).await, limited);
+        assert_eq!(
+            login(home.clone(), USERNAME, "wrong-password").await,
+            limited
+        );
+        // The owner's correct password still logs in.
+        let (status, _) = send(
+            &home,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_address_limit_still_refuses_a_correct_password_before_the_hash() {
+        let app = app(state(AuthMode::Password));
+        register_ok(&app).await;
+        // Wrong passwords for many names from one address: only the address limit is reached.
+        for attempt in 0..valid().auth.login_fail_limit {
+            let (status, _) = send(
+                &app,
+                "POST",
+                LOGIN_PATH,
+                None,
+                &credentials(&format!("guess{attempt}"), "wrong-password"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, body) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        );
     }
 
     #[tokio::test]
@@ -1128,6 +1887,571 @@ pub(crate) mod tests {
             (status, error_code(&body).as_str()),
             (StatusCode::FORBIDDEN, "not_allowed"),
             "a role taken off the list cannot play on the older session"
+        );
+    }
+
+    // Undying: the authenticator second step.
+    use std::collections::HashSet;
+    use zeroize::Zeroizing;
+
+    fn required(mut base: TestState) -> TestState {
+        let mut config = (*base.config).clone();
+        config.launcher.second_factor = SecondFactorMode::Required;
+        base.config = Arc::new(config);
+        base
+    }
+
+    /// The reply step, or the error code.
+    async fn step(app: &Router, path: &str, body: &str) -> Result<LoginStep, (StatusCode, String)> {
+        let (status, reply) = send(app, "POST", path, None, body).await;
+        if status == StatusCode::OK {
+            Ok(serde_json::from_slice(&reply).expect("step"))
+        } else {
+            Err((status, error_code(&reply)))
+        }
+    }
+
+    fn code_body(pending: &str, code: &str) -> String {
+        serde_json::to_string(&SecondFactorRequest {
+            pending_token: pending.to_owned(),
+            code: code.to_owned(),
+        })
+        .expect("json")
+    }
+
+    fn now_step() -> i64 {
+        crate::totp::step_at(unix_seconds())
+    }
+
+    fn code(secret: &[u8], step: i64) -> String {
+        crate::totp::code_at_step(secret, step)
+    }
+
+    /// A code that matches none of the steps around now.
+    fn wrong_code(secret: &[u8]) -> String {
+        let near: Vec<String> = (-2..=2).map(|d| code(secret, now_step() + d)).collect();
+        (0..)
+            .map(|n: u32| format!("{:06}", n * 7919 % 1_000_000))
+            .find(|candidate| !near.contains(candidate))
+            .expect("free code")
+    }
+
+    fn pending_of(step: &LoginStep) -> String {
+        match step {
+            LoginStep::Enrol { pending_token, .. }
+            | LoginStep::SecondFactor { pending_token, .. } => pending_token.clone(),
+            other => panic!("no pending token in {other:?}"),
+        }
+    }
+
+    fn token_of(step: &LoginStep) -> String {
+        match step {
+            LoginStep::Session { launcher_token, .. }
+            | LoginStep::Enrolled { launcher_token, .. } => launcher_token.clone(),
+            other => panic!("no session in {other:?}"),
+        }
+    }
+
+    /// Signs up with the second step on and confirms the authenticator; the secret, the
+    /// confirmed step and the recovery codes.
+    async fn enrolled(app: &Router) -> (Zeroizing<Vec<u8>>, i64, Vec<String>) {
+        let reply = step(app, V2_REGISTER_PATH, &sign_up(USERNAME, PASSWORD, EMAIL))
+            .await
+            .expect("enrol");
+        let LoginStep::Enrol {
+            pending_token,
+            secret,
+            otpauth_uri,
+            issuer,
+            account_name,
+            digits,
+            period,
+            ..
+        } = reply
+        else {
+            panic!("expected enrol, got {reply:?}");
+        };
+        assert!(pending_token.starts_with(PENDING_PREFIX));
+        assert_eq!((issuer.as_str(), digits, period), (ISSUER, 6, 30));
+        assert_eq!(account_name, "ada");
+        assert!(otpauth_uri.starts_with("otpauth://totp/Project%20Undying:ada?secret="));
+        assert!(otpauth_uri.contains(&secret));
+        let secret = secret_from_text(&secret).expect("base32 secret");
+        let step_now = now_step();
+        let refused = step(
+            app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending_token, &wrong_code(&secret)),
+        )
+        .await;
+        assert_eq!(
+            refused.err(),
+            Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+        );
+        let done = step(
+            app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending_token, &code(&secret, step_now)),
+        )
+        .await
+        .expect("enrolled");
+        let LoginStep::Enrolled { recovery_codes, .. } = &done else {
+            panic!("expected enrolled, got {done:?}");
+        };
+        let unique: HashSet<&String> = recovery_codes.iter().collect();
+        assert_eq!((recovery_codes.len(), unique.len()), (10, 10));
+        let token = token_of(&done);
+        let (status, _) = send(app, "POST", PLAY_PATH, Some(&token), "").await;
+        assert_eq!(status, StatusCode::OK);
+        (secret, step_now, recovery_codes.clone())
+    }
+
+    async fn login_pending(app: &Router) -> String {
+        let reply = step(app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD))
+            .await
+            .expect("password step");
+        assert!(matches!(reply, LoginStep::SecondFactor { .. }), "{reply:?}");
+        pending_of(&reply)
+    }
+
+    async fn account_id(state: &TestState) -> Uuid {
+        state
+            .accounts
+            .password_login("ada")
+            .await
+            .expect("store")
+            .expect("account")
+            .0
+            .id
+    }
+
+    #[tokio::test]
+    async fn codes_allow_one_step_of_skew_refuse_replays_and_recovery_codes_burn() {
+        let shared = required(state(AuthMode::Password));
+        let app = app(shared.clone());
+        let (secret, enrolled_step, recovery) = enrolled(&app).await;
+        let pending = login_pending(&app).await;
+        let replay = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending, &code(&secret, enrolled_step)),
+        )
+        .await;
+        assert_eq!(
+            replay.err(),
+            Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+        );
+        let next = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending, &code(&secret, enrolled_step + 1)),
+        )
+        .await
+        .expect("next step accepted");
+        assert!(matches!(next, LoginStep::Session { .. }));
+        let (status, _) = send(&app, "POST", PLAY_PATH, Some(&token_of(&next)), "").await;
+        assert_eq!(status, StatusCode::OK);
+        // An older step than the last used one is a replay too.
+        let pending = login_pending(&app).await;
+        let older = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending, &code(&secret, enrolled_step)),
+        )
+        .await;
+        assert_eq!(
+            older.err(),
+            Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+        );
+        let spare = recovery[3].to_uppercase().replace('-', " ");
+        let used = step(&app, SECOND_FACTOR_PATH, &code_body(&pending, &spare))
+            .await
+            .expect("recovery code");
+        assert!(matches!(used, LoginStep::Session { .. }));
+        let pending = login_pending(&app).await;
+        let again = step(&app, SECOND_FACTOR_PATH, &code_body(&pending, &recovery[3])).await;
+        assert_eq!(
+            again.err(),
+            Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+        );
+        let id = account_id(&shared).await;
+        assert_eq!(
+            shared.accounts.events(id),
+            vec!["recovery_code_used".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn enrolment_takes_only_an_app_code() {
+        let app = app(required(state(AuthMode::Password)));
+        let reply = step(&app, V2_REGISTER_PATH, &sign_up(USERNAME, PASSWORD, EMAIL))
+            .await
+            .expect("enrol");
+        let refused = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending_of(&reply), "abcde-fghij"),
+        )
+        .await;
+        assert_eq!(
+            refused.err(),
+            Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+        );
+        // Play needs the second step: no session came out of the password.
+        let again = step(&app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD))
+            .await
+            .expect("enrol");
+        assert!(matches!(again, LoginStep::Enrol { .. }), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn wrong_codes_lock_the_account_with_an_audit_row() {
+        let shared = required(state(AuthMode::Password));
+        let app = app(shared.clone());
+        let (secret, _, _) = enrolled(&app).await;
+        let max = valid().launcher.second_factor_max_failures;
+        let pending = login_pending(&app).await;
+        for _ in 1..max {
+            let reply = step(
+                &app,
+                SECOND_FACTOR_PATH,
+                &code_body(&pending, &wrong_code(&secret)),
+            )
+            .await;
+            assert_eq!(
+                reply.err(),
+                Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+            );
+        }
+        let locked = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending, &wrong_code(&secret)),
+        )
+        .await;
+        assert_eq!(
+            locked.err(),
+            Some((
+                StatusCode::TOO_MANY_REQUESTS,
+                "second_factor_locked".to_owned()
+            ))
+        );
+        // Locked: not even the right code or a new password step gets through.
+        let right = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending, &code(&secret, now_step() + 1)),
+        )
+        .await;
+        assert!(right.is_err());
+        let password = step(&app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD)).await;
+        assert_eq!(
+            password.err(),
+            Some((
+                StatusCode::TOO_MANY_REQUESTS,
+                "second_factor_locked".to_owned()
+            ))
+        );
+        let id = account_id(&shared).await;
+        assert_eq!(
+            shared.accounts.events(id),
+            vec!["second_factor_lockout".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_tokens_expire_are_single_use_and_bound_to_the_address() {
+        let shared = required(state(AuthMode::Password));
+        let app = app(shared.clone());
+        let (secret, enrolled_step, _) = enrolled(&app).await;
+        let expired = |reply: Result<LoginStep, (StatusCode, String)>| {
+            assert_eq!(
+                reply.err(),
+                Some((StatusCode::UNAUTHORIZED, "pending_expired".to_owned()))
+            );
+        };
+        let pending = login_pending(&app).await;
+        let elsewhere = launcher_router(shared.clone()).layer(MockConnectInfo(SocketAddr::from((
+            [198, 51, 100, 9],
+            40_000,
+        ))));
+        let next = code(&secret, enrolled_step + 1);
+        expired(step(&elsewhere, SECOND_FACTOR_PATH, &code_body(&pending, &next)).await);
+        expired(
+            step(
+                &app,
+                SECOND_FACTOR_PATH,
+                &code_body("not-a-pending-token", &next),
+            )
+            .await,
+        );
+        expired(
+            step(
+                &app,
+                SECOND_FACTOR_PATH,
+                &code_body(&format!("{pending}x"), &next),
+            )
+            .await,
+        );
+        step(&app, SECOND_FACTOR_PATH, &code_body(&pending, &next))
+            .await
+            .expect("same address");
+        let after = code(&secret, enrolled_step + 2);
+        expired(step(&app, SECOND_FACTOR_PATH, &code_body(&pending, &after)).await);
+        let pending = login_pending(&app).await;
+        shared.accounts.expire_pending_logins();
+        expired(step(&app, SECOND_FACTOR_PATH, &code_body(&pending, &after)).await);
+    }
+
+    #[tokio::test]
+    async fn old_launchers_get_a_clear_update_error_when_the_second_step_is_on() {
+        let shared = required(state(AuthMode::Password));
+        let app = app(shared.clone());
+        enrolled(&app).await;
+        for (path, body) in [
+            (LOGIN_PATH, credentials(USERNAME, PASSWORD)),
+            (REGISTER_PATH, sign_up("bob", PASSWORD, "bob@example.org")),
+        ] {
+            let (status, reply) = send(&app, "POST", path, None, &body).await;
+            assert_eq!(
+                (status, error_code(&reply).as_str()),
+                (StatusCode::UPGRADE_REQUIRED, "update_launcher")
+            );
+        }
+        // A session made without the second step does not play.
+        let id = account_id(&shared).await;
+        let token = new_random_token().expect("token");
+        shared
+            .accounts
+            .create_launcher_session(token_hash(&token), id, unix_seconds() + 600)
+            .await
+            .expect("session");
+        let (status, body) = send(&app, "POST", PLAY_PATH, Some(&token), "").await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::UNAUTHORIZED, "no_session")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_reset_asks_for_a_new_enrolment() {
+        let shared = required(state(AuthMode::Password));
+        let app = app(shared.clone());
+        let (_, _, recovery) = enrolled(&app).await;
+        let pending = login_pending(&app).await;
+        let session = step(&app, SECOND_FACTOR_PATH, &code_body(&pending, &recovery[0]))
+            .await
+            .expect("recovery");
+        shared
+            .accounts
+            .reset_second_factor(account_id(&shared).await);
+        let (status, _) = send(&app, "POST", PLAY_PATH, Some(&token_of(&session)), "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let reply = step(&app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD))
+            .await
+            .expect("enrol");
+        assert!(matches!(reply, LoginStep::Enrol { .. }), "{reply:?}");
+        let old = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending_of(&reply), &recovery[1]),
+        )
+        .await;
+        assert_eq!(
+            old.err(),
+            Some((StatusCode::UNAUTHORIZED, "invalid_code".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn with_the_second_step_off_v2_and_old_paths_give_sessions() {
+        let app = app(state(AuthMode::Password));
+        let registered = step(&app, V2_REGISTER_PATH, &sign_up(USERNAME, PASSWORD, EMAIL))
+            .await
+            .expect("session");
+        assert!(
+            matches!(registered, LoginStep::Session { .. }),
+            "{registered:?}"
+        );
+        let login = step(&app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD))
+            .await
+            .expect("session");
+        let (status, _) = send(&app, "POST", PLAY_PATH, Some(&token_of(&login)), "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let wrong = step(&app, V2_LOGIN_PATH, &credentials(USERNAME, "password-no")).await;
+        assert_eq!(
+            wrong.err().map(|(status, _)| status),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    // Undying: email for accounts from before sign-up asked for one.
+
+    fn email_body(pending: &str, email: &str) -> String {
+        serde_json::to_string(&EmailRequest {
+            pending_token: pending.to_owned(),
+            email: email.to_owned(),
+        })
+        .expect("json")
+    }
+
+    /// An account made before emails: login name ada, no email.
+    async fn old_account(state: &TestState) -> Uuid {
+        let hash = state.hasher.hash(PASSWORD.to_owned()).await.expect("hash");
+        state
+            .accounts
+            .create_password_account("ada", &hash)
+            .await
+            .expect("account")
+            .id
+    }
+
+    async fn email_pending(app: &Router) -> String {
+        let reply = step(app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD))
+            .await
+            .expect("password step");
+        let LoginStep::EmailRequired { pending_token, .. } = reply else {
+            panic!("expected email_required, got {reply:?}");
+        };
+        assert!(pending_token.starts_with(EMAIL_PENDING_PREFIX));
+        pending_token
+    }
+
+    #[tokio::test]
+    async fn an_old_account_adds_its_email_with_the_second_step_off() {
+        let shared = state(AuthMode::Password);
+        let app = app(shared.clone());
+        let id = old_account(&shared).await;
+        step(
+            &app,
+            V2_REGISTER_PATH,
+            &sign_up("bob", PASSWORD, "bob@example.org"),
+        )
+        .await
+        .expect("bob");
+        let pending = email_pending(&app).await;
+        // Old launchers keep logging in without an email.
+        let (status, _) = send(
+            &app,
+            "POST",
+            LOGIN_PATH,
+            None,
+            &credentials(USERNAME, PASSWORD),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let refused = |reply: Result<LoginStep, (StatusCode, String)>, status, code: &str| {
+            assert_eq!(reply.err(), Some((status, code.to_owned())));
+        };
+        refused(
+            step(&app, EMAIL_PATH, &email_body(&pending, "not-an-email")).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_email",
+        );
+        refused(
+            step(&app, EMAIL_PATH, &email_body(&pending, " BOB@example.org")).await,
+            StatusCode::CONFLICT,
+            "email_taken",
+        );
+        let elsewhere = launcher_router(shared.clone()).layer(MockConnectInfo(SocketAddr::from((
+            [198, 51, 100, 9],
+            40_000,
+        ))));
+        refused(
+            step(&elsewhere, EMAIL_PATH, &email_body(&pending, EMAIL)).await,
+            StatusCode::UNAUTHORIZED,
+            "pending_expired",
+        );
+        refused(
+            step(&app, SECOND_FACTOR_PATH, &code_body(&pending, "123456")).await,
+            StatusCode::UNAUTHORIZED,
+            "pending_expired",
+        );
+        let done = step(&app, EMAIL_PATH, &email_body(&pending, EMAIL))
+            .await
+            .expect("email added");
+        let (status, _) = send(&app, "POST", PLAY_PATH, Some(&token_of(&done)), "").await;
+        assert_eq!(status, StatusCode::OK);
+        refused(
+            step(&app, EMAIL_PATH, &email_body(&pending, "ada2@example.org")).await,
+            StatusCode::UNAUTHORIZED,
+            "pending_expired",
+        );
+        assert_eq!(
+            shared
+                .accounts
+                .email_account(peer_hash(PiiKind::Email, "ada@example.org")),
+            Some(id)
+        );
+        assert_eq!(shared.accounts.events(id), vec!["email_added".to_owned()]);
+        let again = step(&app, V2_LOGIN_PATH, &credentials(USERNAME, PASSWORD))
+            .await
+            .expect("session");
+        assert!(matches!(again, LoginStep::Session { .. }), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn an_old_account_gives_its_email_before_the_qr_code() {
+        let shared = required(state(AuthMode::Password));
+        let app = app(shared.clone());
+        old_account(&shared).await;
+        let pending = email_pending(&app).await;
+        let enrol = step(&app, EMAIL_PATH, &email_body(&pending, EMAIL))
+            .await
+            .expect("enrol");
+        let LoginStep::Enrol {
+            pending_token,
+            secret,
+            ..
+        } = enrol
+        else {
+            panic!("expected enrol, got {enrol:?}");
+        };
+        let secret = secret_from_text(&secret).expect("secret");
+        refused_email_token(&app, &pending_token).await;
+        let done = step(
+            &app,
+            SECOND_FACTOR_PATH,
+            &code_body(&pending_token, &code(&secret, now_step())),
+        )
+        .await
+        .expect("enrolled");
+        assert!(matches!(done, LoginStep::Enrolled { .. }), "{done:?}");
+    }
+
+    /// A `p_` token does not work on the email path.
+    async fn refused_email_token(app: &Router, pending: &str) {
+        let reply = step(app, EMAIL_PATH, &email_body(pending, "other@example.org")).await;
+        assert_eq!(
+            reply.err(),
+            Some((StatusCode::UNAUTHORIZED, "pending_expired".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_banned_email_is_refused_for_an_old_account() {
+        let shared = state(AuthMode::Password);
+        let app = app(shared.clone());
+        old_account(&shared).await;
+        shared.accounts.ban_value(
+            BanKind::Email,
+            peer_hash(PiiKind::Email, "ada@example.org"),
+            "spam",
+        );
+        let pending = email_pending(&app).await;
+        let reply = step(&app, EMAIL_PATH, &email_body(&pending, EMAIL)).await;
+        assert_eq!(
+            reply.err(),
+            Some((StatusCode::FORBIDDEN, "banned".to_owned()))
         );
     }
 }

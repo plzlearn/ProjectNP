@@ -5,7 +5,9 @@
 pub mod achievements;
 pub mod activity;
 pub mod arena;
+pub mod blunderbuss;
 pub mod chat;
+pub mod combat_ledger;
 pub mod config;
 pub mod crossing_state;
 pub mod elite_chest;
@@ -30,6 +32,7 @@ pub mod rep;
 pub mod retail_compare;
 pub mod road_route;
 pub mod route;
+pub mod spread;
 pub mod store;
 pub mod swarm;
 pub mod sync;

@@ -148,14 +148,19 @@ pub struct BonusChances {
 }
 
 impl BonusChances {
-    /// The chances of the `CraftingRecipeData` rows in `tables`.
+    /// The chances of the `CraftingRecipeData` rows in `tables`. A refining row without one has
+    /// 0, so its rank's `RollBonus` still rolls (retail: `Alchemy*T2`/`T3` and
+    /// `Artisan_FoodCONT5`, blank, made 40 bonus items where the rank predicts 31.8).
     pub fn from_tables(tables: &Tables) -> Self {
         Self::build(
             tables
                 .crafting_recipe_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                .filter_map(|row| Some((row.recipe_id.as_str(), row.bonus_item_chance?))),
+                .filter_map(|row| {
+                    let refining = row.is_refining.unwrap_or_default().then_some(0.0);
+                    Some((row.recipe_id.as_str(), row.bonus_item_chance.or(refining)?))
+                }),
         )
     }
 
@@ -181,22 +186,26 @@ pub fn gather_reward(reward: f64, modifier: f64) -> f64 {
     (reward * modifier).floor()
 }
 
-/// How many of `crafts` crafts, each rolling `chance` with `below(n)` a random number below `n`,
-/// make a bonus item.
+/// How many bonus items `crafts` crafts make, each rolling `chance` with `below(n)` a random
+/// number below `n`. A chance over 1 gives its whole part for sure and rolls the rest (retail
+/// `Artisan_HealthRecoveryT5`, 1.0 plus Cooking 250's 0.25: 45 crafts made 105 items).
 pub fn bonus_crafts(chance: f64, crafts: u32, below: &mut impl FnMut(u32) -> u32) -> u32 {
-    let steps = (chance.clamp(0.0, 1.0) * f64::from(CHANCE_STEPS)).round();
-    // In 0..=CHANCE_STEPS: clamped above.
+    let chance = chance.max(0.0);
+    let sure = chance.floor();
+    let steps = ((chance - sure) * f64::from(CHANCE_STEPS)).round();
+    // In 0..=CHANCE_STEPS (the fraction is below 1), and a sure count of a few at most.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped"
+        reason = "non-negative and small"
     )]
-    let steps = steps as u32;
-    (0..crafts)
+    let (sure, steps) = (sure.min(f64::from(u32::MAX)) as u32, steps as u32);
+    let rolled: u32 = (0..crafts)
         .filter(|_| below(CHANCE_STEPS) < steps)
         .count()
         .try_into()
-        .unwrap_or(u32::MAX)
+        .unwrap_or(u32::MAX);
+    sure.saturating_mul(crafts).saturating_add(rolled)
 }
 
 #[cfg(test)]
@@ -258,8 +267,20 @@ mod tests {
         // A roll of 0 is below any positive chance, the top roll below none but a sure one.
         assert_eq!(bonus_crafts(0.11, 5, &mut |_| 0), 5);
         assert_eq!(bonus_crafts(0.11, 5, &mut |below| below - 1), 0);
-        assert_eq!(bonus_crafts(1.5, 3, &mut |below| below - 1), 3);
+        assert_eq!(bonus_crafts(1.0, 3, &mut |below| below - 1), 3);
         assert_eq!(bonus_crafts(-0.02, 3, &mut |_| 0), 0);
+        // Over 1: one sure bonus per craft, then the rest rolls.
+        assert_eq!(bonus_crafts(1.5, 3, &mut |below| below - 1), 3);
+        assert_eq!(bonus_crafts(1.5, 3, &mut |_| 0), 6);
+        // Retail `Artisan_HealthRecoveryT5` at Cooking 250: 45 crafts made 105 items, 60 over
+        // the 45; 1.25 gives 45 sure and 0 to 45 rolled, a cap at 1 at most 45. Rolls spread
+        // evenly (3 of each 10 below 2,500) give 14 more: 104 items.
+        let mut roll = 0;
+        let made = bonus_crafts(1.25, 45, &mut |_| {
+            roll = (roll + 1_000) % 10_000;
+            roll
+        });
+        assert_eq!(made, 59);
         // 1,100 of 10,000 steps: rolls 0..1,099 win.
         assert_eq!(bonus_crafts(0.11, 1, &mut |_| 1_099), 1);
         assert_eq!(bonus_crafts(0.11, 1, &mut |_| 1_100), 0);

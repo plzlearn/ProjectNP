@@ -22,6 +22,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, PlayerMounts};
 use nw_content::mounts::{MountRule, MountRules, MountStaminaRules, MountTypeRule};
+use nw_protocol::cosmetics::CosmeticKind;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::mount::{
     LOGIN_STAMINA, LOGIN_STAMINA_RATE, NEUTRAL_MULTIPLIER, name_fits, riding_active_map,
@@ -240,6 +241,27 @@ impl PlayerMount {
     /// whether a mount type is unlocked, until 2749 went out.
     pub(super) const fn achievements_changed(&mut self) {
         self.unlock_due = !self.enabled_sent;
+    }
+
+    /// Undying: its ride and its client's mount settings as a sim border crossing carries them;
+    /// the mount it rides goes with [`Self::carried`].
+    pub(super) const fn carried_ride(&self) -> nw_bus::CarriedRide {
+        nw_bus::CarriedRide {
+            stamina: self.stamina,
+            regen_delay_s: self.regen_delay_s,
+            dash_toggle: self.dash_toggle,
+            auto_dash: self.auto_dash,
+            dash_held: self.dash_held,
+            jump_held: self.jump_held,
+            dashing: self.dashing,
+            moving: self.moving,
+            slow_walk: self.slow_walk,
+        }
+    }
+
+    /// Undying: a summon runs: a crossing waits for the mount-up or its end.
+    pub(super) const fn crossing_busy(&self) -> bool {
+        matches!(self.phase, Phase::Summoning { .. })
     }
 
     /// The mounts a save or a handoff carries.
@@ -558,6 +580,49 @@ pub(super) fn remote_member(seen: Option<GhostMount>, now: GhostMount) -> Option
 }
 
 impl SimWorld {
+    /// Undying: player `entity` goes on with the mount state a sim border crossing carried, and
+    /// the newest input record the giver read (`input_counter`). A rider rides on: its mount's
+    /// stamina rules, its top speed (the movement checks) and its body's paces come from the
+    /// content as at a mount-up, with no mount-up sent (its client rides). The taker started
+    /// riders with no rules, a top speed of 0 and walking paces, so the checks refused a rider's
+    /// moves past the run speed; the dash and walk settings its client sends once were lost.
+    pub(super) fn continue_mount(
+        &mut self,
+        entity: Entity,
+        carried: &nw_bus::CarriedRide,
+        input_counter: Option<u16>,
+    ) {
+        let riding = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.mount.riding());
+        if let Some(mount_id) = riding
+            && !self.ride(entity, mount_id)
+        {
+            tracing::warn!(mount_id, "a crossing rider's mount has no movement");
+        }
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let player = &mut *player;
+        let mount = &mut player.mount;
+        // Its client has every one of these.
+        mount.change = MountState::default();
+        if riding.is_some() {
+            mount.stamina = carried.stamina.min(mount.stamina_max);
+            mount.regen_delay_s = carried.regen_delay_s;
+            mount.dashing = carried.dashing;
+            mount.moving = carried.moving;
+        }
+        mount.dash_toggle = carried.dash_toggle;
+        mount.auto_dash = carried.auto_dash && riding.is_some();
+        mount.dash_held = carried.dash_held;
+        mount.jump_held = carried.jump_held;
+        mount.slow_walk = carried.slow_walk;
+        mount.last_counter = input_counter;
+        player.tracked.set_mount_slow_walk(carried.slow_walk);
+    }
+
     /// Carries out the mount call `call` of the client of `connection` at `now_ms`.
     pub fn mount_call(&mut self, connection: &ConnectionRef, call: MountClientMsg, now_ms: u64) {
         let Some(&entity) = self.by_connection.get(connection) else {
@@ -980,12 +1045,14 @@ impl SimWorld {
             .required_achievement
             .as_deref()
             .is_some_and(|id| player.flow.has_achievement(rules, id));
+        let store = &self.content.store;
+        // T075: a granted mount (any source) is every account's; a sold one the buyer's.
         let bought = mount.entitlement
-            && self
-                .content
-                .store
-                .unlock_of(&mount.id)
-                .is_some_and(|store| player.entitlements.contains(&store.unlock.entitlement));
+            && (store.owns_reward(CosmeticKind::Mount, &mount.id, |held| {
+                player.entitlements.contains(held)
+            }) || store
+                    .unlock_of(&mount.id)
+                    .is_some_and(|store| player.entitlements.contains(&store.unlock.entitlement)));
         if !(by_achievement || bought) {
             return Err(NOT_OWNED);
         }
@@ -1854,6 +1921,30 @@ mod tests {
             assert!(!may_use(&mut world, STORE_BEAR), "the bear is not bought");
         }
 
+        #[test]
+        fn a_granted_mount_is_every_account_s_without_its_entitlement() {
+            use nw_protocol::cosmetics::{Cosmetic, CosmeticKind};
+            let mut world = world_with(vec![UNLOCK_BIT]);
+            assert!(!may_use(&mut world, STORE_BEAR), "not bought, not granted");
+            Arc::make_mut(&mut world.content).store.cosmetics = vec![Cosmetic {
+                entitlement: BEAR_ENTITLEMENT.to_owned(),
+                name: "Ronin Bear Mount".to_owned(),
+                kind: CosmeticKind::Mount,
+                rewards: vec![STORE_BEAR.to_lowercase()],
+            }];
+            assert!(may_use(&mut world, STORE_BEAR));
+            assert!(!may_use(&mut world, STORE_LION), "only the granted mount");
+            // Riding stays locked before the first mount quest.
+            let mut world = world_with(Vec::new());
+            Arc::make_mut(&mut world.content).store.cosmetics = vec![Cosmetic {
+                entitlement: BEAR_ENTITLEMENT.to_owned(),
+                name: "Ronin Bear Mount".to_owned(),
+                kind: CosmeticKind::Mount,
+                rewards: vec![STORE_BEAR.to_owned()],
+            }];
+            assert!(!may_use(&mut world, STORE_BEAR));
+        }
+
         /// The sim of [`world_with`] whose store has the settings `shop`.
         fn world_with_shop(shop: ShopConfig) -> SimWorld {
             let mut world = world_with(vec![UNLOCK_BIT]);
@@ -2243,6 +2334,10 @@ mod tests {
                     ],
                     tokens: Vec::new(),
                     held_by_all: Vec::new(),
+                    cosmetics: Vec::new(),
+                    locked: Vec::new(),
+                    offers: Vec::new(),
+                    unlisted: Vec::new(),
                 },
                 ..PlayerContent::default()
             });
@@ -2285,6 +2380,42 @@ mod tests {
                 now_ms,
             );
             ticked(world, now_ms)
+        }
+
+        /// Retail gives no riding experience for the ride itself: the `Riding` points of the
+        /// 911 list stayed put through rides of 124 s (`MOUNT-cap2` 137.5 to 261.7 s: 2250),
+        /// 269 s (`MOUNT-cap3` 1108.7 to 1378.1 s: 4050) and 153 s (`mount-races_1` 496.6 to
+        /// 649.7 s: 429); they changed only at quest and race rewards. The client cvar
+        /// `javelin.mount-enable-riding-drip-exp` is set by no retail remote config layer.
+        #[test]
+        fn a_long_ride_gives_no_riding_experience_as_retail() {
+            const RIDE_MS: u64 = 270_000;
+            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
+            ticked(&mut world, NOW);
+            ticked(&mut world, NOW + TICK_MS);
+            let start = NOW + 2 * TICK_MS;
+            press(&mut world, 1, start);
+            ticked(&mut world, start + u64::from(SUMMON_MS));
+            world.mount_call(
+                &connection(PLAYER),
+                MountClientMsg::CompleteSummon {
+                    header: FacetHeader::of(MOUNT_FACET, PLAYER),
+                },
+                start + u64::from(SUMMON_MS) + TICK_MS,
+            );
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let points = |world: &SimWorld| {
+                let player = world.world.get::<Player>(entity).expect("player");
+                (player.masteries.clone(), player.experience)
+            };
+            let before = points(&world);
+            let mut now = start + u64::from(SUMMON_MS) + 2 * TICK_MS;
+            while now < start + RIDE_MS {
+                ticked(&mut world, now);
+                now += 1_000;
+            }
+            assert!(mount_of(&mut world).riding().is_some(), "still riding");
+            assert_eq!(points(&world), before);
         }
 
         #[test]
@@ -2611,6 +2742,37 @@ mod tests {
                 ),
                 "{off:?}"
             );
+        }
+
+        /// Undying: a rider that crosses a sim border rides on: its mount's stamina rules and
+        /// top speed come back, and its stamina and settings cross.
+        #[test]
+        fn a_crossing_rider_rides_on() {
+            const LEFT: f32 = 61.5;
+            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
+            ticked(&mut world, NOW);
+            let entity = world.player_by_number(PLAYER).expect("player");
+            assert!(world.ride(entity, lowercase_crc32(HORSE)));
+            let carried = {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.mount.stamina = LEFT;
+                player.mount.dash_toggle = true;
+                player.mount.slow_walk = true;
+                player.mount.carried_ride()
+            };
+            // The taker's mount, as its offer's saved state starts it.
+            {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let saved = player.mount.carried();
+                player.mount = PlayerMount::of(&saved, NOW, SERVER_TIME);
+                assert!(player.mount.stamina_rules.is_none());
+            }
+            world.continue_mount(entity, &carried, Some(12));
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert_eq!(player.mount.carried_ride(), carried);
+            assert!(player.mount.stamina_rules.is_some(), "its stamina rules");
+            assert!(player.mount.top_speed_mps > 0.0, "its top speed");
+            assert_eq!(player.mount.last_counter, Some(12));
         }
     }
 }

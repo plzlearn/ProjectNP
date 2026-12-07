@@ -182,6 +182,33 @@ pub struct Goal {
     pub stop_m: f32,
 }
 
+/// Undying (T390): the stick (right, forward) that walks `around` radians from the view's yaw
+/// (counterclockwise): the body's heading is the yaw less `atan2(right, forward)`
+/// ([`Intent::toward_stick`]).
+fn stick_around(around: f32) -> [f32; 2] {
+    if around == 0.0 {
+        return STICK_FORWARD;
+    }
+    [-around.sin(), around.cos()]
+}
+
+/// Undying (T390): the keys nearest to a walk `around` radians from the view's yaw: the eight
+/// ways of the keys, each a share of [`KEY_SHARE`] or more of the stick.
+fn keys_around(around: f32) -> MoveKeys {
+    let [right, forward] = stick_around(around);
+    MoveKeys {
+        forward: forward >= KEY_SHARE,
+        back: forward <= -KEY_SHARE,
+        right: right >= KEY_SHARE,
+        left: right <= -KEY_SHARE,
+        ..MoveKeys::default()
+    }
+}
+
+/// Undying (T390): the share of the stick from which a key is held: sin 22.5°, so each of the
+/// eight key ways covers 45°.
+const KEY_SHARE: f32 = 0.382_683_43;
+
 /// What one frame does besides its walk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameActs<'a> {
@@ -189,6 +216,9 @@ pub struct FrameActs<'a> {
     pub keys: &'a [FrameKey],
     /// The view (yaw, pitch) it looks along while it does not walk; a walk looks ahead.
     pub look: Option<[f32; 2]>,
+    /// Undying (T390): a walk keeps the view `look` and steps by the keys (or the stick) around
+    /// it, as a player strafes with the camera on a target.
+    pub strafe: bool,
     /// The interaction it sends (bit 8).
     pub interaction: Option<&'a Bit8>,
 }
@@ -267,9 +297,21 @@ pub struct RecordWalker {
     stalls: u32,
     /// The road route of its trip ([`Self::leg`]).
     route: Option<Route>,
+    /// Undying (T389): it asks the way search on a closed way or a stall; off, it walks straight
+    /// and takes detours only ([`Self::without_way_search`]).
+    way_search: bool,
 }
 
 impl RecordWalker {
+    /// Undying (T389): the walker without the way search: a closed way ahead is walked straight,
+    /// and every stall takes a detour. A load test bot (swarm, pile, hunt) needs no way around
+    /// solids, and the search of a bot was 93 % of the bot client's CPU (perf lab 2026-12-03).
+    #[must_use]
+    pub fn without_way_search(mut self) -> Self {
+        self.way_search = false;
+        self
+    }
+
     /// A bot standing at `at` that walks with `device`.
     pub fn new(at: Position, device: InputDevice) -> Self {
         Self {
@@ -294,6 +336,7 @@ impl RecordWalker {
             detour: None,
             stalls: 0,
             route: None,
+            way_search: true,
         }
     }
 
@@ -588,7 +631,10 @@ impl RecordWalker {
             if stalled {
                 self.stalls += 1;
             }
-            if (!stalled || self.stalls % 2 == 1) && self.ask_way(here, goal.at, stalled, ground) {
+            if self.way_search
+                && (!stalled || self.stalls % 2 == 1)
+                && self.ask_way(here, goal.at, stalled, ground)
+            {
                 return None;
             }
             if stalled && let Some(end) = self.take_detour(goal.at, frame_s, &**ground, sea_level_m)
@@ -632,9 +678,13 @@ impl RecordWalker {
                 })
             }
         };
-        let id = search
+        // Undying (T380): a full pool refuses the ask: no search this time.
+        let Some(id) = search
             .pool
-            .ask(WAY_ASKER, here, goal, None, PLAYER_RADIUS_M, false);
+            .ask(WAY_ASKER, here, goal, None, PLAYER_RADIUS_M, false)
+        else {
+            return false;
+        };
         search.waiting = Some(WayAsk {
             id,
             asked: Instant::now(),
@@ -657,6 +707,10 @@ impl RecordWalker {
         if answer.is_none() && ask.asked.elapsed() < WAY_SEARCH_WAIT {
             return Some(Answer::Waiting);
         }
+        if answer.is_none() {
+            // Undying (T389): the walker gives the ask up: its search stops and frees the thread.
+            search.pool.give_up_through(ask.id);
+        }
         search.waiting = None;
         // The next search waits [`REPLAN_FRAMES`] of walk from the answer: an ask the straight
         // way's closed probe makes again at once stood the walker for good before a goal that
@@ -678,8 +732,11 @@ impl RecordWalker {
 
     /// It waits for no answer of its way search: the ask was for another goal or place.
     fn stop_waiting(&mut self) {
-        if let Some(search) = &mut self.search {
-            search.waiting = None;
+        if let Some(search) = &mut self.search
+            && let Some(ask) = search.waiting.take()
+        {
+            // Undying (T389): its search stops and frees the thread for the next ask.
+            search.pool.give_up_through(ask.id);
         }
     }
 
@@ -778,7 +835,14 @@ impl RecordWalker {
     ) -> Option<ClientInputMsg> {
         let here = self.body.position();
         let mut pitch = VIEW_PITCH;
+        // Undying (T390): the walk's heading less the view's yaw, for a strafe.
+        let mut around = 0.0;
         match (aim, acts.look) {
+            (Some(aim), Some([yaw, look_pitch])) if acts.strafe => {
+                around = yaw_toward(here, aim) - yaw;
+                self.yaw = yaw;
+                pitch = look_pitch;
+            }
             (Some(aim), _) => self.yaw = yaw_toward(here, aim),
             (None, Some([yaw, look_pitch])) => {
                 self.yaw = yaw;
@@ -788,11 +852,8 @@ impl RecordWalker {
         }
         let moves = match (aim.is_some(), self.device) {
             (false, _) => FrameMove::Keys(MoveKeys::default()),
-            (true, InputDevice::Keys) => FrameMove::Keys(MoveKeys {
-                forward: true,
-                ..MoveKeys::default()
-            }),
-            (true, InputDevice::Pad) => FrameMove::Stick(STICK_FORWARD),
+            (true, InputDevice::Keys) => FrameMove::Keys(keys_around(around)),
+            (true, InputDevice::Pad) => FrameMove::Stick(stick_around(around)),
         };
         let view = [self.yaw, pitch];
         let mut record = InputRecord::frame(self.counter, frame_s, view, camera_at(here)?, moves);
@@ -1070,6 +1131,8 @@ pub struct Mover {
     walker: Option<RecordWalker>,
     goal: Option<Goal>,
     look: Option<[f32; 2]>,
+    /// Undying (T390): its walks keep [`Self::look`] ([`FrameActs::strafe`]).
+    strafe: bool,
     /// The keys of the next frames, one entry per frame.
     keys: VecDeque<Vec<FrameKey>>,
     /// The keys every frame holds ([`Self::hold`]).
@@ -1077,6 +1140,8 @@ pub struct Mover {
     /// The interaction it sends, until when, and the frames it still sends it in.
     interaction: Option<(Bit8, InteractionEnd, u32)>,
     last_frame: Option<Duration>,
+    /// Undying (T389): its walker asks the way search ([`RecordWalker::without_way_search`]).
+    way_search: bool,
 }
 
 impl std::fmt::Debug for Mover {
@@ -1100,10 +1165,30 @@ impl Mover {
             walker: None,
             goal: None,
             look: None,
+            strafe: false,
             keys: VecDeque::new(),
             held: Vec::new(),
             interaction: None,
             last_frame: None,
+            way_search: true,
+        }
+    }
+
+    /// Undying (T389): a mover whose walker walks without the way search
+    /// ([`RecordWalker::without_way_search`]) when `way_search` is off.
+    #[must_use]
+    pub fn with_way_search(mut self, way_search: bool) -> Self {
+        self.way_search = way_search;
+        self
+    }
+
+    /// Undying (T389): a new walker of this mover standing at `at`.
+    fn new_walker(&self, at: Position) -> RecordWalker {
+        let walker = RecordWalker::new(at, self.device);
+        if self.way_search {
+            walker
+        } else {
+            walker.without_way_search()
         }
     }
 
@@ -1128,6 +1213,11 @@ impl Mover {
         self.goal.map(|goal| goal.at)
     }
 
+    /// Undying (T390): the counter of its next input record; 0 before the server placed it.
+    pub fn counter(&self) -> u16 {
+        self.walker.as_ref().map_or(0, |walker| walker.counter)
+    }
+
     /// Where its body stands; `None` before the server told it.
     pub fn place(&self) -> Option<Position> {
         self.walker.as_ref().map(RecordWalker::position)
@@ -1143,7 +1233,7 @@ impl Mover {
     pub fn server_place(&mut self, at: Position) {
         match &mut self.walker {
             Some(walker) => walker.follow_server(at),
-            None => self.walker = Some(RecordWalker::new(at, self.device)),
+            None => self.walker = Some(self.new_walker(at)),
         }
     }
 
@@ -1151,7 +1241,7 @@ impl Mover {
     pub fn moved_to(&mut self, at: Position) {
         match &mut self.walker {
             Some(walker) => walker.stand_at(at),
-            None => self.walker = Some(RecordWalker::new(at, self.device)),
+            None => self.walker = Some(self.new_walker(at)),
         }
     }
 
@@ -1184,6 +1274,18 @@ impl Mover {
     /// While it does not walk it looks along `view` (yaw, pitch).
     pub const fn look(&mut self, view: [f32; 2]) {
         self.look = Some(view);
+    }
+
+    /// Undying (T390): it looks along `view` while it walks too, and steps around it
+    /// ([`FrameActs::strafe`]), until [`Self::end_strafe`].
+    pub const fn strafe_look(&mut self, view: [f32; 2]) {
+        self.look = Some(view);
+        self.strafe = true;
+    }
+
+    /// Undying (T390): its walks look ahead again.
+    pub const fn end_strafe(&mut self) {
+        self.strafe = false;
     }
 
     /// Its next frames press `frames` keys, one entry per frame, after those queued.
@@ -1250,6 +1352,7 @@ impl Mover {
         let acts = FrameActs {
             keys: &keys,
             look: self.look,
+            strafe: self.strafe,
             interaction: interaction.as_ref(),
         };
         walker.step(
@@ -1296,6 +1399,44 @@ mod tests {
             })
             .collect();
         (walker, inputs)
+    }
+
+    /// Undying (T390): a strafing walk keeps the camera on its look (west) and steps east, with
+    /// the keys and with a pad. Before, a walk always looked ahead and 0.3
+    /// down: the moving hunt bots shot their bows and muskets into the ground (runs 1203-131457
+    /// and 131227, moving: 115 of 162 arrows and 29 of 35 musket shots at pitch 0.30, 122 of
+    /// them stopped by the level).
+    #[test]
+    fn a_strafing_walk_keeps_its_look_and_steps_sideways() {
+        const LOOK_YAW: f32 = std::f32::consts::FRAC_PI_2;
+        const LOOK: [f32; 2] = [LOOK_YAW, 0.0];
+        let goal = Position {
+            x: start().x + 20.0,
+            ..start()
+        };
+        let ground: SharedGround = Arc::new(FlatGround(GROUND_M));
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let mut walker = RecordWalker::new(start(), device);
+            let mut last = None;
+            for _ in 0..FRAMES {
+                let acts = FrameActs {
+                    look: Some(LOOK),
+                    strafe: true,
+                    ..FrameActs::default()
+                };
+                let goal = Some(Goal {
+                    at: goal,
+                    stop_m: 0.0,
+                });
+                last = walker.step(goal, acts, FRAME_S, &ground, SEA_M).or(last);
+            }
+            let moved = walker.position().x - start().x;
+            assert!(moved > 1.0, "{device:?}: east {moved}");
+            assert!((walker.position().y - start().y).abs() < 0.5, "{device:?}");
+            let (_, view, _) = last.expect("input").newest_view().expect("view");
+            let [yaw, pitch] = view.expect("yaw and pitch");
+            assert!((yaw - LOOK_YAW).abs() < 0.01 && pitch.abs() < 0.01, "{device:?}: {yaw} {pitch}");
+        }
     }
 
     #[test]
@@ -1651,6 +1792,67 @@ mod tests {
             }
         }
         assert!(walked && walker.on_way(), "it walks its way");
+    }
+
+    /// Undying (T389): a walker without the way search never asks for a way: it walks straight
+    /// at the wall and takes detours on its stalls, and it never stands waiting.
+    #[test]
+    fn a_walker_without_way_search_never_asks_and_walks_by_detours() {
+        const FRAMES: usize = 1_800;
+        let goal = Position {
+            x: 100.0,
+            y: 30.0,
+            z: GROUND_M,
+        };
+        let mut walker = RecordWalker::new(start(), InputDevice::Keys).without_way_search();
+        let ground: SharedGround = Arc::new(Walled);
+        let mut detoured = false;
+        for _ in 0..FRAMES {
+            let (input, _) = step_to(&mut walker, goal, &ground, SEA_M);
+            assert!(input.is_some());
+            assert!(!walker.waits_for_search(), "it never waits for a search");
+            detoured |= walker.detour.is_some();
+        }
+        assert!(walker.search.is_none(), "no way search was made");
+        assert!(detoured, "its stalls take detours");
+        assert!(
+            walker.track().iter().all(|place| !in_wall(place.x, place.y)),
+            "never inside the wall"
+        );
+        let mover = Mover::new(InputDevice::Keys, (Arc::new(Walled) as SharedGround, SEA_M)).with_way_search(false);
+        assert!(!mover.new_walker(start()).way_search);
+        let mover = Mover::new(InputDevice::Keys, (Arc::new(Walled) as SharedGround, SEA_M));
+        assert!(mover.new_walker(start()).way_search, "on by default");
+    }
+
+    /// Undying (T389): a walker that stops waiting for its way search (here: the server moved
+    /// it) gives the ask up: the search stops and sends no answer.
+    #[test]
+    fn a_walker_gives_up_the_search_it_no_longer_waits_for() {
+        const FRAMES: usize = 300;
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ground: SharedGround = Arc::new(GatedWall {
+            walker_thread: std::thread::current().id(),
+            gate: Arc::clone(&gate),
+        });
+        let goal = Position {
+            x: 100.0,
+            y: 30.0,
+            z: GROUND_M,
+        };
+        let mut walker = RecordWalker::new(start(), InputDevice::Keys);
+        let mut frames = 0;
+        while !walker.waits_for_search() {
+            assert!(frames < FRAMES, "it asks for a way before the wall");
+            step_to(&mut walker, goal, &ground, SEA_M);
+            frames += 1;
+        }
+        walker.stand_at(start());
+        assert!(!walker.waits_for_search());
+        gate.store(true, std::sync::atomic::Ordering::Release);
+        std::thread::sleep(Duration::from_millis(500));
+        let search = walker.search.as_ref().expect("its search");
+        assert!(search.pool.answers().is_empty(), "the given-up ask has no answer");
     }
 
     /// The half side of the [`GatedCage`] around [`start`], m, and the thickness of its wall.

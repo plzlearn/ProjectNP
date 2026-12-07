@@ -16,11 +16,11 @@ use nw_login::valkey::Valkey;
 
 use crate::config::{GatewayConfig, GatewayConfigError, load_gateway_config};
 use crate::server::{Gateway, serve as serve_udp, with_round_trip_buckets};
-use crate::workers::{ConnectionCount, bind_workers};
+use crate::workers::{AddressCount, ConnectionCount, bind_workers};
 use crate::world::BusWorld;
 
 /// Common name of a generated gateway certificate.
-pub const CERTIFICATE_NAME: &str = "blighted-rep-gateway";
+pub const CERTIFICATE_NAME: &str = "undying-rep-gateway";
 /// Owner read and write only, for the private key file.
 #[cfg(unix)]
 const PRIVATE_KEY_MODE: u32 = 0o600;
@@ -130,6 +130,7 @@ async fn serve_async(config: GatewayConfig, key: SigningKey) -> Result<(), RunEr
         peer_settings: config.peer_settings(),
         limits: config.worker_limits(),
         connections: ConnectionCount::new(config.limits.max_connections),
+        addresses: AddressCount::new(config.limits.connections_per_ip),
         world,
     };
     let mut workers = tokio::task::JoinSet::new();

@@ -24,7 +24,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +153,29 @@ pub struct Archetype {
     /// `fxscriptlist_npc_statuseffects` or a kind's own list): one half of the large body rule of
     /// its grit (`nw_content::combat::GritBody::of`).
     pub large_status_effects_fx: bool,
+    /// Undying (T147): the projectile slice of each ammo slot of the slice paperdoll, which a
+    /// `CAGE-RangedAttack` clip that uses ammo and names no `SliceOverride` fires
+    /// ([`ArchetypeAmmo`]).
+    pub ammo: Vec<ArchetypeAmmo>,
+    /// Undying (T147): the projectile slice of the weapon item when that item is an ammo row (a
+    /// thrower's own ball), which a clip that uses no ammo and names no `SliceOverride` fires.
+    pub weapon_projectile: Option<NameId>,
+}
+
+/// Undying (T147): the projectile of one ammo slot of a creature slice's paperdoll: the
+/// `AmmoPrefabPath` slice of the `AmmoItemDefinitions` row of the item in that slot. A ranged clip
+/// with `UseAmmo` true and an empty `SliceOverride` names its slot (`AmmoSlot`); its projectile is
+/// that slot's ammo. Observed (slices of build 25810808): the dryad archer holds `Arrow_AI_Dryad`
+/// in slot 12 and `Poison_AI_Arrow` in slot 14, and its `Basic` clips name
+/// `PaperdollSlotTypes::ARROW_AMMO_SLOT`, its `Basic_Poison` clip `QUICK_SLOT_1`; the dryad
+/// shaman holds `Thorn_Shot` in slot 13; 26 bowmen hold `Arrow_AI` in slot 12. Retail sent no
+/// projectile of these mobs to compare (none captured).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchetypeAmmo {
+    /// The clip's `AmmoSlot` text (`PaperdollSlotTypes::ARROW_AMMO_SLOT`).
+    pub slot: NameId,
+    /// The projectile slice (lower-case pak path).
+    pub projectile: NameId,
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs
@@ -182,6 +205,14 @@ impl Archetype {
 }
 
 impl Archetype {
+    /// Undying (T147): the projectile slice of the ammo slot of `AmmoSlot` text `slot`.
+    pub fn ammo_projectile(&self, slot: NameId) -> Option<NameId> {
+        self.ammo
+            .iter()
+            .find(|ammo| ammo.slot == slot)
+            .map(|ammo| ammo.projectile)
+    }
+
     /// The index of navigation config `kind` in [`Archetype::nav_configs`].
     pub fn nav_config(&self, kind: NameId) -> Option<usize> {
         self.nav_configs
@@ -1377,6 +1408,8 @@ mod tests {
                 initial_effects: Vec::new(),
                 grit_uses_stamina: false,
                 large_status_effects_fx: false,
+                ammo: Vec::new(),
+                weapon_projectile: None,
             }],
             grids: vec![Grid {
                 path: 0,

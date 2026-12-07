@@ -135,6 +135,17 @@ pub struct HuntConfig {
     pub max_bundle_gap_ms: u64,
     /// The metrics URL of every sim.
     pub metrics_urls: Vec<String>,
+    /// Undying (T353): most bots per start; left out: 30 ([`MAX_BOTS_PER_START`]); 0: no limit
+    /// (a load test: the bots then see mostly bots).
+    #[serde(default)]
+    pub max_bots_per_start: Option<usize>,
+    /// Undying (T353): bot `n` asks for start `n` modulo the count with `!tp` before it hunts
+    /// (its account needs the game master rank); left out: off.
+    #[serde(default)]
+    pub spread: bool,
+    /// Undying: the archetype pick of a new bot character (`Archetype_Soldier`); left out: none.
+    #[serde(default)]
+    pub backstory: Option<String>,
 }
 
 /// `[swarm]` (M5 spec section 11).
@@ -178,6 +189,25 @@ pub struct SwarmConfig {
     pub client_build_config: PathBuf,
     /// The open map level.
     pub level: String,
+    /// Undying (T353): bot `n` asks for start `n` modulo the count with `!tp` and walks its
+    /// lanes there (its account needs the game master rank); left out: off, each bot walks at
+    /// the start nearest where it appears.
+    #[serde(default)]
+    pub spread: bool,
+    /// Undying (T359): each bot sends `!god on` once it registered and after each respawn (its
+    /// account needs the game master rank); left out: off.
+    #[serde(default)]
+    pub god: bool,
+    /// Undying (T389): the bots of `swarm` and `hunt` ask the way search around solids; off, they
+    /// walk straight and take detours only (a load test bot then uses a fraction of the CPU);
+    /// left out: on.
+    #[serde(default = "way_search_on")]
+    pub way_search: bool,
+}
+
+/// Undying (T389): the way search is on when `[swarm] way_search` is left out.
+const fn way_search_on() -> bool {
+    true
 }
 
 /// A `[swarm]` or `[hunt]` value that is not allowed.
@@ -263,6 +293,9 @@ impl TestClientConfig {
             starts: swarm.starts_m.clone(),
             block_toggle: swarm.block_toggle_ms.map(Duration::from_millis),
             max_sync_latency: Duration::from_millis(swarm.max_sync_latency_ms),
+            spread: swarm.spread,
+            god: swarm.god,
+            way_search: swarm.way_search,
         })
     }
 
@@ -288,13 +321,25 @@ impl TestClientConfig {
                 bots_per_second: hunt.bots_per_second,
                 duration_seconds: hunt.duration_seconds,
                 metrics_urls: &hunt.metrics_urls,
-                creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+                creation_params: match &hunt.backstory {
+                    Some(backstory) => match bot_creation_params(backstory) {
+                        Some(params) => params,
+                        None => return invalid("backstory", "the creation settings do not write"),
+                    },
+                    None => CHARACTER_CREATION_PARAMS.to_owned(),
+                },
             },
             password,
         )?;
         valid_starts(&hunt.starts_m)?;
-        if hunt.bots > hunt.starts_m.len() * MAX_BOTS_PER_START {
-            return invalid("bots", "at most 30 bots per start: more see only bots");
+        // Undying (T353): `max_bots_per_start` lifts the limit for a load test; 0 is none.
+        let per_start = hunt.max_bots_per_start.unwrap_or(MAX_BOTS_PER_START);
+        if per_start > 0 && hunt.bots > hunt.starts_m.len() * per_start {
+            return invalid(
+                "bots",
+                "at most `max_bots_per_start` (30 when left out) bots per start: more see only \
+                 bots",
+            );
         }
         if !positive(hunt.reach_m) {
             return invalid("reach_m", "the reach must be a finite number above 0");
@@ -312,6 +357,8 @@ impl TestClientConfig {
             attack_interval: Duration::from_millis(hunt.attack_interval_ms),
             respawn_wait: Duration::from_millis(hunt.respawn_wait_ms),
             max_bundle_gap: Duration::from_millis(hunt.max_bundle_gap_ms),
+            spread: hunt.spread,
+            way_search: self.swarm.way_search,
         })
     }
 
@@ -622,5 +669,35 @@ mod tests {
             refused(|hunt| hunt.bots = MAX_BOTS_PER_START + 1),
             "a crowd at one start sees only bots"
         );
+    }
+
+    /// Undying (T353): a load test may lift the 30 bots per start and spread the bots.
+    #[test]
+    fn a_hunt_load_test_may_lift_the_start_limit_and_spread() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let mut config = load_testclient_config(&path).expect("config");
+        assert!(!config.hunt.spread && !config.swarm.spread, "off when left out");
+        config.hunt.bots = 200;
+        assert!(config.hunt_settings(String::new()).is_err(), "default 30");
+        config.hunt.max_bots_per_start = Some(0);
+        assert!(config.hunt_settings(String::new()).is_ok(), "no limit");
+        config.hunt.max_bots_per_start = Some(100);
+        assert!(config.hunt_settings(String::new()).is_err(), "100 per start");
+        config.hunt.starts_m = vec![[100.0, 100.0], [5000.0, 5000.0]];
+        config.hunt.spread = true;
+        let hunt = config.hunt_settings(String::new()).expect("two starts");
+        assert!(hunt.spread);
+        config.swarm.spread = true;
+        assert!(config.swarm_settings(String::new()).expect("swarm").spread);
+        // Undying (T359): god mode for the swarm bots, off when left out.
+        assert!(!config.swarm.god, "off when left out");
+        config.swarm.god = true;
+        assert!(config.swarm_settings(String::new()).expect("swarm").god);
+        // Undying (T389): the way search, on when left out, and read by the hunt too.
+        assert!(config.swarm.way_search, "on when left out");
+        assert!(config.swarm_settings(String::new()).expect("swarm").way_search);
+        config.swarm.way_search = false;
+        assert!(!config.swarm_settings(String::new()).expect("swarm").way_search);
+        assert!(!config.hunt_settings(String::new()).expect("hunt").way_search);
     }
 }

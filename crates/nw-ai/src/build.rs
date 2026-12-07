@@ -412,6 +412,8 @@ impl Build {
             initial_effects: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            ammo: Vec::new(),
+            weapon_projectile: None,
         });
         self.data
     }

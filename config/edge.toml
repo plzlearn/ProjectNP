@@ -4,6 +4,9 @@
 # region ping).
 #
 # This file holds no secret. These values come from environment variables:
+#   NW_SECRET_PII_KEY                   Undying: 32-byte hex key that encrypts emails and IP
+#                                       addresses (openssl rand -hex 32); without it sign-up is
+#                                       refused and addresses are not recorded.
 #   NW_SECRET_SIGNING_KEY               the key that signs the entry tickets, as hex, 32 bytes or
 #                                       more (openssl rand -hex 32). rep-gateway needs the same
 #                                       key.
@@ -20,7 +23,7 @@
 # local-data/content when it is not set. See "Content data" in README.md.
 
 # The server name that the launcher shows.
-server_name = "Blighted test server"
+server_name = "Project Undying"
 # Your own domain. The launcher and the login pages are on https://login.<domain>, and the game
 # pages are on https://game.<domain>. Your TLS certificate must cover both names.
 domain = "example.org"
@@ -72,6 +75,18 @@ login_fail_limit = 10
 login_fail_window_seconds = 600
 # A game session ends when it is not used for this many seconds.
 game_session_ttl_seconds = 7200
+
+# Undying: authenticator app (TOTP) second step at every launcher login, password mode only.
+# "off": the password alone signs in (old launchers keep working).
+# "required": after the password the launcher asks for the 6-digit code of an authenticator
+# app (set up at the first login, with 10 one-time recovery codes). Old launchers get
+# "update_launcher". Turn this on only once launcher 0.3.0 is out. The server clock must be
+# right (NTP), or codes fail. blighted-admin accounts reset-2fa <user> clears a lost phone.
+[launcher]
+second_factor = "off"
+# Wrong codes in a row before the account is locked for second_factor_lockout_seconds.
+second_factor_max_failures = 5
+second_factor_lockout_seconds = 900
 
 # Discord login. edge-http uses this section only when [auth] mode = "discord". Every new account
 # is a normal player. Give staff ranks on the admin site.
@@ -173,8 +188,16 @@ private_key_pem_path = "local-data/edge-http/aws-mirror-key.pem"
 # mounts the store sells: 52 in build 25810808. Without the file the store sells nothing.
 client_build_config = "config/client-build.toml"
 # true: the store sells. false: the catalog is empty and purchases are refused. Mounts that an
-# account already has stay its own.
+# account already has stay its own. Owner decision 2026-12-06 (earn store): the store sells
+# everything retail sold for Marks of Fortune that players earn by playing ([shop.earn]). Marks
+# are never sold for money.
 enabled = true
+# true: every account owns every retail cosmetic (skins, mounts and mount attachments, emotes,
+# titles, camp skins, guild crests, dye packs), with no database row per item. Housing items are
+# not included. false (earn store): what the store sells is owned only once bought; every
+# cosmetic retail did not sell in its store (free defaults, in-game rewards, promotions) stays
+# every account's.
+all_cosmetics_free = false
 # false: each mount costs its retail price below, from the account's wallet, and a wallet below
 # the price buys nothing. true: every mount costs 0 Marks of Fortune, as in the last weeks of
 # retail.
@@ -198,6 +221,52 @@ Ent_Mount_MTX_5_wolf_basic = 15000
 Ent_Mount_MTX_6_horse_basic = 15000
 Ent_Mount_MTX_6_lion_basic = 15000
 Ent_Mount_MTX_7_bear_basic = 15000
+
+# Earn store prices in Marks of Fortune, one per offer group (owner decision 2026-12-06). The
+# mount_price and mount_prices above apply only to an old store table without offers.
+[shop.prices]
+# Every armor, weapon, tool, instrument and camp skin, mount attachment, and their bundles.
+skin = 200
+# Every mount.
+mount = 200
+# One transmog token (a pack of 5 costs 5 times this).
+transmog_token = 200
+# One additional gear set slot (at most 27 per account).
+gear_set = 50
+# One booster pack (5 gathering, weapon, territory standing or proficiency boost tokens).
+booster = 100
+# Every other offer: emotes, guild crests, dye packs, the barbershop token, the season pass.
+other = 200
+
+# Prices of single offers, by offer id, store product or entitlement (the store table's
+# `offers`). They win over [shop.prices]. Example: Mount_Wolf_1 = 500
+[shop.item_prices]
+
+# Marks of Fortune players earn by playing (no real money). The sims pay them into the
+# account's wallet; the client shows the new balance at once and a chat line says why.
+[shop.earn]
+# false: nothing is earned.
+enabled = true
+# Marks for each full period of active play (time with real input; an idle player earns
+# nothing). The part of a period not yet paid is kept per account over logouts.
+active_marks = 5
+active_minutes = 60
+# Minutes without input or a move after which a player stops earning.
+idle_minutes = 5
+# How often a sim saves the active time it counted, in minutes (and always when a player
+# leaves it). A sim crash loses at most this much.
+save_minutes = 5
+# Marks to each player present when an expedition's final boss falls (once per run).
+dungeon_marks = 5
+# Marks to each player still in an Outpost Rush or arena match at its end.
+pvp_marks = 5
+# Marks to each player still in a war at its end.
+war_marks = 5
+# Marks for each level milestone, once per account (a character already past one gets it at
+# its next login). The last one is the level cap: 70 in build 25810808 (its XPLevels table
+# has 70 levels; a sim warns at start when the cap is missing here).
+level_marks = 100
+level_milestones = [10, 20, 30, 40, 50, 60, 70]
 
 # The game's analytics events. The client sends them, edge-http stores them for research, and
 # nothing else reads them. These limits are our own values from 6,533 retail uploads of 255
@@ -322,6 +391,15 @@ nighthaven = 1.0
 [fast_travel]
 free = false
 
+# Expeditions. true: a player may open an expedition alone or with a group smaller than its
+# minimum (3 in the game data); the entrance screen no longer greys the Enter button for a small
+# group. false: the retail rule (at least 3 players). edge-http sends this value to the game
+# (remote config javelin.enable-dungeon-group-restriction, the opposite value), and the sims
+# have the same switch (small_group_entry in sim.toml): set both the same. Left out, it is true.
+# Restart edge-http and the sims after a change.
+[expeditions]
+small_group_entry = true
+
 # The community's voice chat service (config/voice-server.toml). The social service's [voice]
 # api_url (https://game.<domain>/vivox/api2/) sends the game's voice code here first, and
 # edge-http answers with the hosts below. Left out, edge-http does not answer, and voice chat
@@ -354,19 +432,39 @@ name = "Aeternum"
 region = "us-east"
 # The public IPv4 address and UDP port of the rep-gateway of this world (its udp_listen). The
 # game client connects there. One rep-gateway serves one world, so each world needs its own
-# address.
+# address. Undying (gateway per box): when gateways set public_address in
+# config/rep-gateway.toml, edge-http hands out the gateway of the player's layer (or the least
+# loaded live one) that the world director lists, and this address only while it lists none.
 rep_address = "127.0.0.1:33435"
 # The name of the environment variable that holds this world's database password.
 database_password_env = "NW_SECRET_WORLD_1_DATABASE_PASSWORD"
 # The most entry tickets at one time. Players also get in only while the world director reports
 # free places on the sims.
-capacity = 100
+capacity = 200
 # How many characters one account may have in this world.
 max_characters_per_account = 2
 # How often, in seconds, a client in the login queue asks for its place.
 refresh_interval_seconds = 5
 # The most queue joins and queue requests of one account in a minute.
 queue_requests_per_minute = 30
+# Undying (world list layers): show this world as one row per layer, rows 1 to layer_rows, all
+# the same world with the same characters. A player who picks a row goes to that layer while it
+# has room (the director's [layers] soft_cap), else the usual placement. 0 (the default): one
+# row named `name`. Not yet checked with a real client: test on the test server first.
+# layer_rows = 3 (0 or at least 2; layer rows list every character once per row, so a stock
+# client shows each character several times and marks the extra ones locked, with no delete)
+# The row name; {layer} is the layer number, {players} its players right now.
+# layer_row_name = "Undying Layer {layer}"
+# The Population column shows MED from this share of a layer's soft capacity (soft_cap times
+# its open-world sims) and HIGH from the next. The client shows only LOW, MED and HIGH.
+# population_medium_percent = 40
+# population_high_percent = 80
+# How long, in seconds, a picked row waits for the login (it covers the queue wait).
+# layer_pick_seconds = 1800
+# Undying (live count): with layer_rows = 0, the one row takes this name; {players} is the
+# players on every layer (about 2 s old). Empty (default): name. The client keeps the name it
+# had at login for the in-game world name.
+# list_name = "Undying - {players} online"
 
 # This world's database. Write the address without the password.
 [world.database]

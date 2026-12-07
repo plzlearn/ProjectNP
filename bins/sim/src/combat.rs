@@ -159,12 +159,17 @@ pub struct CombatSettings {
     pub attack_reach_m: f32,
     /// Time from a mob's death to its respawn.
     pub mob_respawn_ms: u64,
+    /// Undying (T479): time from a named mob's or boss's death to its respawn.
+    pub named_respawn_ms: u64,
     /// Share of a player's damage that mob armor takes off.
     pub armor_share: f64,
     /// Extra reach allowed for lag.
     pub reach_margin_m: f32,
     /// Shortest time between two attacks of a player.
     pub min_attack_interval_ms: u64,
+    /// Undying (skillb): the same for a drawn weapon of the stance key
+    /// ([`nw_content::player_attacks::stance_key`]), in place of `min_attack_interval_ms`.
+    pub attack_intervals: std::collections::HashMap<u32, u64>,
     /// Shortest time from a player's death to a respawn on its request.
     pub min_respawn_ms: u64,
     /// Seed of the combat dice.
@@ -173,6 +178,11 @@ pub struct CombatSettings {
     pub asset_sub_id: u32,
     /// Times a mob type's `LootDropChance` ([`crate::config::CombatConfig::loot_drop_multiplier`]).
     pub loot_drop_multiplier: f64,
+    /// Undying (T079): the rate multipliers of `[rates]`.
+    pub rates: crate::config::Rates,
+    /// Undying (T174): times a player's worn armor rating
+    /// ([`crate::config::CombatConfig::player_armor_factor`]).
+    pub player_armor_factor: f64,
 }
 
 /// Hand-made combat rows for tests (feature `test-util`).
@@ -296,8 +306,10 @@ pub mod test_support {
             power_level: 0,
             hit_stun: 0,
             creature_hit_stun: 0,
+            creature_power_level: 0,
             stagger_mod: 0.0,
             stun_breakout: 0.0,
+            impacts: nw_content::combat::RowImpacts::NONE,
         }
     }
 
@@ -335,8 +347,10 @@ pub mod test_support {
                 power_level: 0,
                 hit_stun: 0,
                 creature_hit_stun: 0,
+                creature_power_level: 0,
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
+                impacts: nw_content::combat::RowImpacts::NONE,
             })
             .collect()
     }

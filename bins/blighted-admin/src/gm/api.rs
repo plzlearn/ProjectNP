@@ -1232,6 +1232,7 @@ pub(crate) mod tests {
                         generation: 1,
                     }],
                     owners: vec![Some(0)],
+                    layer: 1,
                 },
                 1,
             );
@@ -1243,6 +1244,7 @@ pub(crate) mod tests {
                     max_players: 1,
                     level: "lv".to_owned(),
                     instance: None,
+                    layer: 1,
                 },
                 1,
             );

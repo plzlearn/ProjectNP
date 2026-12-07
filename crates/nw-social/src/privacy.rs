@@ -273,6 +273,17 @@ mod tests {
         }
         world.set_privacy(account(2), PRIVACY_ONLINE_STATUS, PRIVACY_ONLY_ME);
         let effects = join(&mut world, 2, "Bob", "sim-a");
-        assert!(pushes(&effects, ONLINE_STATE_CHANGE_TYPE_INDEX).is_empty());
+        // Nobody hears of Bob; Bob himself hears that Ann is online.
+        assert!(
+            pushes(&effects, ONLINE_STATE_CHANGE_TYPE_INDEX)
+                .iter()
+                .all(|(to, _)| *to == [character(2)])
+        );
+        world.set_privacy(account(1), PRIVACY_ONLINE_STATUS, PRIVACY_ONLY_ME);
+        let effects = join(&mut world, 2, "Bob", "sim-a");
+        assert!(
+            pushes(&effects, ONLINE_STATE_CHANGE_TYPE_INDEX).is_empty(),
+            "Ann's setting hides her from Bob's join too"
+        );
     }
 }

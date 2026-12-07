@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Default)]
 pub struct SyncProbe {
     changes: Mutex<HashMap<u64, (Instant, bool)>>,
+    /// Undying: each bot's last crossing of its start line, by entity number.
+    crossings: Mutex<HashMap<u64, Instant>>,
 }
 
 impl SyncProbe {
@@ -20,6 +22,17 @@ impl SyncProbe {
         if let Ok(mut changes) = self.changes.lock() {
             changes.insert(entity, (at, blocking));
         }
+    }
+
+    /// Undying: bot `entity` crossed its start line at `at`.
+    pub fn crossed(&self, entity: u64, at: Instant) {
+        if let Ok(mut crossings) = self.crossings.lock() {
+            crossings.insert(entity, at);
+        }
+    }
+
+    fn crossed_at(&self, entity: u64) -> Option<Instant> {
+        self.crossings.lock().ok()?.get(&entity).copied()
     }
 
     /// When bot `entity` changed its block to `blocking`, when that is its last change.
@@ -32,28 +45,135 @@ impl SyncProbe {
     }
 }
 
+/// Undying: what came before a sample, to tell a late change from a late sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SampleKind {
+    /// The first sight of the entity.
+    First,
+    /// The entity was in no bundle for [`SIGHT_GAP`] or longer before this one.
+    Regap,
+    /// The other bot crossed its start line since [`CROSSING_NEAR`] before its change.
+    ActorCrossed,
+    /// This bot crossed its start line since [`CROSSING_NEAR`] before the change.
+    OwnCrossed,
+    /// None of the above.
+    Steady,
+}
+
+impl SampleKind {
+    /// Every kind, in order.
+    pub const ALL: [Self; 5] = [
+        Self::First,
+        Self::Regap,
+        Self::ActorCrossed,
+        Self::OwnCrossed,
+        Self::Steady,
+    ];
+
+    /// Its name in the summary.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::First => "first sight",
+            Self::Regap => "seen again after a gap",
+            Self::ActorCrossed => "actor crossed",
+            Self::OwnCrossed => "observer crossed",
+            Self::Steady => "steady",
+        }
+    }
+}
+
+/// Undying: an entity in no bundle this long was out of view.
+pub const SIGHT_GAP: Duration = Duration::from_millis(400);
+/// Undying: a crossing this long before a change counts for its sample.
+pub const CROSSING_NEAR: Duration = Duration::from_millis(1000);
+
 /// What one bot saw of the others' blocks, and its samples.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncTrack {
     seen: HashMap<u64, bool>,
     samples: Vec<Duration>,
+    /// Undying: when each entity was last in a bundle.
+    last_in: HashMap<u64, Instant>,
+    /// Undying: the samples with their kinds, and the sight gaps before `Regap` samples.
+    kinds: Vec<(SampleKind, Duration)>,
+    gaps: Vec<Duration>,
+    own_crossed: Option<Instant>,
+    /// Undying: each sight of a state that is not the other bot's last change, and whether
+    /// that bot crossed its start line within [`CROSSING_NEAR`] before.
+    wrong: Vec<bool>,
 }
 
 impl SyncTrack {
     /// The bot saw entity `entity` with its block `blocking` at `at`: a new state that is the
     /// last change on `probe` is one sample.
     pub fn saw(&mut self, probe: &SyncProbe, entity: u64, blocking: bool, at: Instant) {
-        if self.seen.insert(entity, blocking) == Some(blocking) {
+        let before = self.seen.insert(entity, blocking);
+        if before == Some(blocking) {
             return;
         }
-        if let Some(changed) = probe.change_to(entity, blocking) {
-            self.samples.push(at.saturating_duration_since(changed));
+        if before.is_some() && probe.change_to(entity, blocking).is_none() {
+            // Undying: a state the other bot did not set last (a block that fell for a moment).
+            let crossed = probe
+                .crossed_at(entity)
+                .is_some_and(|crossed| crossed + CROSSING_NEAR >= at && crossed <= at);
+            self.wrong.push(crossed);
         }
+        if let Some(changed) = probe.change_to(entity, blocking) {
+            let delay = at.saturating_duration_since(changed);
+            self.samples.push(delay);
+            let near = |crossed: Option<Instant>| {
+                crossed.is_some_and(|crossed| crossed + CROSSING_NEAR >= changed && crossed <= at)
+            };
+            let gap = self
+                .last_in
+                .get(&entity)
+                .map(|last| at.saturating_duration_since(*last));
+            let kind = if before.is_none() {
+                SampleKind::First
+            } else if let Some(gap) = gap.filter(|gap| *gap >= SIGHT_GAP) {
+                self.gaps.push(gap);
+                SampleKind::Regap
+            } else if near(probe.crossed_at(entity)) {
+                SampleKind::ActorCrossed
+            } else if near(self.own_crossed) {
+                SampleKind::OwnCrossed
+            } else {
+                SampleKind::Steady
+            };
+            self.kinds.push((kind, delay));
+        }
+    }
+
+    /// Undying: entity `entity` was in a bundle at `at` (after its [`Self::saw`]).
+    pub fn present(&mut self, entity: u64, at: Instant) {
+        self.last_in.insert(entity, at);
+    }
+
+    /// Undying: this bot crossed its start line at `at`.
+    pub fn own_crossed(&mut self, at: Instant) {
+        self.own_crossed = Some(at);
     }
 
     /// The samples, in the order they came.
     pub fn samples(&self) -> &[Duration] {
         &self.samples
+    }
+
+    /// Undying: the samples with their kinds.
+    pub fn kinds(&self) -> &[(SampleKind, Duration)] {
+        &self.kinds
+    }
+
+    /// Undying: the sight gaps before the `Regap` samples.
+    pub fn gaps(&self) -> &[Duration] {
+        &self.gaps
+    }
+
+    /// Undying: sights of a state the other bot did not set last: all, and those just after
+    /// its crossing.
+    pub fn wrong_states(&self) -> (usize, usize) {
+        let near = self.wrong.iter().filter(|crossed| **crossed).count();
+        (self.wrong.len(), near)
     }
 }
 

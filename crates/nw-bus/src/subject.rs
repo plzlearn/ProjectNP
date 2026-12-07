@@ -35,6 +35,17 @@ pub fn all_gateway_heartbeats(world: Uuid) -> String {
     format!("nw.{world}.gateway.*.heartbeat")
 }
 
+/// Undying (gateway per box): gateway to director, every heartbeat: its load and public address
+/// ([`crate::message::GatewayStatus`]).
+pub fn gateway_status(world: Uuid, gateway: &BusId) -> String {
+    format!("nw.{world}.gateway.{gateway}.status")
+}
+
+/// Every gateway status of a world (a NATS wildcard), for the director.
+pub fn all_gateway_statuses(world: Uuid) -> String {
+    format!("nw.{world}.gateway.*.status")
+}
+
 /// Gateway to director, request/reply: a player joins or resumes.
 pub fn director_join(world: Uuid) -> String {
     format!("nw.{world}.director.join")
@@ -102,6 +113,24 @@ pub fn sim_hit(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.hit")
 }
 
+/// Undying (T354): sim to sim: the credit of a kill of the sender's mob for the receiver's
+/// players ([`crate::message::KillCredit`]).
+pub fn sim_kill_credit(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.kill_credit")
+}
+
+/// Undying (T354): sim to sim: an open world encounter's event for the receiver's players
+/// ([`crate::message::EventCredit`]).
+pub fn sim_event_credit(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.event_credit")
+}
+
+/// Undying (T354): sim to sim, request and reply: a harvest of a node in the receiver's cells
+/// ([`crate::message::GatherClaim`]).
+pub fn sim_gather_claim(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.gather_claim")
+}
+
 /// Every sim heartbeat of a world (a NATS wildcard), for the director.
 pub fn all_sim_heartbeats(world: Uuid) -> String {
     format!("nw.{world}.sim.*.heartbeat")
@@ -148,6 +177,60 @@ pub fn sim_report_proof(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.report_proof")
 }
 
+/// Undying: a game master or the admin tool to every sim: a maintenance countdown starts or is
+/// cancelled ([`crate::admin::MaintenanceNotice`]).
+pub fn sims_maintenance(world: Uuid) -> String {
+    format!("nw.{world}.sims.maintenance")
+}
+
+/// Undying (T060): sim to director, request/reply: move a player to another layer
+/// ([`crate::layer::LayerMove`]).
+pub fn director_layer(world: Uuid) -> String {
+    format!("nw.{world}.director.layer")
+}
+
+/// Undying (T060, slice 6): sim to director, request/reply: a game master drains or opens a
+/// layer ([`crate::layer::LayerDrain`]).
+pub fn director_layer_drain(world: Uuid) -> String {
+    format!("nw.{world}.director.layer_drain")
+}
+
+/// Undying (T060, slice 6): director to every sim, each second: the draining layers
+/// ([`crate::layer::LayerStatus`]).
+pub fn director_layers(world: Uuid) -> String {
+    format!("nw.{world}.director.layers")
+}
+
+/// Undying (layer pick): sim to director, request/reply: the layers and how full they are
+/// ([`crate::layer::LayerListQuery`]).
+pub fn director_layer_list(world: Uuid) -> String {
+    format!("nw.{world}.director.layer_list")
+}
+
+/// Undying (T060): director to the social service, request/reply: where a character's group
+/// members are ([`crate::layer::GroupSimsQuery`]).
+pub fn social_group_sims(world: Uuid) -> String {
+    format!("nw.{world}.social.group_sims")
+}
+
+/// Undying (T355): a sim to every sim, request/reply: a game master's command for a player of
+/// another sim ([`crate::admin::GmForward`]); only the sim that holds the player answers.
+pub fn sims_gm_command(world: Uuid) -> String {
+    format!("nw.{world}.sims.gm_command")
+}
+
+/// Undying (T060, slice 5): a sim to every sim, request/reply: a shard invite or a shard look-up
+/// for a character of another sim ([`crate::layer::ShardCall`]); only its sim answers.
+pub fn sims_shard(world: Uuid) -> String {
+    format!("nw.{world}.sims.shard")
+}
+
+/// Undying (T060, slice 5): a sim to every sim: a shard invite ended
+/// ([`crate::layer::ShardInviteEnd`]).
+pub fn sims_shard_end(world: Uuid) -> String {
+    format!("nw.{world}.sims.shard_end")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,8 +259,21 @@ mod tests {
             all_gateway_heartbeats(world),
             format!("{prefix}.gateway.*.heartbeat")
         );
+        assert_eq!(
+            gateway_status(world, &gateway),
+            format!("{prefix}.gateway.gw-1.status")
+        );
+        assert_eq!(
+            all_gateway_statuses(world),
+            format!("{prefix}.gateway.*.status")
+        );
         assert_eq!(director_join(world), format!("{prefix}.director.join"));
         assert_eq!(director_table(world), format!("{prefix}.director.table"));
+        assert_eq!(director_layer(world), format!("{prefix}.director.layer"));
+        assert_eq!(
+            social_group_sims(world),
+            format!("{prefix}.social.group_sims")
+        );
         assert_eq!(sim_admit(world, &sim), format!("{prefix}.sim.sim-1.admit"));
         assert_eq!(
             sim_handoff(world, &sim),
@@ -189,6 +285,18 @@ mod tests {
         );
         assert_eq!(sim_hit(world, &sim), format!("{prefix}.sim.sim-1.hit"));
         assert_eq!(
+            sim_kill_credit(world, &sim),
+            format!("{prefix}.sim.sim-1.kill_credit")
+        );
+        assert_eq!(
+            sim_event_credit(world, &sim),
+            format!("{prefix}.sim.sim-1.event_credit")
+        );
+        assert_eq!(
+            sim_gather_claim(world, &sim),
+            format!("{prefix}.sim.sim-1.gather_claim")
+        );
+        assert_eq!(
             all_sim_heartbeats(world),
             format!("{prefix}.sim.*.heartbeat")
         );
@@ -197,6 +305,18 @@ mod tests {
             format!("{prefix}.sim.sim-1.snapshot")
         );
         assert_eq!(all_sim_snapshots(world), format!("{prefix}.sim.*.snapshot"));
+        assert_eq!(sims_gm_command(world), format!("{prefix}.sims.gm_command"));
+        assert_eq!(sims_shard(world), format!("{prefix}.sims.shard"));
+        assert_eq!(
+            director_layer_drain(world),
+            format!("{prefix}.director.layer_drain")
+        );
+        assert_eq!(director_layers(world), format!("{prefix}.director.layers"));
+        assert_eq!(
+            director_layer_list(world),
+            format!("{prefix}.director.layer_list")
+        );
+        assert_eq!(sims_shard_end(world), format!("{prefix}.sims.shard_end"));
     }
 
     #[test]

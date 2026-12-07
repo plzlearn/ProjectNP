@@ -164,6 +164,9 @@ pub enum SocialInput {
         /// The activity the invite is for (the war id).
         activity: Uuid,
     },
+    /// Where a grouped player is: its group entity shows it to the other members (compass and
+    /// map). Sent for grouped players only.
+    Position(PlayerPosition),
 }
 
 /// A raid as the sim that runs its war or match names it.
@@ -302,6 +305,15 @@ pub struct PlayerVitals {
     pub mana_percent: u8,
     /// The player is dead.
     pub dead: bool,
+}
+
+/// Where a player is, for its group.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerPosition {
+    /// The character.
+    pub character: Uuid,
+    /// East, north and height, metres.
+    pub at: [f32; 3],
 }
 
 /// A sim's inputs of one tick, in order.
@@ -448,6 +460,23 @@ pub struct SocialDeliveries {
     /// The service's answers to the game master companies of this sim's players.
     #[serde(default)]
     pub company_answers: Vec<CompanyAnswer>,
+    /// Undying (T042): Group Finder lobbies that became a group; the sim activates their game
+    /// mode for each member.
+    #[serde(default)]
+    pub group_finder_starts: Vec<GroupFinderStart>,
+}
+
+/// A Group Finder lobby of `character` became a group after every member confirmed (4739):
+/// retail then queued each member for the lobby's game mode with no call of its own
+/// (6 of 6 retail ledgers of post 1566049684898713680).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupFinderStart {
+    /// The member.
+    pub character: Uuid,
+    /// The lobby's game mode (lowercase CRC-32 of its id).
+    pub game_mode_crc: u32,
+    /// The lobby's mutator CRC (0 for a normal run).
+    pub mutator_crc: u32,
 }
 
 /// Service to sim, request/reply: add `change` coins to a player (a negative change takes them).
@@ -556,6 +585,10 @@ mod tests {
                     character,
                     reason: LeaveReason::Logout,
                 },
+                SocialInput::Position(PlayerPosition {
+                    character,
+                    at: [1.0, 2.0, 3.0],
+                }),
                 SocialInput::PayUpkeep(UpkeepPayment {
                     character,
                     territory: 6,
@@ -676,6 +709,11 @@ mod tests {
                 character,
                 name: "Test Company".to_owned(),
                 result: CompanyCreated::NameTaken,
+            }],
+            group_finder_starts: vec![GroupFinderStart {
+                character,
+                game_mode_crc: 0x6a64_c798,
+                mutator_crc: 0,
             }],
         };
         assert_eq!(

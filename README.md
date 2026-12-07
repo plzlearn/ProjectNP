@@ -1,3 +1,34 @@
+# Project Undying
+
+Project Undying is a preservation server for New World: Aeternum. It is a fork of
+[BlightedEmu](https://github.com/BlightedEmu/blighted-emu), and this repository holds the full
+source of the servers that run it.
+
+- You need your own legal copy of the final PC client. Nothing in this repository is an Amazon
+  game file, and the project never distributes one.
+- It is non-commercial. The in-game store uses points that you earn by playing. It never takes
+  money.
+- The licence is the same as upstream: AGPL-3.0-or-later for the servers. See [Licences](#licences).
+
+## What Undying adds to BlightedEmu
+
+- Many open-world sims that share one world, with hand-over between them and layers.
+- Expeditions: queue, instance start, door and group entry, and scripts for the first dungeons.
+- Mob AI, pathing on the walk map, loot, gathering, crafting, perks and weapon skills.
+- The earned-points store, accounts with a second factor, and encrypted emails and addresses.
+- GM commands for staff, and load tools that run hundreds of bot players.
+
+Much of this is unfinished. Expect bugs.
+
+## Thanks
+
+BlightedEmu by PikkonMG and HighlandJewls is the base of everything here. Their history is kept
+in this repository, and the Undying work is the commit on top.
+
+The rest of this file is the upstream guide, which also applies to this fork.
+
+---
+
 # Blighted New World emulator
 
 A preservation server emulator for New World: Aeternum. The official servers shut down on 2027-01-31.
@@ -200,6 +231,7 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `wars/war-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
 | `wars/invasion-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
 | `wars/outpost-structures.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
+| `game-data/emote-texts.json` | install | `content-tool emote-texts` | An emote typed in a client language other than English shows only as a chat line |
 | `activities/music-charts.json` | install | `content-tool music-charts` | Each played note counts as missed |
 | `activities/quick-courses.json` | install | `content-tool quick-courses` | No course can be ridden |
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |
@@ -439,7 +471,7 @@ Two activities check the landings: `--activities door-pass` passes the level's f
 
 For many players on one PC (M5 load spec), do these steps. Give the gateway one `workers` per core that you can spare (the workers share `udp_listen`). Keep `udp_buffer_bytes` at 4 MiB (Linux caps it at `net.core.rmem_max`). Set `tick_threads` of each `sim` so that the sims together do not ask for more cores than the PC has.
 
-The bots register their accounts on the first run. `edge-http` counts every registration per IP address against `auth.login_fail_limit`, so raise it for that run, for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`. The gateway also counts new connections per IP address. Raise `limits.handshakes_per_ip_per_second`, for example `NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND=200`.
+The bots register their accounts on the first run. `edge-http` counts every registration per IP address against `auth.login_fail_limit`, so raise it for that run, for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`. The gateway also counts new connections per IP address. Raise `limits.handshakes_per_ip_per_second`, for example `NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND=200`, and the open connections per IP address (8 in the committed config) above the number of bots, for example `NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP=5000`.
 
 The director serves Prometheus metrics on `metrics_listen` (`director_*`). Each `sim` serves them on its own `metrics_listen` (`sim_*`). Among them is `sim_bundle_members_total`, the members put in bundles. Keep those addresses internal. When `[admin] snapshot_interval_ms` is above 0, each `sim` publishes a snapshot of its players and awake mobs on `nw.<world id>.sim.<id>.snapshot` for the admin live panel, and times it in `sim_snapshot_seconds`. The value must be 0 or at least 100. The committed value is 0, which is off.
 
@@ -477,7 +509,7 @@ Known gaps:
 ### M5 load test
 
 1. Start `edge-http serve`, `world-director` with `cell_size_m = 1024` and a list of `start_positions` on the `sim` borders, eight `sim` processes, and `rep-gateway serve` with several `workers`, all release builds.
-   The gateway refuses connections above `limits.max_connections` (2,000 in the committed config). Raise it above the largest step, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS=12000`.
+   The gateway refuses connections above `limits.max_connections` (2,000 in the committed config). Raise it above the largest step, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS=12000`, and `limits.connections_per_ip` with it, for example `NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP=12000`.
 2. Run `nw-testclient swarm --bots 1000`, then 2,500, 5,000 and 10,000, with `mpstat 5` beside it. A step passes when every check prints `pass`. A step that fails while the PC has less than 5 % idle CPU shows the limit of the PC.
 
 ### M5 exit test

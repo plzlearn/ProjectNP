@@ -146,6 +146,28 @@ From the retail captures under `local-data/captures` (folders `catalog` and `ent
   reaches Amazon. This server has no purchase route; it answers `404` (the game buys through 898,
   section 2.1).
 
+### 2.3 Blank store, every cosmetic free (2026-12-05, T057, T075)
+
+- Owner decision: the store is blank and every account owns every retail cosmetic. The tracked
+  `config/edge.toml` sets `[shop] enabled = false` and `all_cosmetics_free = true` (the default).
+- Blank store: the catalog answers `200` with no offer, each store alias the hidden store with one
+  empty slot (the change mount screen needs a slot, 2.0), and a purchase (898) gets 3113
+  `OnRequestFail` (`StoreClosed`) at once, no 5936. The transaction service has no route (`404`).
+- Free cosmetics (`crates/nw-protocol/src/cosmetics.rs`, `crates/nw-content/src/cosmetics.rs`): every
+  enabled `javelindata_entitlements` row of `RewardType` `ItemSkin`, `Mount`, `MountAttachment`,
+  `Emote`, `PlayerTitle`, `CampSkin`, `GuildCrest` (durable), the bundles (`Entitlement`) made only
+  of those, and the dye packs `ItemDye`, `ItemMountDye` (consumable). One rule, no database row:
+  each sim sets their bits in the entitlement state and the dye packs as balances of 999; the edge
+  lists them after the account's own entries in pages of 100 that the client walks with
+  `lastUpdateDate` (**Observed**, `unlock_store_content`: 8 entitlement pages, each next call named
+  the last date of the page before, and the next page began with that entry). The sims accept a
+  skin call (5692) for any entitlement skin, a store dye color without a dye item, a granted mount
+  and a granted title.
+- Not granted: housing items, inventory items and caches, season track and pass entitlements,
+  status effect tokens (boosts, premium emote fireworks), the barbershop and transmog tokens,
+  services, loadouts, world ids, misc flags (one, `PenaltyTest_PenaltyEconomyLocked`, is a ban) and
+  the `DEBUG_LOTE` entitlement. `content-tool store` prints the counts.
+
 ### 2.2 Privacy settings (2026-11-04)
 
 - The remote config fills `omni.privacy-settings.client-endpoint` with `game.<domain>` (the

@@ -85,7 +85,8 @@ pub struct CreatureRow {
     /// `default.collisionfilters`); `None` when its slice has none, or the table is older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_radius_mm: Option<u32>,
-    /// Its corpse can be skinned: it stays until it is skinned, then
+    /// Its corpse can be skinned: it stays until it is skinned (at most
+    /// [`crate::corpse_times::UNSKINNED_CORPSE_MS`]), then
     /// [`crate::corpse_times::SKINNED_CORPSE_MS`]; else it goes after its corpse time
     /// ([`crate::corpse_times::corpse_ms`]). `false` in a table from before this field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -108,6 +109,16 @@ pub struct CreatureRow {
     /// his own `npc_damned_anims.adb` holds none). `None` without one, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon_animation_database: Option<String>,
+    /// Undying (mob behaviour 3): the rows of its `Reaction` action's reaction table that hold
+    /// for an unblocked hit from the front on it with its default tags, in table order: the
+    /// hit's power level (`None`: `*`, every level) and the fragment
+    /// ([`CreatureAnimation::reaction_to`]). Empty without a table, or in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<(Option<u32>, String)>,
+    /// Undying (mob behaviour 4): the same rows for a hit its block took (the table's `blocked`
+    /// rows first); empty where they are [`Self::reactions`], or in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_reactions: Vec<(Option<u32>, String)>,
 }
 
 /// The value of the option of `options` that an entry of last byte `tail` plays: option `tail`
@@ -132,6 +143,15 @@ pub struct CreatureAnimation {
     collider_radius_mm: Option<u32>,
     skinnable: bool,
     skin_gatherable: Option<String>,
+    reactions: Vec<(Option<u32>, String)>,
+    blocked_reactions: Vec<(Option<u32>, String)>,
+}
+
+/// The fragment of the first row of `rows` of power level `power_level` or of every level.
+fn row_of(rows: &[(Option<u32>, String)], power_level: u32) -> Option<&str> {
+    rows.iter()
+        .find(|(level, _)| level.is_none_or(|level| level == power_level))
+        .map(|(_, fragment)| fragment.as_str())
 }
 
 /// The 1-based number of `name` in `names`.
@@ -149,6 +169,22 @@ impl CreatureAnimation {
     /// The gatherable its skinnable corpse is ([`CreatureRow::skin_gatherable`]).
     pub fn skin_gatherable(&self) -> Option<&str> {
         self.skin_gatherable.as_deref()
+    }
+
+    /// Undying (mob behaviour 3): the reaction fragment its table plays for a hit of power level
+    /// `power_level`: the first row of that level or of every level ([`CreatureRow::reactions`]);
+    /// `None` without one.
+    pub fn reaction_to(&self, power_level: u32) -> Option<&str> {
+        row_of(&self.reactions, power_level)
+    }
+
+    /// Undying (mob behaviour 4): [`Self::reaction_to`] for a hit its block took
+    /// ([`CreatureRow::blocked_reactions`]).
+    pub fn blocked_reaction_to(&self, power_level: u32) -> Option<&str> {
+        if self.blocked_reactions.is_empty() {
+            return self.reaction_to(power_level);
+        }
+        row_of(&self.blocked_reactions, power_level)
     }
 
     /// The radius of its body's capsule, m ([`CreatureRow::collider_radius_mm`]).
@@ -282,6 +318,8 @@ impl CreatureAnimations {
                         collider_radius_mm: row.collider_radius_mm,
                         skinnable: row.skinnable,
                         skin_gatherable: row.skin_gatherable,
+                        reactions: row.reactions,
+                        blocked_reactions: row.blocked_reactions,
                     },
                 ))
             })
@@ -398,6 +436,8 @@ mod tests {
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
             weapon_animation_database: None,
+            reactions: Vec::new(),
+            blocked_reactions: Vec::new(),
         }
     }
 

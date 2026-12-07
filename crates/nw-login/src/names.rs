@@ -55,6 +55,67 @@ pub fn check_password(password: &str) -> Result<(), NameError> {
     }
 }
 
+/// Undying: fewest different characters in a password.
+pub const PASSWORD_MIN_DISTINCT: usize = 5;
+
+/// Undying: passwords refused as too common (compared in lower case).
+const COMMON_PASSWORDS: [&str; 40] = [
+    "password",
+    "password1",
+    "password12",
+    "password123",
+    "passw0rd",
+    "p@ssw0rd",
+    "password!",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "87654321",
+    "00000000",
+    "11111111",
+    "qwerty12",
+    "qwerty123",
+    "qwertyuiop",
+    "1q2w3e4r",
+    "1qaz2wsx",
+    "zaq12wsx",
+    "asdfghjk",
+    "iloveyou",
+    "sunshine",
+    "princess",
+    "football",
+    "baseball",
+    "welcome1",
+    "letmein1",
+    "admin123",
+    "abc12345",
+    "trustno1",
+    "dragon123",
+    "monkey123",
+    "superman",
+    "starwars",
+    "master123",
+    "whatever",
+    "changeme",
+    "newworld",
+    "newworld1",
+    "aeternum",
+];
+
+/// Undying: the strength rule on top of the length rule: not a common password, not only
+/// digits, at least [`PASSWORD_MIN_DISTINCT`] different characters, and not holding the
+/// username.
+pub fn password_is_strong(password: &str, username: &str) -> bool {
+    let lower = password.to_lowercase();
+    let mut distinct: Vec<char> = lower.chars().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    !COMMON_PASSWORDS.contains(&lower.as_str())
+        && !lower.chars().all(|c| c.is_ascii_digit())
+        && distinct.len() >= PASSWORD_MIN_DISTINCT
+        && (username.is_empty() || !lower.contains(&username.to_lowercase()))
+}
+
 /// Checks a character name: ASCII letters only.
 pub fn check_character_name(name: &str) -> Result<(), NameError> {
     let valid_length = (CHARACTER_NAME_MIN_LEN..=CHARACTER_NAME_MAX_LEN).contains(&name.len());
@@ -88,6 +149,19 @@ mod tests {
         assert_eq!(
             check_password(&"p".repeat(PASSWORD_MAX_BYTES + 1)),
             Err(NameError::Password)
+        );
+    }
+
+    #[test]
+    fn weak_passwords_are_found() {
+        assert!(password_is_strong("password-ok", "ada"));
+        assert!(password_is_strong("Tr0ub4dor&3", "ada"));
+        assert!(!password_is_strong("Password1", "ada"), "common");
+        assert!(!password_is_strong("1234509876", "ada"), "digits only");
+        assert!(!password_is_strong("aaaabbbb", "ada"), "few characters");
+        assert!(
+            !password_is_strong("my-ada-secret", "ada"),
+            "holds the username"
         );
     }
 

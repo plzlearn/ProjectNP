@@ -3,10 +3,11 @@
 //! (`SO_REUSEPORT`, the kernel keeps one client on one worker), its own peers, and connection ids
 //! that carry its number in the top bits.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nw_common::net::bind_udp;
 use tokio::net::UdpSocket;
@@ -63,6 +64,53 @@ impl ConnectionCount {
     /// Open connections of every worker.
     pub fn live(&self) -> usize {
         self.live.load(Ordering::Acquire)
+    }
+}
+
+/// Undying (T383): the open connections of each IP address (IPv6: each /64) over every worker
+/// of a gateway, below `limits.connections_per_ip`. The kernel may put two connections of one
+/// address on two workers, so the count is shared.
+#[derive(Debug, Clone)]
+pub struct AddressCount {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max: usize,
+}
+
+impl AddressCount {
+    /// No connection yet, at most `max` for each address.
+    pub fn new(max: usize) -> Self {
+        Self {
+            open: Arc::default(),
+            max,
+        }
+    }
+
+    /// Takes a place for one more connection of `key`; `false` when its places are taken.
+    pub fn try_add(&self, key: IpAddr) -> bool {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = open.entry(key).or_insert(0);
+        if *count >= self.max {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    /// Gives a place of `key` back.
+    pub fn remove(&self, key: IpAddr) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = open.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                open.remove(&key);
+            }
+        }
+    }
+
+    /// Open connections of `key`.
+    pub fn open(&self, key: IpAddr) -> usize {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.get(&key).copied().unwrap_or(0)
     }
 }
 
@@ -129,6 +177,24 @@ mod tests {
         second.remove();
         assert!(first.try_add());
         assert_eq!(first.live(), 2);
+    }
+
+    #[test]
+    fn the_address_limit_counts_every_worker_and_each_address_alone() {
+        let one: IpAddr = "192.0.2.1".parse().expect("ip");
+        let other: IpAddr = "192.0.2.2".parse().expect("ip");
+        let first = AddressCount::new(2);
+        let second = first.clone();
+        assert!(first.try_add(one));
+        assert!(second.try_add(one));
+        assert!(!first.try_add(one), "two connections of one address in all");
+        assert!(second.try_add(other), "another address has its own places");
+        second.remove(one);
+        assert_eq!(first.open(one), 1);
+        assert!(first.try_add(one));
+        first.remove(other);
+        first.remove(other);
+        assert_eq!(first.open(other), 0, "never below 0");
     }
 
     #[tokio::test]

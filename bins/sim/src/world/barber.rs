@@ -24,6 +24,9 @@
 //! A token use that fails (no token, or the account store failed) first closes its debit request
 //! with 3113 ([`super::store_purchase`]), then 6436. No capture holds a refused barber call, so
 //! this order is Inferred.
+//!
+//! T075: while `[shop] all_cosmetics_free` is on (the store sells no token), the change spends
+//! none: the loop only saves the look, and every account holds 999 tokens in its state.
 
 use bevy_ecs::prelude::Entity;
 use nw_db::{AccountConsumable, DbError};
@@ -33,14 +36,12 @@ use nw_messages::appearance::{
     AppearanceChangeRequest, AppearancePurchaseErrorMsg, AppearancePurchasedMsg,
     PlayerAppearanceState, next_change_flag,
 };
+use nw_protocol::cosmetics::BARBERSHOP_TOKEN;
 use uuid::Uuid;
 
 use super::economy::count_call;
 use super::store_purchase::{GrantKind, NO_PRICE, REASON_NO_TOKEN, REASON_NOT_SAVED, StoreGrant};
 use super::{Player, SimWorld, send_now};
-
-/// The consumable the barber spends (Observed: the debit of every retail barber call).
-const BARBERSHOP_TOKEN: &str = "Ent_Barbershop_Token";
 
 impl SimWorld {
     /// Player `entity` buys the look of `request` (6420): a look of the character-creation lists
@@ -64,6 +65,8 @@ impl SimWorld {
             character: player.character,
             look: request.look,
             call: request.header,
+            // T075: the store sells no token, so the barber is free while cosmetics are.
+            free: self.content.shop.all_cosmetics_free,
         };
         // Observed: a new UUID v4 as the request id of each retail debit.
         let request_id = Uuid::new_v4().into_bytes();
@@ -140,6 +143,7 @@ mod tests {
     use nw_messages::store::{DEBIT_REQUEST_STATUS, RequestInitializedMsg, RequestSuccessMsg};
     use nw_messages::{FacetHeader, PlayerLook};
     use nw_reflect::Envelope;
+    use nw_protocol::cosmetics::BARBERSHOP_TOKENS_HELD;
 
     use super::*;
     use crate::world::store_purchase::GrantAnswer;
@@ -268,5 +272,27 @@ mod tests {
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(player.look, Some(PlayerLook::of_choices(FIRST_LOOK)));
         assert_eq!(player.look_flag, LOOK_UNCHANGED);
+    }
+
+    #[test]
+    fn a_free_barber_spends_no_token_while_cosmetics_are_free() {
+        let mut world = barber_world();
+        let [grant] = &ask(&mut world, CHANGED_LOOK)[..] else {
+            panic!("one barber request");
+        };
+        assert!(matches!(grant.kind, GrantKind::Barber { free: true, .. }));
+        sent(&mut world);
+        let held = AccountConsumable {
+            amount: BARBERSHOP_TOKENS_HELD,
+            ..tokens_left(0)
+        };
+        assert!(world.store_answered(grant, GrantAnswer::Barber(Ok(Some(held)))));
+        std::sync::Arc::make_mut(&mut world.content)
+            .shop
+            .all_cosmetics_free = false;
+        let [grant] = &ask(&mut world, FIRST_LOOK)[..] else {
+            panic!("one token use");
+        };
+        assert!(matches!(grant.kind, GrantKind::Barber { free: false, .. }));
     }
 }

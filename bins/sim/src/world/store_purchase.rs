@@ -29,6 +29,12 @@
 //! 3113, so retail's
 //! status and text are Unknown; the text of each reason is this server's own (Inferred).
 //!
+//! Undying earn store: with offers in the store table ([`StoreTable::offers`]) every offer is
+//! sold at its flat price (`[shop.prices]`); a mount or the barbershop token pack keeps its own
+//! path, any other offer pays once for all its entitlements ([`GrantKind::Offer`]). Marks of
+//! Fortune are never sold: an offer of them is refused with 3113 `NoRealMoney`. Marks earned by
+//! playing ([`super::earn`]) go through the same loop ([`GrantKind::Earn`]).
+//!
 //! [`EffectTokens`]: nw_content::store::EffectTokens
 
 use std::collections::BTreeSet;
@@ -38,8 +44,8 @@ use nw_bus::{AccountBalances, AdminReply};
 use nw_common::time::iso8601_millis;
 use nw_content::store::EntitlementIndexes;
 use nw_db::{
-    AccountConsumable, AccountEntitlement, DbError, PgPool, Purchase, Wallet, buy_consumable,
-    buy_entitlement, give_marks, save_changed_look, use_consumable,
+    AccountConsumable, AccountEntitlement, DbError, Earned, OfferHeld, PgPool, Purchase, Wallet,
+    buy_consumable, buy_entitlement, buy_offer, give_marks, save_changed_look, use_consumable,
 };
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::facet::component;
@@ -52,11 +58,16 @@ use nw_messages::store::{
 use nw_messages::{
     EntitlementBalance, EntitlementState, FacetHeader, PlayerLook, RAW_ID_LEN, ServerMessage,
 };
+use nw_protocol::cosmetics::{
+    BARBERSHOP_TOKEN, BARBERSHOP_TOKENS_HELD, Cosmetic, DYE_PACK_BALANCE,
+};
 use nw_protocol::store_api::{
-    STORE_CURRENCY, STORE_CURRENCY_NAME, StoreTable, TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
+    GEAR_SET_LOADOUT, STORE_CURRENCY, STORE_CURRENCY_NAME, StoreOffer, StoreTable, TRANSMOG_TOKEN,
+    TRANSMOG_TOKENS_HELD,
 };
 use uuid::Uuid;
 
+use super::earn::EarnWrite;
 use super::economy::count_call;
 use super::{Player, SimWorld, send_now};
 
@@ -82,6 +93,12 @@ const REASON_STORE_CLOSED: &str = "StoreClosed";
 const REASON_UNKNOWN_OFFER: &str = "UnknownOffer";
 /// The 3113 reason of a wallet below the price (Inferred).
 const REASON_TOO_FEW_MARKS: &str = "InsufficientFunds";
+/// The 3113 reason of an offer bought as often as it may be (Undying).
+const REASON_AT_LIMIT: &str = "AcquisitionLimit";
+/// The 3113 reason of an offer of Marks of Fortune: never sold for money (Undying).
+const REASON_NO_REAL_MONEY: &str = "NoRealMoney";
+/// Offer ids of retail's Marks of Fortune bundles start with this (`marks_of_fortune_5000`).
+const MARKS_BUNDLE_PREFIX: &str = "marks_of_fortune";
 /// The 3113 reason of a use of a token the account does not hold (Inferred).
 pub(super) const REASON_NO_TOKEN: &str = "NoToken";
 /// The 3113 reason of a request the account store did not save (Inferred).
@@ -111,6 +128,8 @@ pub enum GrantKind {
         look: PlayerLook,
         /// The header of the 6420 call.
         call: FacetHeader,
+        /// No token is spent (`[shop] all_cosmetics_free`).
+        free: bool,
     },
     /// Spends one status effect token (5818); the player then holds `effect`.
     StatusEffectToken {
@@ -123,6 +142,18 @@ pub enum GrantKind {
         /// How many Marks of Fortune.
         amount: i64,
     },
+    /// Buys an earn store offer: its durable entitlements and its consumables (entitlement,
+    /// amount), at most `limit` (entitlement, purchases) times.
+    Offer {
+        /// Entitlements held once.
+        durables: Vec<String>,
+        /// Consumables and the amount one purchase adds.
+        consumables: Vec<(String, i64)>,
+        /// The consumable whose purchases are counted, and the most.
+        limit: Option<(String, i64)>,
+    },
+    /// Marks of Fortune earned by playing (no client call: only the new wallet and a chat line).
+    Earn(EarnWrite),
 }
 
 /// A store request that the loop runs against the account store.
@@ -160,9 +191,34 @@ pub enum GrantAnswer {
     StatusEffectToken(Result<Option<AccountConsumable>, DbError>),
     /// The gift of Marks of Fortune: the account's wallet after it.
     Gift(Result<Wallet, DbError>),
+    /// The earn store offer purchase.
+    Offer(Result<Purchase<OfferHeld>, DbError>),
+    /// Marks of Fortune earned.
+    Earn(Result<Earned, DbError>),
 }
 
 impl StoreGrant {
+    /// The earn write `write` for player `number` of `account` (no client call: `header` and
+    /// `request` are never answered).
+    pub(super) fn earn(
+        number: u64,
+        account: Uuid,
+        write: EarnWrite,
+        header: FacetHeader,
+        request: [u8; RAW_ID_LEN],
+    ) -> Self {
+        Self {
+            number,
+            account,
+            entitlement: String::new(),
+            price: 0,
+            kind: GrantKind::Earn(write),
+            header,
+            request,
+            transaction: Vec::new(),
+        }
+    }
+
     /// The answer to the grant's request that lists `entitlements`: a purchase (Observed, status
     /// 2, no debit, done), or a use (Observed: status 4, the debit of one token; not done for the
     /// barber, done for a status effect token, `Playthrough_Part_02`).
@@ -218,9 +274,16 @@ impl StoreGrant {
                 .await,
             ),
             GrantKind::Barber {
-                character, look, ..
+                character,
+                look,
+                free,
+                ..
             } => {
-                let used = self.use_token(global).await;
+                let used = if *free {
+                    Ok(Some(free_barber_tokens()))
+                } else {
+                    self.use_token(global).await
+                };
                 if matches!(used, Ok(Some(_)))
                     && let Err(error) = save_changed_look(world, *character, &look.choices()).await
                 {
@@ -234,6 +297,22 @@ impl StoreGrant {
             GrantKind::Gift { amount } => {
                 GrantAnswer::Gift(give_marks(global, self.account, *amount).await)
             }
+            GrantKind::Offer {
+                durables,
+                consumables,
+                limit,
+            } => GrantAnswer::Offer(
+                buy_offer(
+                    global,
+                    self.account,
+                    durables,
+                    consumables,
+                    price,
+                    limit.as_ref().map(|(entitlement, most)| (entitlement.as_str(), *most)),
+                )
+                .await,
+            ),
+            GrantKind::Earn(earn) => GrantAnswer::Earn(earn.run(global, self.account).await),
         };
         (self, answer)
     }
@@ -241,6 +320,16 @@ impl StoreGrant {
     /// Takes one of the grant's tokens from the account in the global database `global`.
     async fn use_token(&self, global: &PgPool) -> Result<Option<AccountConsumable>, DbError> {
         use_consumable(global, self.account, &self.entitlement, TOKENS_PER_USE).await
+    }
+}
+
+/// The barbershop tokens of an account while cosmetics are free: none is spent.
+fn free_barber_tokens() -> AccountConsumable {
+    AccountConsumable {
+        entitlement: BARBERSHOP_TOKEN.to_owned(),
+        amount: BARBERSHOP_TOKENS_HELD,
+        purchases: 0,
+        updated_at_ms: 0,
     }
 }
 
@@ -285,6 +374,11 @@ fn request_failed(request: EntitlementRequest, reason: &str) -> ServerMessage {
 }
 
 /// ISO 8601 text of Unix milliseconds `ms`.
+/// A request id as hex, for the logs.
+fn hex_id(id: &[u8]) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn iso_time(ms: i64) -> Vec<u8> {
     iso8601_millis(u64::try_from(ms).unwrap_or_default()).into_bytes()
 }
@@ -349,6 +443,69 @@ fn consumable_record(held: &AccountConsumable, name: &str) -> EntitlementRecord 
     )
 }
 
+/// The 1285 record of `held` gear sets of `account`, named `name`: retail's durable with one
+/// instance per purchase (`unlock_store_content` list).
+fn gear_set_record(held: &AccountConsumable, name: &str, account: Uuid) -> EntitlementRecord {
+    let count = record_amount(held.amount);
+    let instances = (1..=count)
+        .map(|n| {
+            Uuid::from_u128(!account.as_u128() ^ u128::from(n))
+                .to_string()
+                .into_bytes()
+        })
+        .collect();
+    record_of(
+        &held.entitlement,
+        name,
+        DURABLE_ENTITLEMENT_KIND,
+        count,
+        instances,
+        held.updated_at_ms,
+    )
+}
+
+/// Whether offer id `offer` is a Marks of Fortune bundle (never sold here).
+fn is_marks_offer(offer: &str) -> bool {
+    offer
+        .to_ascii_lowercase()
+        .starts_with(MARKS_BUNDLE_PREFIX)
+        || offer.eq_ignore_ascii_case(STORE_CURRENCY)
+}
+
+/// The store request of the earn store offer `sold` and the entitlement it names: a mount or
+/// a token pack keeps its own path, any other offer pays once for all its grants.
+fn offer_grant(store: &StoreTable, sold: &StoreOffer) -> (GrantKind, String) {
+    match sold.grants.as_slice() {
+        [one] if !one.consumable && store.mount_of(&one.unlock.entitlement).is_some() => {
+            (GrantKind::Mount, one.unlock.entitlement.clone())
+        }
+        [one] if one.consumable && store.token_of(&one.unlock.entitlement).is_some() => (
+            GrantKind::Token { amount: one.amount },
+            one.unlock.entitlement.clone(),
+        ),
+        grants => {
+            let durables = grants
+                .iter()
+                .filter(|grant| !grant.consumable)
+                .map(|grant| grant.unlock.entitlement.clone())
+                .collect();
+            let consumables: Vec<(String, i64)> = grants
+                .iter()
+                .filter(|grant| grant.consumable)
+                .map(|grant| (grant.unlock.entitlement.clone(), i64::from(grant.amount)))
+                .collect();
+            let limit = (sold.max_acquisitions > 0 && !consumables.is_empty())
+                .then(|| (consumables[0].0.clone(), i64::from(sold.max_acquisitions)));
+            let kind = GrantKind::Offer {
+                durables,
+                consumables,
+                limit,
+            };
+            (kind, sold.offer.clone())
+        }
+    }
+}
+
 /// The 1285 record of `wallet`: every Mark of this server is free (none is bought with money).
 fn wallet_record(wallet: Wallet) -> EntitlementRecord {
     record_of(
@@ -374,21 +531,53 @@ pub(super) fn entitlement_state(
     owned: &BTreeSet<String>,
     balances: &AccountBalances,
 ) -> EntitlementState {
+    // T075: every granted cosmetic is a bit, every dye pack a balance, and the barber's tokens
+    // never run out while every cosmetic is free (the earn store sells them: `locked`).
+    let barber_tokens = (!store.cosmetics.is_empty() && store.locked.is_empty())
+        .then_some((BARBERSHOP_TOKEN, BARBERSHOP_TOKENS_HELD));
+    let (packs, cosmetics): (Vec<&Cosmetic>, Vec<&Cosmetic>) = store
+        .cosmetics
+        .iter()
+        .partition(|cosmetic| cosmetic.kind.is_balance());
     let bits = store
         .held_by_all
         .iter()
         .map(|held| held.entitlement.as_str())
+        .chain(cosmetics.iter().map(|cosmetic| cosmetic.entitlement.as_str()))
         .chain(owned.iter().map(String::as_str))
         .filter_map(|entitlement| indexes.index_of(entitlement));
+    // Undying: bought transmog tokens and gear sets are the account's counts (Observed,
+    // `Hive_Transmog` 3133: the gear set balance 5); a bought gear set is a bit too.
+    let transmog_tokens = balances
+        .consumables
+        .get(TRANSMOG_TOKEN)
+        .copied()
+        .unwrap_or(TRANSMOG_TOKENS_HELD);
+    let gear_sets = balances
+        .consumables
+        .get(GEAR_SET_LOADOUT)
+        .is_some_and(|amount| *amount > 0)
+        .then_some(GEAR_SET_LOADOUT);
+    let bits = bits.chain(gear_sets.and_then(|gear| indexes.index_of(gear)));
     let amounts = [
         (STORE_CURRENCY, balances.marks),
-        (TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD),
+        (TRANSMOG_TOKEN, transmog_tokens),
     ]
     .into_iter()
+    .chain(
+        packs
+            .iter()
+            .map(|pack| (pack.entitlement.as_str(), DYE_PACK_BALANCE)),
+    )
+    .chain(barber_tokens)
     .chain(
         balances
             .consumables
             .iter()
+            .filter(|(entitlement, _)| {
+                (barber_tokens.is_none() || entitlement.as_str() != BARBERSHOP_TOKEN)
+                    && entitlement.as_str() != TRANSMOG_TOKEN
+            })
             .map(|(entitlement, amount)| (entitlement.as_str(), *amount)),
     )
     .map(|(entitlement, amount)| EntitlementBalance {
@@ -400,8 +589,18 @@ pub(super) fn entitlement_state(
 }
 
 impl Player {
+    /// Whether its account holds `entitlement`: once, or a consumable count above 0.
+    pub(super) fn holds(&self, entitlement: &str) -> bool {
+        self.entitlements.contains(entitlement)
+            || self
+                .balances
+                .consumables
+                .get(entitlement)
+                .is_some_and(|amount| *amount > 0)
+    }
+
     /// Its account's wallet is `wallet` now: its client gets the entitlement state again.
-    fn wallet_changed(&mut self, wallet: Wallet) {
+    pub(super) fn wallet_changed(&mut self, wallet: Wallet) {
         self.balances.marks = wallet.marks;
         self.entitlements_changed = true;
     }
@@ -452,6 +651,14 @@ impl SimWorld {
             transaction: self.next_transaction(),
         };
         send_now(&mut self.combat_messages, &connection, &[grant.started()]);
+        tracing::info!(
+            player = number,
+            entitlement = grant.entitlement,
+            price,
+            kind = ?grant.kind,
+            request = %hex_id(&grant.request),
+            "store request started: 5936 sent"
+        );
         self.economy.grants.push(grant);
     }
 
@@ -470,16 +677,29 @@ impl SimWorld {
             self.refuse_purchase(entity, header, purchase.transaction, REASON_STORE_CLOSED);
             return;
         }
+        if is_marks_offer(&offer) {
+            tracing::info!(offer, "store purchase refused: Marks of Fortune are never sold");
+            self.refuse_purchase(entity, header, purchase.transaction, REASON_NO_REAL_MONEY);
+            return;
+        }
         let store = &self.content.store;
         let shop = &self.content.shop;
-        let (kind, price) = if store.mount_of(&offer).is_some() {
-            (GrantKind::Mount, shop.price(&offer))
+        let (kind, price, offer) = if let Some(sold) = store.offer(&offer) {
+            let (kind, entitlement) = offer_grant(store, sold);
+            (kind, shop.offer_price(sold), entitlement)
+        } else if !store.offers.is_empty() {
+            tracing::info!(offer, "store purchase refused: no such store offer");
+            self.refuse_purchase(entity, header, purchase.transaction, REASON_UNKNOWN_OFFER);
+            return;
+        } else if store.mount_of(&offer).is_some() {
+            (GrantKind::Mount, shop.price(&offer), offer)
         } else if let Some(token) = store.token_of(&offer) {
             (
                 GrantKind::Token {
                     amount: token.amount,
                 },
                 shop.cost(token.list_price),
+                offer,
             )
         } else {
             tracing::info!(offer, "store purchase refused: no such store offer");
@@ -591,6 +811,14 @@ impl SimWorld {
             }
             GrantAnswer::Gift(answer) => {
                 self.marks_given(grant, answer);
+                false
+            }
+            GrantAnswer::Offer(answer) => {
+                self.offer_granted(grant, answer);
+                false
+            }
+            GrantAnswer::Earn(answer) => {
+                self.earned(grant, answer);
                 false
             }
         }
@@ -757,6 +985,15 @@ impl SimWorld {
                 count_call("store_purchase", true);
                 return Some((held, wallet));
             }
+            Ok(Purchase::AtLimit { wallet }) => {
+                count_call("store_purchase", false);
+                tracing::info!(
+                    entitlement = grant.entitlement,
+                    marks = wallet.marks,
+                    "store purchase refused: bought as often as it may be"
+                );
+                REASON_AT_LIMIT
+            }
             Ok(Purchase::TooPoor { wallet }) => {
                 count_call("store_purchase", false);
                 tracing::info!(
@@ -794,11 +1031,30 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
+        let before = i64::from(player.entitlements.contains(&held.entitlement));
         player.entitlements.insert(held.entitlement.clone());
         player.wallet_changed(wallet);
         let connection = player.connection.clone();
         let done = grant.done(vec![record(&held, &name), wallet_record(wallet)]);
         send_now(&mut self.combat_messages, &connection, &[done]);
+        self.log_answered(grant, &held.entitlement, (before, 1), wallet.marks);
+    }
+
+    /// One line per answered purchase of `entitlement` (its balance before and after), for
+    /// live tests of the store's transaction box.
+    fn log_answered(&self, grant: &StoreGrant, entitlement: &str, balance: (i64, i64), marks: i64) {
+        tracing::info!(
+            player = grant.number,
+            offer = grant.entitlement,
+            entitlement,
+            crc = lowercase_crc32(entitlement),
+            bit = ?self.content.entitlement_indexes.index_of(entitlement),
+            before = balance.0,
+            after = balance.1,
+            marks,
+            request = %hex_id(&grant.request),
+            "store purchase answered: 1285 sent, 3133 on the next tick"
+        );
     }
 
     /// The loop ran the token pack purchase `grant` (`answer`): the buyer, if it is still on
@@ -822,10 +1078,60 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
+        let before = player.balances.consumables.get(&held.entitlement).copied().unwrap_or(0);
         player.consumable_changed(&held);
         player.wallet_changed(wallet);
         let connection = player.connection.clone();
         send_now(&mut self.combat_messages, &connection, &[done]);
+        self.log_answered(grant, &held.entitlement, (before, held.amount), wallet.marks);
+    }
+
+    /// The loop ran the earn store offer purchase `grant` (`answer`): the buyer, if it is still
+    /// on this sim, holds what it bought and gets 1285 with each entitlement and the wallet.
+    fn offer_granted(&mut self, grant: &StoreGrant, answer: Result<Purchase<OfferHeld>, DbError>) {
+        let Some((held, wallet)) = self.paid(grant, answer) else {
+            return;
+        };
+        tracing::info!(account = %grant.account, offer = grant.entitlement, price = grant.price, marks = wallet.marks, "store offer bought");
+        let Some(entity) = self.player_by_number(grant.number) else {
+            return;
+        };
+        let content = std::sync::Arc::clone(&self.content);
+        let store = &content.store;
+        let records: Vec<EntitlementRecord> = held
+            .entitlements
+            .iter()
+            .map(|got| record(got, store.name_of(&got.entitlement)))
+            .chain(held.consumables.iter().map(|got| {
+                let name = store.name_of(&got.entitlement);
+                if got.entitlement == GEAR_SET_LOADOUT {
+                    gear_set_record(got, name, grant.account)
+                } else {
+                    consumable_record(got, name)
+                }
+            }))
+            .chain([wallet_record(wallet)])
+            .collect();
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let mut changes = Vec::new();
+        for got in &held.entitlements {
+            let before = i64::from(player.entitlements.contains(&got.entitlement));
+            player.entitlements.insert(got.entitlement.clone());
+            changes.push((got.entitlement.clone(), (before, 1)));
+        }
+        for got in &held.consumables {
+            let before = player.balances.consumables.get(&got.entitlement).copied().unwrap_or(0);
+            player.consumable_changed(got);
+            changes.push((got.entitlement.clone(), (before, got.amount)));
+        }
+        player.wallet_changed(wallet);
+        let connection = player.connection.clone();
+        send_now(&mut self.combat_messages, &connection, &[grant.done(records)]);
+        for (entitlement, balance) in changes {
+            self.log_answered(grant, &entitlement, balance, wallet.marks);
+        }
     }
 
     /// The name of the consumable `entitlement`: the store table's, else the entitlement.
@@ -855,6 +1161,56 @@ impl SimWorld {
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_granted_cosmetic_is_a_bit_and_every_dye_pack_a_balance() {
+        use nw_protocol::cosmetics::CosmeticKind;
+        // Build 25810808 indexes: `coin_toss` 205, `gold_dye` 120, the Valkyrie horse 2364.
+        const COIN_TOSS: u32 = 205;
+        const GOLD_DYE: u32 = 120;
+        let cosmetic = |entitlement: &str, kind| Cosmetic {
+            entitlement: entitlement.to_owned(),
+            name: entitlement.to_owned(),
+            kind,
+            rewards: Vec::new(),
+        };
+        let store = StoreTable {
+            cosmetics: vec![
+                cosmetic("coin_toss", CosmeticKind::Emote),
+                cosmetic("gold_dye", CosmeticKind::ItemDye),
+            ],
+            ..StoreTable::default()
+        };
+        let indexes = EntitlementIndexes::build([("coin_toss", COIN_TOSS), ("gold_dye", GOLD_DYE)]);
+        let state = entitlement_state(
+            1,
+            &store,
+            &indexes,
+            &BTreeSet::new(),
+            &AccountBalances::default(),
+        );
+        assert!(state.owns(COIN_TOSS));
+        assert!(!state.owns(GOLD_DYE), "a dye pack is a balance, not a bit");
+        assert_eq!(
+            state.balance_of(lowercase_crc32("gold_dye")),
+            Some(record_amount(DYE_PACK_BALANCE))
+        );
+        assert_eq!(
+            state.balance_of(lowercase_crc32(BARBERSHOP_TOKEN)),
+            Some(record_amount(BARBERSHOP_TOKENS_HELD)),
+            "the barber's tokens never run out"
+        );
+        let none = entitlement_state(
+            1,
+            &StoreTable::default(),
+            &indexes,
+            &BTreeSet::new(),
+            &AccountBalances::default(),
+        );
+        assert!(!none.owns(COIN_TOSS), "no cosmetic while they are not granted");
+        assert_eq!(none.balance_of(lowercase_crc32("gold_dye")), None);
+        assert_eq!(none.balance_of(lowercase_crc32(BARBERSHOP_TOKEN)), None);
+    }
+
     /// The 1285 of the first retail barber change (`buy_barbertoken_and_change_style`
     /// 1781370830595) with made-up ids: status 4, the debit, the token at 14, not done.
     #[test]
@@ -871,6 +1227,7 @@ mod tests {
                     target: 3,
                     entity: 4,
                 },
+                free: false,
             },
             header: FacetHeader {
                 target: 5,
@@ -1041,6 +1398,205 @@ mod tests {
             (CONSUMABLE_ENTITLEMENT_KIND, 15, &b"Barbershop Token"[..])
         );
         assert_eq!(wallet.kind, WALLET_ENTITLEMENT_KIND);
+    }
+
+    /// A test world with a player whose store sells a gear set and a two piece skin set.
+    fn earn_store_world(player: u64) -> SimWorld {
+        use std::sync::Arc;
+
+        use nw_protocol::store_api::{OfferCategory, OfferGrant, StoreEntitlement, StoreOffer};
+
+        use crate::player_content::PlayerContent;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+
+        let grant = |entitlement: &str, consumable: bool| OfferGrant {
+            unlock: StoreEntitlement {
+                entitlement: entitlement.to_owned(),
+                name: format!("{entitlement} name"),
+            },
+            consumable,
+            amount: 1,
+        };
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            store: StoreTable {
+                offers: vec![
+                    StoreOffer {
+                        offer: GEAR_SET_LOADOUT.to_owned(),
+                        product: GEAR_SET_LOADOUT.to_owned(),
+                        name: "Additional Gear Set Slot".to_owned(),
+                        kind: "Loadout".to_owned(),
+                        category: OfferCategory::GearSet,
+                        grants: vec![grant(GEAR_SET_LOADOUT, true)],
+                        max_acquisitions: 27,
+                        units: 1,
+                    },
+                    StoreOffer {
+                        offer: "Apparel_Runic".to_owned(),
+                        product: "Apparel_Runic".to_owned(),
+                        name: "Runic".to_owned(),
+                        kind: "Apparel Skin".to_owned(),
+                        category: OfferCategory::Skin,
+                        grants: vec![grant("Ent_Runic_Head", false), grant("Ent_Runic_Feet", false)],
+                        max_acquisitions: 1,
+                        units: 1,
+                    },
+                ],
+                ..StoreTable::default()
+            },
+            shop: nw_login::config::ShopConfig {
+                all_cosmetics_free: false,
+                ..nw_login::config::ShopConfig::default()
+            },
+            ..PlayerContent::default()
+        });
+        world
+            .admit(&admit_at(player, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        world.combat_messages.clear();
+        world
+    }
+
+    fn purchase_of(offer: &str) -> StorePurchase {
+        StorePurchase {
+            language: b"en-US".to_vec(),
+            currency: b"USD".to_vec(),
+            country: b"US".to_vec(),
+            word_a: 1,
+            transaction: [9; RAW_ID_LEN],
+            offer: offer.as_bytes().to_vec(),
+            offer_again: offer.as_bytes().to_vec(),
+            byte_b: 0,
+            product: STORE_CURRENCY.as_bytes().to_vec(),
+            price: 0,
+            byte_c: 1,
+        }
+    }
+
+    #[test]
+    fn an_earn_store_offer_costs_its_flat_price_and_marks_are_never_sold() {
+        const PLAYER: u64 = 7;
+        let mut world = earn_store_world(PLAYER);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let header = FacetHeader::of(component::ENTITLEMENT, PLAYER);
+        world.store_purchase(entity, header, &purchase_of(GEAR_SET_LOADOUT));
+        world.store_purchase(entity, header, &purchase_of("Apparel_Runic"));
+        world.store_purchase(entity, header, &purchase_of("marks_of_fortune_5000"));
+        world.store_purchase(entity, header, &purchase_of("Mount_Unknown"));
+        let grants = world.take_store_grants();
+        let [gear, skin] = &grants[..] else {
+            panic!("two grants: {grants:?}");
+        };
+        assert_eq!(gear.price, 50);
+        assert_eq!(
+            gear.kind,
+            GrantKind::Offer {
+                durables: Vec::new(),
+                consumables: vec![(GEAR_SET_LOADOUT.to_owned(), 1)],
+                limit: Some((GEAR_SET_LOADOUT.to_owned(), 27)),
+            }
+        );
+        assert_eq!(skin.price, 200);
+        assert_eq!(
+            skin.kind,
+            GrantKind::Offer {
+                durables: vec!["Ent_Runic_Head".to_owned(), "Ent_Runic_Feet".to_owned()],
+                consumables: Vec::new(),
+                limit: None,
+            }
+        );
+        let refused: Vec<String> = decoded(&mut world, PLAYER)
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::RequestFail(fail) => {
+                    Some(String::from_utf8_lossy(&fail.reason).into_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, [REASON_NO_REAL_MONEY, REASON_UNKNOWN_OFFER]);
+    }
+
+    /// The messages player `player` got since the last call.
+    fn decoded(world: &mut SimWorld, player: u64) -> Vec<ServerMessage> {
+        use nw_reflect::Envelope;
+
+        use crate::world::tests::connection;
+
+        std::mem::take(&mut world.combat_messages)
+            .into_iter()
+            .filter(|out| out.connection == connection(player))
+            .flat_map(|out| out.envelopes)
+            .filter_map(|bytes| {
+                let envelope = Envelope::decode(&bytes).ok()?;
+                ServerMessage::decode(envelope.type_index()?, &envelope.body)?.ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_bought_gear_set_is_held_shown_and_counted_in_the_entitlement_state() {
+        const PLAYER: u64 = 8;
+        let mut world = earn_store_world(PLAYER);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let header = FacetHeader::of(component::ENTITLEMENT, PLAYER);
+        world.store_purchase(entity, header, &purchase_of(GEAR_SET_LOADOUT));
+        let grants = world.take_store_grants();
+        let [grant] = &grants[..] else {
+            panic!("one grant");
+        };
+        world.combat_messages.clear();
+        let held = OfferHeld {
+            entitlements: Vec::new(),
+            consumables: vec![AccountConsumable {
+                entitlement: GEAR_SET_LOADOUT.to_owned(),
+                amount: 2,
+                purchases: 2,
+                updated_at_ms: 0,
+            }],
+        };
+        let wallet = Wallet {
+            marks: 150,
+            ..Wallet::default()
+        };
+        world.store_answered(grant, GrantAnswer::Offer(Ok(Purchase::Bought { held, wallet })));
+        let answers = decoded(&mut world, PLAYER);
+        let [ServerMessage::RequestSuccess(RequestSuccessMsg(done))] = &answers[..] else {
+            panic!("1285: {answers:?}");
+        };
+        let [gear, wallet] = &done.entitlements[..] else {
+            panic!("the gear sets and the wallet");
+        };
+        assert_eq!(
+            (gear.kind, gear.total, gear.instances.len()),
+            (DURABLE_ENTITLEMENT_KIND, 2, 2)
+        );
+        assert_eq!((wallet.kind, wallet.total), (WALLET_ENTITLEMENT_KIND, 150));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.holds(GEAR_SET_LOADOUT));
+        let mut balances = player.balances.clone();
+        balances.consumables.insert(TRANSMOG_TOKEN.to_owned(), 3);
+        let state = entitlement_state(
+            1,
+            &world.content.store,
+            &EntitlementIndexes::build([]),
+            &BTreeSet::new(),
+            &balances,
+        );
+        let amounts: Vec<(u32, u32)> = state
+            .balances
+            .as_ref()
+            .expect("balances")
+            .elements
+            .iter()
+            .map(|balance| (balance.tag, balance.amount))
+            .collect();
+        assert!(amounts.contains(&(0x4e61_3e6b, 2)), "gear sets: {amounts:?}");
+        let tokens: Vec<&(u32, u32)> = amounts
+            .iter()
+            .filter(|(tag, _)| *tag == lowercase_crc32(TRANSMOG_TOKEN))
+            .collect();
+        assert_eq!(tokens, [&(lowercase_crc32(TRANSMOG_TOKEN), 3)], "one transmog count");
     }
 
     #[test]

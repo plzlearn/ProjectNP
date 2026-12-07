@@ -209,6 +209,38 @@ mod tests {
         });
     }
 
+    /// A nested section with an optional key, as `nw_db::DatabaseConfig`'s pool settings.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PoolConfig {
+        world_database: PoolSection,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PoolSection {
+        max_connections: u32,
+        #[serde(default)]
+        acquire_timeout_ms: Option<u64>,
+    }
+
+    /// Undying (t-10): an optional key is unset without the variable and set by a nested one.
+    #[test]
+    fn environment_sets_an_optional_nested_key() {
+        Jail::expect_with(|jail| {
+            jail.create_file(CONFIG_FILE, "[world_database]\nmax_connections = 8\n")?;
+            let unset: PoolConfig =
+                load_config(Path::new(CONFIG_FILE), TEST_PREFIX).expect("valid config");
+            assert_eq!(unset.world_database.acquire_timeout_ms, None);
+            jail.set_env("NW_TEST_WORLD_DATABASE__ACQUIRE_TIMEOUT_MS", "5000");
+            let set: PoolConfig =
+                load_config(Path::new(CONFIG_FILE), TEST_PREFIX).expect("valid config");
+            assert_eq!(set.world_database.acquire_timeout_ms, Some(5_000));
+            assert_eq!(set.world_database.max_connections, 8);
+            Ok(())
+        });
+    }
+
     #[test]
     fn unknown_key_is_an_error() {
         Jail::expect_with(|jail| {

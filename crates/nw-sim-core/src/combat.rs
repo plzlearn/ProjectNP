@@ -117,11 +117,16 @@ impl Health {
         self.current
     }
 
-    /// A new max: a rise adds to the health too, a fall takes it down to the max at most
-    /// (Inferred: retail shows the player full after each level up of newchar 2026-09-18).
+    /// A new max: a rise keeps the health's share of the max, rounded to the nearest; a fall
+    /// takes it down to the max at most. Observed, retail level ups (Playthrough_Part_01 to 09):
+    /// a full player stays full (46 of 46); a hurt one keeps its share (4 of 6, e.g. `Part_05`
+    /// 55 to 56: 8,144.27 of 8,355.86 to 8,344.28 of 8,561.07; in the other 2 the max had just
+    /// changed with the gear and the old one is not known).
     pub fn set_max(&mut self, max: u32) {
-        if max > self.max && self.current > 0 {
-            self.current = self.current.saturating_add(max - self.max);
+        if max > self.max && self.current > 0 && self.max > 0 {
+            let (current, old, new) =
+                (u64::from(self.current), u64::from(self.max), u64::from(max));
+            self.current = u32::try_from((current * new + old / 2) / old).unwrap_or(max);
         }
         self.max = max;
         self.current = self.current.min(max);
@@ -446,9 +451,17 @@ mod tests {
         let mut health = Health::full(856);
         health.set_max(863);
         assert_eq!((health.current(), health.max()), (863, 863));
+        // Retail `Playthrough_Part_05` level 55 to 56: 8,144 of 8,356 to 8,344 of 8,561.
+        let mut hurt = Health::at(8_144, 8_356);
+        hurt.set_max(8_561);
+        assert_eq!(
+            hurt.current(),
+            8_344,
+            "the share is kept, not the difference added"
+        );
         let mut hurt = Health::at(500, 856);
         hurt.set_max(1_056);
-        assert_eq!(hurt.current(), 700);
+        assert_eq!(hurt.current(), 617);
         hurt.set_max(600);
         assert_eq!((hurt.current(), hurt.max()), (600, 600));
         let mut dead = Health::at(0, 856);

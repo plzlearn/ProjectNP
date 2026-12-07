@@ -8,13 +8,17 @@
 //! only through `edge-http migrate`; the server checks the schema version at start.
 
 mod account;
+mod account_security;
+mod second_factor;
 mod account_delete;
 mod admin;
 mod analytics;
 mod arena;
+mod batch;
 mod character;
 mod character_save;
 mod conflicts;
+mod earn;
 mod connect;
 mod consumable_cooldowns;
 mod control_points;
@@ -63,6 +67,21 @@ pub use account::{
     create_password_account, discord_account, discord_login, link_discord_login, password_login,
     set_banned,
 };
+pub use account_security::{
+    AccountIp, AccountRecord, BanKind, SealedRef, ValueBan, account_has_email,
+    account_id_by_email_hash, add_account_email,
+    account_ids_by_ip_hash, account_ips, account_records, account_records_by_id,
+    active_value_ban, add_value_ban, ban_account_with_reason,
+    create_password_account_with_email, lift_value_bans, record_account_ip, unban_account,
+    value_bans,
+};
+pub use second_factor::{
+    PendingLogin, PendingPurpose, SecondFactorRow, accept_totp_step, confirm_totp,
+    create_pending_login, insert_security_event, launcher_session_verified,
+    mark_launcher_session_verified, pending_login, reset_second_factor, second_factor_failure,
+    second_factor_state, security_events, set_enrol_secret, take_pending_login,
+    use_recovery_code,
+};
 pub use account_delete::{
     RemovedFromWorld, WORLD_ACCOUNT_TABLES, delete_account_from_global, delete_account_from_world,
 };
@@ -70,7 +89,10 @@ pub use admin::{
     AdminRank, AuditEntry, AuditRow, RankRow, admin_rank, admin_ranks, audit_rows, insert_audit,
     remove_admin_rank, set_admin_rank,
 };
-pub use analytics::{AnalyticsRecord, delete_old_analytics_events, insert_analytics_events};
+pub use analytics::{
+    AnalyticsRecord, analytics_characters_after, delete_old_analytics_events,
+    insert_analytics_events, latest_analytics_event_id,
+};
 pub use arena::{DUNGEON_ID_LEN, SavedArena, SavedStay};
 pub use character::{
     CHANGED_LOOK_KEY, character_by_id, character_name_taken, characters_for_account,
@@ -79,9 +101,9 @@ pub use character::{
 };
 pub use character_save::CharacterSave;
 pub use conflicts::{
-    Declaration, LotteryDraw, LotteryEntry, TerritoryConflict, WAR_DEC_THRESHOLD_POINTS,
-    WAR_DECLARATION_COST, WarRefusal, WarRequest, add_influence, advance_conflicts,
-    declare_in_lottery, territory_conflicts, war_cost,
+    DAY_MS, Declaration, LotteryDraw, LotteryEntry, RACE_MIN_MS, TerritoryConflict,
+    WAR_DEC_THRESHOLD_POINTS, WAR_DECLARATION_COST, WarRefusal, WarRequest, add_influence,
+    advance_conflicts, declare_in_lottery, territory_conflicts, war_cost,
 };
 pub use connect::{DatabaseConfig, GlobalDatabase, connect, connect_lazy, connect_options};
 pub use consumable_cooldowns::SavedConsumableCooldown;
@@ -94,9 +116,11 @@ pub use economy_check::{
     ChangeKind, EconomyChange, EconomyDay, EconomyTotals, JumpRule, ReasonJump, check_economy_day,
     insert_economy_changes,
 };
+pub use earn::{Earned, earn_active_time, earn_event, earn_milestones};
 pub use entitlements::{
-    AccountConsumable, AccountEntitlement, Purchase, Wallet, account_consumables,
-    account_entitlements, buy_consumable, buy_entitlement, give_marks, use_consumable, wallet,
+    AccountConsumable, AccountEntitlement, OfferHeld, Purchase, Wallet, account_consumables,
+    account_entitlements, buy_consumable, buy_entitlement, buy_offer, give_marks, use_consumable,
+    wallet,
 };
 pub use entity::{MAX_ENTITY_NUMBER, next_entity_number};
 pub use error::DbError;
@@ -179,8 +203,9 @@ pub use trading_post::{
     CharacterOrders, Completed, Delivery, DeliveryNotice, MAX_COUNTED_MATCHES, NewOrder, Order,
     OrderEnd, OrderItem, OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus,
     TakenDelivery, TradeSide, cancel_order, character_orders, claim_shop_purchase, complete_order,
-    expire_orders, orders_by_id, owe_deliveries, post_order, record_trade, release_shop_purchase,
-    return_deliveries, search_orders, take_deliveries, tax_of,
+    count_open_orders, expire_orders, orders_by_id, owe_deliveries, peek_deliveries, post_order,
+    record_trade, release_shop_purchase, return_deliveries, search_orders, settle_deliveries,
+    take_deliveries, tax_of,
 };
 pub use travel::{
     PLOT_ID_LEN, SavedCamp, SavedHome, SavedHomeRecord, SavedHousingItem, SavedTravel,

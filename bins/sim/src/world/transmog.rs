@@ -482,11 +482,17 @@ impl SimWorld {
         })
     }
 
-    /// Whether the account of player `entity` collected `skin`.
+    /// Whether the account of player `entity` collected `skin`, or every account has it (a
+    /// granted entitlement skin, T075), or it bought it (Undying earn store).
     fn has_skin(&self, entity: Entity, skin: u32) -> bool {
-        self.world
-            .get::<Wardrobe>(entity)
-            .is_some_and(|wardrobe| wardrobe.collected.contains(&skin))
+        let player = self.world.get::<Player>(entity);
+        self.content
+            .skins
+            .is_owned(skin, |held| player.is_some_and(|player| player.holds(held)))
+            || self
+                .world
+                .get::<Wardrobe>(entity)
+                .is_some_and(|wardrobe| wardrobe.collected.contains(&skin))
     }
 
     /// Gives player `entity` the look `look` on slot `slot`.
@@ -629,10 +635,13 @@ impl SimWorld {
                 if *new == NO_DYE || *new == old {
                     continue;
                 }
-                if !content.dyes.is_free_color(*new) {
+                if !content.dyes.may_use(*new, |held| player.holds(held)) {
                     return Err(TransmogRefusal::StoreColor);
                 }
-                *need.entry(*new).or_default() += 1;
+                // A free store color (T075) takes no dye item.
+                if content.dyes.takes_dye_item(*new) {
+                    *need.entry(*new).or_default() += 1;
+                }
             }
             let look = if skinned {
                 ItemLook {
@@ -898,6 +907,66 @@ mod tests {
                 },
             );
             assert_eq!(sword_look(&world).appearance, 0);
+        }
+
+        #[test]
+        fn a_granted_skin_shows_without_being_collected_and_a_free_store_color_takes_no_dye() {
+            const STORE_COLOR: u8 = 9;
+            let mut world = world();
+            {
+                let content = Arc::make_mut(&mut world.content);
+                let mut skins = SkinCatalog::build(SkinSource {
+                    items: vec![SkinItemRow {
+                        item_id: SWORD.to_owned(),
+                        classes: parts(Some(SWORD_CLASS)),
+                        armor_appearance: None,
+                        armor_appearance_female: None,
+                        weapon_appearance: None,
+                    }],
+                    granted_items: vec![SWORD.to_owned()],
+                    ..SkinSource::default()
+                });
+                skins.grant_all();
+                content.skins = skins;
+                content.dyes = DyeCatalog::build(
+                    [(DYE_COLOR, false), (STORE_COLOR, true)],
+                    [(FLINT.to_owned(), DYE_COLOR)],
+                );
+                content.dyes.free_store_colors();
+            }
+            let skin = world.content.skins.skin_of(SWORD).expect("skin");
+            world.transmog_arrived(1, false);
+            let jobs = world.take_skin_jobs(NOW);
+            world.skins_collected(
+                &jobs[0],
+                Ok(AccountSkins {
+                    account: ACCOUNT,
+                    skins: Vec::new(),
+                }),
+            );
+            world.transmog_call(
+                &connection(1),
+                TransmogClientMsg::EnableItemSkin {
+                    header: header(),
+                    slot: slot::MAIN_HAND_OPTION_1,
+                    skin,
+                },
+            );
+            assert_eq!(sword_look(&world).appearance, skin, "granted, not collected");
+            world.transmog_call(
+                &connection(1),
+                TransmogClientMsg::PaperdollDye {
+                    header: header(),
+                    entries: vec![DyeEntry {
+                        slot: slot::MAIN_HAND_OPTION_1,
+                        dye: [STORE_COLOR, 0, 0, 0],
+                        skin: None,
+                    }],
+                    extra: 0,
+                    bag_slots: Vec::new(),
+                },
+            );
+            assert_eq!(sword_look(&world).skin_dye, [STORE_COLOR, 0, 0, 0]);
         }
 
         #[test]

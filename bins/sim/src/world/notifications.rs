@@ -6,10 +6,22 @@
 //! reports it showed itself (3239 `NotificationSent`, 67 of 67 answered in 18 to 90 ms). The
 //! counts save with the progression (world migration 0022).
 
+use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
-use nw_messages::{NotificationCount, ServerMessage, SyncNotificationsMsg};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::{NotificationCount, SendNotificationMsg, ServerMessage, SyncNotificationsMsg};
 
 use super::{Player, SimWorld, send_now};
+
+/// The camp tutorial pop-up at a built camp (`javelindata_notifications` `Place_Camp`:
+/// `MaxDisplayCount` 1, `TrackDisplayCount` 1). Retail sent it at the build with count 1
+/// (`12a_msq_12_camptutorial` 292.868 s, `Playthrough_Part_01` 3328.094 s) and not at the
+/// later builds of `Playthrough_Part_05` and `_18`.
+pub(super) const PLACE_CAMP: &str = "Place_Camp";
+pub(super) const PLACE_CAMP_MAX_SHOWN: u32 = 1;
+/// The pop-up at a dropped item (`New_Items_Dropped`, no `MaxDisplayCount`). Retail
+/// `drop_equipped_item`: 51 ms after the 826, count 1 to 2.
+pub(super) const NEW_ITEMS_DROPPED: &str = "New_Items_Dropped";
 
 /// How many times each notification was shown to a player, in the order it first was.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,6 +59,14 @@ impl ShownNotifications {
         self.counts.clone()
     }
 
+    /// How many times `notification` was shown.
+    pub(super) fn count(&self, notification: u32) -> u32 {
+        self.counts
+            .iter()
+            .find(|count| count.notification == notification)
+            .map_or(0, |count| count.count)
+    }
+
     /// The counts as a save and a handoff carry them, ascending by notification.
     pub(super) fn carried(&self) -> Vec<(u32, u32)> {
         let mut carried: Vec<(u32, u32)> = self
@@ -68,6 +88,28 @@ impl ShownNotifications {
 }
 
 impl SimWorld {
+    /// Shows notification `id` to player `entity` (3233) with the whole map, its count one
+    /// higher (3236), unless it was shown `max_shown` times already.
+    pub(super) fn send_notification(&mut self, entity: Entity, id: &str, max_shown: Option<u32>) {
+        let notification = lowercase_crc32(id);
+        let Some((connection, messages)) =
+            self.world.get_mut::<Player>(entity).and_then(|mut player| {
+                if max_shown.is_some_and(|max| player.notifications.count(notification) >= max) {
+                    return None;
+                }
+                let shown = ServerMessage::SendNotification(SendNotificationMsg::to(
+                    player.number,
+                    notification,
+                ));
+                let sync = player.notification_sync(notification);
+                Some((player.connection.clone(), [shown, sync]))
+            })
+        else {
+            return;
+        };
+        send_now(&mut self.combat_messages, &connection, &messages);
+    }
+
     /// The client of `connection` showed `notification` itself (3239): one more showing, and the
     /// whole map back (3236).
     pub fn notification_sent(&mut self, connection: &ConnectionRef, notification: u32) {
@@ -135,5 +177,47 @@ mod tests {
             ShownNotifications::default().login_sync(1).is_none(),
             "a new character gets no map"
         );
+    }
+
+    mod sends {
+        use super::super::{NEW_ITEMS_DROPPED, PLACE_CAMP, PLACE_CAMP_MAX_SHOWN};
+        use super::*;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+
+        const PLAYER: u64 = 7;
+        /// The retail CRCs of the two (3233 bodies of `12a_msq_12_camptutorial` and
+        /// `drop_equipped_item`).
+        const RETAIL_PLACE_CAMP: u32 = 0x0b21_32dc;
+        const RETAIL_NEW_ITEMS_DROPPED: u32 = 0xf586_b35b;
+
+        fn count(world: &SimWorld, entity: Entity, notification: u32) -> u32 {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .notifications
+                .count(notification)
+        }
+
+        #[test]
+        fn place_camp_goes_once_and_a_drop_every_time() {
+            assert_eq!(lowercase_crc32(PLACE_CAMP), RETAIL_PLACE_CAMP);
+            assert_eq!(lowercase_crc32(NEW_ITEMS_DROPPED), RETAIL_NEW_ITEMS_DROPPED);
+            let mut world = world_with_spawns(Vec::new());
+            world
+                .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+                .expect("admit");
+            let entity = world.player_by_number(PLAYER).expect("player");
+            for _ in 0..2 {
+                world.send_notification(entity, PLACE_CAMP, Some(PLACE_CAMP_MAX_SHOWN));
+                world.send_notification(entity, NEW_ITEMS_DROPPED, None);
+            }
+            assert_eq!(
+                count(&world, entity, RETAIL_PLACE_CAMP),
+                1,
+                "Playthrough_Part_05: not again"
+            );
+            assert_eq!(count(&world, entity, RETAIL_NEW_ITEMS_DROPPED), 2);
+        }
     }
 }

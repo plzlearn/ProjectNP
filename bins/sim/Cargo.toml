@@ -28,6 +28,7 @@ nw-reflect.workspace = true
 nw-sim-core.workspace = true
 nw-social.workspace = true
 nw-world.workspace = true
+rayon.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,11 +38,16 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 tracing.workspace = true
 uuid.workspace = true
 
+# Undying (tail1): thread placement and ids for the tail trace, without unsafe code.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["process", "thread"] }
+
 [dev-dependencies]
 hex.workspace = true
 nw-ai = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
 nw-bus = { workspace = true, features = ["test-util"] }
+nw-capture.workspace = true
 nw-carrier.workspace = true
 nw-content = { workspace = true, features = ["test-util"] }
 nw-db = { workspace = true, features = ["test-util"] }

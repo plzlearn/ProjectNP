@@ -25,7 +25,7 @@ use nw_protocol::game_api::{
     ListWorldsReply, LoginInfoList, LoginInfoReply, NO_TRANSFER_REGION, NameRecord,
     PUBLIC_STATUS_OPEN, PublicApi, QUEUE_LOGIN_PATH, STEAM_AUTH_PATH, SteamAuthReply,
     VALIDATOR_SEGMENT, ValidateCharacterRequest, WORLD_SET_LIVE, WORLD_STATUS_ACTIVE,
-    WORLD_TYPE_OPEN_WORLD, WORLD_VERSION, WORLDS_PATH, WorldModel,
+    WORLD_TYPE_OPEN_WORLD, WORLD_VERSION, WORLDS_PATH, WorldMetrics, WorldModel,
 };
 use nw_protocol::{LoginQueueReply, parse_login_queue_request};
 use serde::Deserialize;
@@ -34,13 +34,19 @@ use uuid::Uuid;
 use crate::config::{EdgeConfig, QUEUE_LIMIT_WINDOW_SECONDS, WorldConfig};
 use crate::error::{ApiError, parse_json};
 use crate::keys::{is_game_session_key, new_random_token};
+use crate::layer_counts::{
+    PLAYERS_PLACEHOLDER, players_and_capacity, population_word, row_name,
+};
 use crate::look;
 use crate::names::check_character_name;
-use crate::queue::{QueueAction, QueueSettings, QueueStore, QueueTime, queue_reply};
+use crate::queue::{
+    QueueAction, QueueSettings, QueueStatus, QueueStore, QueueTime, WorldListStatus,
+    entry_address, queue_reply_to,
+};
 use crate::secrets::SigningKey;
 use crate::store::{CharacterStore, GameSessionStore, RateLimiter};
-use crate::time::http_date;
-use nw_common::time::unix_seconds;
+use crate::time::{MILLIS_PER_SECOND, http_date};
+use nw_common::time::{unix_ms, unix_seconds};
 
 /// Path part in front of the game session key: `/s/<session>`.
 pub const SESSION_PREFIX: &str = "/s";
@@ -66,7 +72,7 @@ pub(crate) const CLUSTER_ID: &str = "iad";
 pub const API_REGION: &str = "us-east-1";
 /// Value of the three `/steam` credentials; the client signs requests with them and the server
 /// ignores the signatures (JSON note section 7).
-pub(crate) const AUTH_STACK_CREDENTIAL: &str = "blighted";
+pub(crate) const AUTH_STACK_CREDENTIAL: &str = "undying";
 /// Text shown in logs in place of a game session key.
 const SESSION_MASK: &str = "<session>";
 const PATH_SEPARATOR: char = '/';
@@ -92,6 +98,45 @@ pub struct GameState<G, C, R, Q> {
     pub queue: Q,
     /// Entry ticket signing key.
     pub signing_key: SigningKey,
+    /// Undying (world list layers): the world rows, kept a short time.
+    pub world_list: WorldListCache,
+}
+
+/// Undying (world list layers): how long `edge-http` keeps the world rows. Every client on the
+/// menu polls the list and the rows are the same for every account, so one Valkey read serves
+/// them all for this long.
+pub const WORLD_LIST_CACHE: Duration = Duration::from_secs(2);
+
+/// Undying (world list layers): the last world rows and when they were read. A time to live of
+/// zero (the default) keeps nothing.
+#[derive(Clone, Default)]
+pub struct WorldListCache {
+    ttl: Duration,
+    kept: Arc<Mutex<Option<(Instant, Vec<WorldModel>)>>>,
+}
+
+impl WorldListCache {
+    /// A cache that keeps the rows for `ttl`.
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            kept: Arc::default(),
+        }
+    }
+
+    fn get(&self, now: Instant) -> Option<Vec<WorldModel>> {
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < self.ttl)
+            .map(|(_, models)| models.clone())
+    }
+
+    fn put(&self, now: Instant, models: &[WorldModel]) {
+        if !self.ttl.is_zero() {
+            *self.kept.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((now, models.to_vec()));
+        }
+    }
 }
 
 /// The session parameter of a session route; the other path parameters are ignored here.
@@ -320,22 +365,50 @@ fn to_json_integer(value: u32) -> i64 {
     i64::from(value)
 }
 
-/// The world model of `world`; `is_full` when `world-director` reports no free player slot
-/// (its players are at its capacity, or no report came: the queue then admits nobody either).
-fn world_model(world: &WorldConfig, is_full: bool) -> WorldModel {
+/// The world model of one row of `world` (`layer`: its layer row, `None`: the one row of the
+/// world); `is_full` when `world-director` reports no free player slot (its players are at its
+/// capacity, or no report came: the queue then admits nobody either). The Queue column is the
+/// world's one login queue on every row; the Population column is the row's layer (every layer
+/// for the one row) against its soft capacity.
+fn world_model(
+    world: &WorldConfig,
+    row_id: Uuid,
+    layer: Option<u16>,
+    status: &WorldListStatus,
+) -> WorldModel {
+    let (players, capacity) = players_and_capacity(&status.layers, layer);
+    let name = match layer {
+        Some(layer) => row_name(&world.layer_row_name, layer, players),
+        None if world.list_name.is_empty() => world.name.clone(),
+        None => world.list_name.replace(PLAYERS_PLACEHOLDER, &players.to_string()),
+    };
+    let waiting = i64::try_from(status.waiting).unwrap_or(i64::MAX);
+    let refresh = i64::try_from(world.refresh_interval_seconds).unwrap_or(i64::MAX);
     WorldModel {
-        is_full,
+        is_full: status.free_slots == 0,
         max_account_characters: to_json_integer(world.max_characters_per_account),
         max_connection_count: to_json_integer(world.capacity),
-        public_name: world.name.clone(),
+        public_name: name.clone(),
         public_status_code: PUBLIC_STATUS_OPEN,
         transfer_to_region: NO_TRANSFER_REGION.to_owned(),
-        world_id: world.id.to_string(),
-        world_name: world.name.clone(),
+        world_id: row_id.to_string(),
+        world_name: name,
         world_set: WORLD_SET_LIVE.to_owned(),
         world_status: WORLD_STATUS_ACTIVE.to_owned(),
         world_type: WORLD_TYPE_OPEN_WORLD.to_owned(),
         world_version: WORLD_VERSION.to_owned(),
+        world_metrics: Some(WorldMetrics {
+            queue_size: waiting,
+            // The same estimate as a waiting queue reply: one refresh interval per place.
+            queue_wait_time_sec: waiting.saturating_mul(refresh),
+            world_population_status: population_word(
+                players,
+                capacity,
+                world.population_medium_percent,
+                world.population_high_percent,
+            )
+            .to_owned(),
+        }),
     }
 }
 
@@ -348,14 +421,26 @@ fn channel_character_slots(config: &EdgeConfig) -> i64 {
         .sum()
 }
 
+/// The rows of every world: one Valkey read per world, kept for [`WORLD_LIST_CACHE`].
 async fn world_models<G, C, R, Q: QueueStore>(
     state: &GameState<G, C, R, Q>,
 ) -> Result<Vec<WorldModel>, ApiError> {
-    let mut models = Vec::with_capacity(state.config.worlds.len());
-    for world in &state.config.worlds {
-        let is_full = state.queue.free_slots(world.id).await? == 0;
-        models.push(world_model(world, is_full));
+    let now = Instant::now();
+    if let Some(models) = state.world_list.get(now) {
+        return Ok(models);
     }
+    let mut models = Vec::new();
+    for world in &state.config.worlds {
+        let stale_after_ms = QueueSettings::for_world(world).stale_after_ms;
+        let status = state
+            .queue
+            .world_list_status(world.id, stale_after_ms, unix_ms())
+            .await?;
+        for (row_id, layer) in world.rows() {
+            models.push(world_model(world, row_id, layer, &status));
+        }
+    }
+    state.world_list.put(now, &models);
     Ok(models)
 }
 
@@ -398,9 +483,14 @@ where
     let mut characters = Vec::new();
     let mut name_reservations = Vec::new();
     for world in &state.config.worlds {
+        let rows = world.rows();
         for character in state.characters.characters(world.id, account).await? {
+            // Undying (world list layers): one name, and the character on every row of its
+            // world, so each layer row shows it; it stays stored once, under the world id.
             name_reservations.push(name_record(&character));
-            characters.push(character_summary(world.id, &character));
+            for (row_id, _) in &rows {
+                characters.push(character_summary(*row_id, &character));
+            }
         }
     }
     Ok(Json(LoginInfoReply {
@@ -424,15 +514,37 @@ async fn list_worlds<G, C, R, Q: QueueStore>(
     }))
 }
 
-/// The configured world of a path's world id.
+/// The configured world of a path's world id, and the layer of its row (Undying, world list
+/// layers: a layer row's id names its world).
 fn configured_world<'a>(
     config: &'a EdgeConfig,
     world_id: &str,
-) -> Result<&'a WorldConfig, ApiError> {
+) -> Result<(&'a WorldConfig, Option<u16>), ApiError> {
     Uuid::parse_str(world_id)
         .ok()
-        .and_then(|id| config.world(id))
+        .and_then(|id| config.world_row(id))
         .ok_or(ApiError::UnknownWorld)
+}
+
+/// Undying (world list layers): keeps `layer`, the row a login came through, for the director
+/// and the ticket's gateway. A failed write only loses the pick: the join is placed as usual.
+async fn note_pick<G, C, R, Q: QueueStore>(
+    state: &GameState<G, C, R, Q>,
+    world: &WorldConfig,
+    character: Uuid,
+    layer: Option<u16>,
+) {
+    let Some(layer) = layer else {
+        return;
+    };
+    let ttl_ms = world.layer_pick_seconds.saturating_mul(MILLIS_PER_SECOND);
+    if let Err(error) = state
+        .queue
+        .note_layer_pick(world.id, character, layer, ttl_ms)
+        .await
+    {
+        tracing::warn!(%error, %character, layer, "layer pick not kept");
+    }
 }
 
 async fn create_character<G, C, R, Q>(
@@ -443,8 +555,9 @@ async fn create_character<G, C, R, Q>(
 ) -> Result<Json<CreateCharacterReply>, ApiError>
 where
     C: CharacterStore,
+    Q: QueueStore,
 {
-    let world = configured_world(&state.config, &path.world_id)?;
+    let (world, layer) = configured_world(&state.config, &path.world_id)?;
     let body: CreateCharacterRequestBody = parse_json(&body)?;
     let mut request = body.create_character_request.ok_or(ApiError::BadRequest)?;
     let name = request.name.clone().ok_or(ApiError::BadRequest)?;
@@ -464,8 +577,12 @@ where
         appearance,
     };
     let character = state.characters.create(world.id, &new).await?;
+    // Undying (world list layers): the client queues a new character with no world id, so its
+    // row is kept here; the reply names the row it was made on.
+    note_pick(&state, world, character.id, layer).await;
+    let row_id = Uuid::parse_str(&path.world_id).map_err(|_| ApiError::UnknownWorld)?;
     Ok(Json(CreateCharacterReply {
-        character: character_summary(world.id, &character),
+        character: character_summary(row_id, &character),
     }))
 }
 
@@ -502,7 +619,7 @@ async fn validate_character<G, C, R, Q>(
 where
     C: CharacterStore,
 {
-    configured_world(&state.config, &path.world_id)?;
+    let _ = configured_world(&state.config, &path.world_id)?;
     let request: ValidateCharacterRequest = parse_json(&body)?;
     let name = request
         .validate_character_body
@@ -565,12 +682,33 @@ async fn queue_step<G, C, R, Q: QueueStore>(
         )
         .await?
         .ok_or(ApiError::UnknownTicket)?;
-    Ok(Json(queue_reply(
+    let rep_address = match &status {
+        QueueStatus::Admitted(record) => ticket_address(state, world, record.character_id).await,
+        QueueStatus::Waiting { .. } => world.rep_address.clone(),
+    };
+    Ok(Json(queue_reply_to(
         &status,
         world,
+        &rep_address,
         &state.signing_key,
         unix_seconds(),
     )))
+}
+
+/// Undying (gateway per box): the gateway address of an admitted ticket of `character`
+/// ([`entry_address`]); the world's `rep_address` when the list cannot be read.
+async fn ticket_address<G, C, R, Q: QueueStore>(
+    state: &GameState<G, C, R, Q>,
+    world: &WorldConfig,
+    character: Uuid,
+) -> String {
+    match state.queue.entry_gateways(world.id, character).await {
+        Ok((gateways, last)) => entry_address(world, &gateways, last),
+        Err(error) => {
+            tracing::warn!(%error, "no gateway list; the world's rep_address");
+            world.rep_address.clone()
+        }
+    }
 }
 
 /// Whether `character_id` is a character of `account` in `world`.
@@ -621,11 +759,12 @@ where
         .ok_or(ApiError::UnknownCharacter)?;
     let world = match request.world_id.as_deref().filter(|id| !id.is_empty()) {
         Some(world_id) => {
-            let world = configured_world(&state.config, world_id)?;
+            let (world, layer) = configured_world(&state.config, world_id)?;
             limit_queue(&state, world, account).await?;
             if !owns_character(&state, world, account, character_id).await? {
                 return Err(ApiError::UnknownCharacter);
             }
+            note_pick(&state, world, character_id, layer).await;
             world
         }
         None => {
@@ -830,6 +969,7 @@ pub(crate) mod tests {
             limits: MemoryRateLimiter::default(),
             queue: MemoryQueue::default(),
             signing_key: SigningKey::from_hex(KEY_HEX).expect("key"),
+            world_list: WorldListCache::default(),
         };
         // The director reports free player slots for every world.
         for world in &world_ids {
@@ -1484,6 +1624,53 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Undying (gateway per box): with the director's gateway list, an admitted ticket names
+    /// the gateway on the machine of the character's last layer; a new character gets the least
+    /// loaded one with room.
+    #[tokio::test]
+    async fn an_admitted_join_names_the_gateway_of_its_layer() {
+        let fixture = fixture().await;
+        let world = fixture.state.config.worlds[0].id;
+        let character = character_of(&fixture.state, fixture.account, NAME).await;
+        let gateway =
+            |id: &str, address: &str, players: u32, layer: u16| crate::gateways::GatewayEntry {
+                id: id.to_owned(),
+                address: address.to_owned(),
+                players,
+                max_players: 2000,
+                layers: vec![layer],
+                room: 30,
+            };
+        let listed = [
+            gateway("gw-w1", "203.0.113.1:33435", 10, 1),
+            gateway("gw-w2", "203.0.113.2:33435", 400, 2),
+        ];
+        fixture
+            .state
+            .queue
+            .set_gateways(world, &listed, 60_000)
+            .await
+            .expect("list");
+        let app = game_router(fixture.state.clone());
+        let address = |body: &Bytes| reply(body).token.expect("token").rep_address;
+        let (status, body) = post(
+            &app,
+            &queue_path(&fixture.session, None),
+            &queue_body(world, character),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(address(&body).as_deref(), Some("203.0.113.1:33435"));
+        fixture.state.queue.note_last_layer(world, character, 2);
+        let (_, body) = post(
+            &app,
+            &queue_path(&fixture.session, None),
+            &queue_body(world, character),
+        )
+        .await;
+        assert_eq!(address(&body).as_deref(), Some("203.0.113.2:33435"));
+    }
+
     #[tokio::test]
     async fn each_world_admits_to_its_own_rep_gateway() {
         let fixture = fixture_with(valid_two_worlds()).await;
@@ -1621,6 +1808,300 @@ pub(crate) mod tests {
         assert_eq!(
             (status, error_code(&body).as_str()),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        );
+    }
+
+    /// Undying (world list layers): rows of three layers.
+    const LAYER_ROWS: u16 = 3;
+
+    async fn layered_fixture() -> Fixture {
+        let mut config = valid();
+        config.worlds[0].layer_rows = LAYER_ROWS;
+        fixture_with(config).await
+    }
+
+    fn layer_count(layer: u16, players: u32, soft: u32) -> crate::layer_counts::LayerCount {
+        crate::layer_counts::LayerCount {
+            layer,
+            players,
+            soft,
+            hard: soft * 2,
+            draining: false,
+        }
+    }
+
+    async fn worlds_of(app: &Router, session: &str) -> Vec<WorldModel> {
+        let path = game_path(session, &format!("{GATEWAY_STAGE}{LIST_WORLDS_PATH}"));
+        let (status, body) = call(app, "POST", &path).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<ListWorldsReply>(&body)
+            .expect("worlds")
+            .list_worlds_response_body
+            .worlds
+    }
+
+    #[tokio::test]
+    async fn the_world_list_shows_one_row_per_layer_with_its_population_and_the_queue() {
+        let fixture = layered_fixture().await;
+        let world = &fixture.state.config.worlds[0];
+        fixture
+            .state
+            .queue
+            .set_layer_counts(
+                world.id,
+                &[
+                    layer_count(1, 250, 300),
+                    layer_count(2, 200, 450),
+                    layer_count(3, 10, 150),
+                ],
+                FIXTURE_SLOTS_TTL_MS,
+            )
+            .await
+            .expect("counts");
+        let app = game_router(fixture.state.clone());
+        let rows = worlds_of(&app, &fixture.session).await;
+        let names: Vec<&str> = rows.iter().map(|row| row.public_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Undying Layer 1", "Undying Layer 2", "Undying Layer 3"]
+        );
+        assert_eq!(rows[0].world_id, world.id.to_string(), "layer 1 keeps the id");
+        for (row, (id, _)) in rows.iter().zip(world.rows()) {
+            assert_eq!(row.world_id, id.to_string());
+            assert_eq!(row.world_name, row.public_name);
+            assert_eq!(row.world_set, WORLD_SET_LIVE, "one world set");
+        }
+        let words: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.world_metrics
+                    .as_ref()
+                    .expect("metrics")
+                    .world_population_status
+                    .clone()
+            })
+            .collect();
+        assert_eq!(words, ["high", "medium", "low"]);
+        assert!(
+            rows.iter()
+                .all(|row| row.world_metrics.as_ref().expect("metrics").queue_size == 0)
+        );
+
+        // The queue: one world, so every row shows its waiting entries.
+        let mut config = valid();
+        config.worlds[0].layer_rows = LAYER_ROWS;
+        config.worlds[0].capacity = ONE_SLOT;
+        let fixture = fixture_with(config).await;
+        let world = fixture.state.config.worlds[0].clone();
+        let app = game_router(fixture.state.clone());
+        for name in [NAME, SECOND_NAME] {
+            let (session, account) = new_session(&fixture.state).await;
+            let character = character_in(&fixture.state, world.id, account, name).await;
+            let (status, _) = post(
+                &app,
+                &queue_path(&session, None),
+                &queue_body(world.id, character),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let rows = worlds_of(&app, &fixture.session).await;
+        for row in &rows {
+            let metrics = row.world_metrics.as_ref().expect("metrics");
+            assert_eq!(metrics.queue_size, 1, "one admitted, one waiting");
+            assert_eq!(
+                metrics.queue_wait_time_sec,
+                i64::try_from(world.refresh_interval_seconds).expect("small")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_layer_rows_the_world_keeps_one_row_with_the_population_of_all_layers() {
+        let fixture = fixture().await;
+        let world = &fixture.state.config.worlds[0];
+        fixture
+            .state
+            .queue
+            .set_layer_counts(
+                world.id,
+                &[layer_count(1, 100, 300), layer_count(2, 300, 450)],
+                FIXTURE_SLOTS_TTL_MS,
+            )
+            .await
+            .expect("counts");
+        let app = game_router(fixture.state.clone());
+        let rows = worlds_of(&app, &fixture.session).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].public_name, world.name);
+        assert_eq!(rows[0].world_id, world.id.to_string());
+        // 400 of 750 is 53 %: MED.
+        assert_eq!(
+            rows[0]
+                .world_metrics
+                .as_ref()
+                .expect("metrics")
+                .world_population_status,
+            "medium"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_one_row_can_carry_the_players_online_in_its_name() {
+        let mut config = valid();
+        config.worlds[0].list_name = "Undying - {players} online".to_owned();
+        let fixture = fixture_with(config).await;
+        let world = &fixture.state.config.worlds[0];
+        fixture
+            .state
+            .queue
+            .set_layer_counts(
+                world.id,
+                &[layer_count(1, 30, 300), layer_count(2, 7, 300)],
+                FIXTURE_SLOTS_TTL_MS,
+            )
+            .await
+            .expect("counts");
+        let rows = worlds_of(&game_router(fixture.state.clone()), &fixture.session).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].public_name, "Undying - 37 online");
+        assert_eq!(rows[0].world_id, world.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn every_layer_row_lists_the_same_characters_and_names_are_listed_once() {
+        let fixture = layered_fixture().await;
+        let world = fixture.state.config.worlds[0].clone();
+        let first = character_of(&fixture.state, fixture.account, NAME).await;
+        let second = character_of(&fixture.state, fixture.account, SECOND_NAME).await;
+        let app = game_router(fixture.state.clone());
+        let path = game_path(
+            &fixture.session,
+            &format!("{GATEWAY_STAGE}{GET_LOGIN_INFO_PATH}"),
+        );
+        let (status, body) = call(&app, "GET", &path).await;
+        assert_eq!(status, StatusCode::OK);
+        let list = serde_json::from_slice::<LoginInfoReply>(&body)
+            .expect("login info")
+            .login_info_list;
+        assert_eq!(list.worlds.len(), usize::from(LAYER_ROWS));
+        assert_eq!(list.name_reservations.len(), 2, "one name per character");
+        assert_eq!(
+            list.max_channel_characters,
+            i64::from(world.max_characters_per_account),
+            "the slots are unchanged"
+        );
+        for (row, _) in world.rows() {
+            let mut on_row: Vec<String> = list
+                .characters
+                .iter()
+                .filter(|summary| summary.world_id == row.to_string())
+                .map(|summary| summary.character_id.clone())
+                .collect();
+            on_row.sort();
+            let mut expected = vec![first.to_string(), second.to_string()];
+            expected.sort();
+            assert_eq!(on_row, expected, "row {row}");
+        }
+        assert_eq!(list.characters.len(), 2 * usize::from(LAYER_ROWS));
+    }
+
+    #[tokio::test]
+    async fn a_layer_row_maps_back_to_its_world_and_keeps_its_layer_as_a_pick() {
+        let fixture = layered_fixture().await;
+        let world = fixture.state.config.worlds[0].clone();
+        let rows = world.rows();
+        let (third_row, _) = rows[2];
+        let app = game_router(fixture.state.clone());
+
+        // A character made on the layer 3 row is stored under the world id.
+        let create = character_path(&fixture.session, &third_row.to_string(), CHARACTERS_SEGMENT);
+        let (status, body) = post(&app, &create, &create_body(NAME)).await;
+        assert_eq!(status, StatusCode::OK);
+        let created = serde_json::from_slice::<CreateCharacterReply>(&body)
+            .expect("created")
+            .character;
+        assert_eq!(created.world_id, third_row.to_string());
+        let character = Uuid::parse_str(&created.character_id).expect("id");
+        let stored = fixture
+            .state
+            .characters
+            .characters(world.id, fixture.account)
+            .await
+            .expect("characters");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, character);
+        let picked = |state: &TestState| {
+            let queue = state.queue.clone();
+            let world = world.id;
+            async move {
+                queue
+                    .entry_gateways(world, character)
+                    .await
+                    .expect("read")
+                    .1
+            }
+        };
+        assert_eq!(picked(&fixture.state).await, Some(3));
+
+        // The character limit is the world's, on every row.
+        let (second_row, _) = rows[1];
+        let create = character_path(&fixture.session, &second_row.to_string(), CHARACTERS_SEGMENT);
+        let (status, _) = post(&app, &create, &create_body(SECOND_NAME)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = post(&app, &create, &create_body(THIRD_NAME)).await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::CONFLICT, "character_limit")
+        );
+
+        // A join through the layer 2 row is a join of the world, with the pick 2.
+        let (status, body) = post(
+            &app,
+            &queue_path(&fixture.session, None),
+            &queue_body(second_row, character),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let token = reply(&body).token.expect("token");
+        assert_eq!(token.world_id, Some(world.id.to_string()));
+        assert!(
+            token
+                .ticket_id
+                .expect("ticket")
+                .starts_with(&world.id.simple().to_string())
+        );
+        assert_eq!(picked(&fixture.state).await, Some(2));
+
+        // An unknown row is refused.
+        let (status, body) = post(
+            &app,
+            &queue_path(&fixture.session, None),
+            &queue_body(Uuid::new_v4(), character),
+        )
+        .await;
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (StatusCode::NOT_FOUND, "unknown_world")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_world_rows_are_kept_for_the_cache_time() {
+        let mut fixture = fixture().await;
+        fixture.state.world_list = WorldListCache::new(Duration::from_secs(3_600));
+        let world = fixture.state.config.worlds[0].id;
+        let app = game_router(fixture.state.clone());
+        assert!(!worlds_of(&app, &fixture.session).await[0].is_full);
+        fixture
+            .state
+            .queue
+            .set_free_slots(world, 0, FIXTURE_SLOTS_TTL_MS)
+            .await
+            .expect("no slot");
+        assert!(
+            !worlds_of(&app, &fixture.session).await[0].is_full,
+            "the kept rows"
         );
     }
 }

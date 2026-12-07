@@ -68,6 +68,30 @@ const MS_PER_S: f64 = 1000.0;
 fn ms_of(seconds: f64) -> u64 {
     (seconds * MS_PER_S).round() as u64
 }
+/// Undying (T390): when the last damage clip of the entries `action` plays for a mob with the
+/// tags `has_tag` is over, seconds from its start (a clip without an end: its start); `None`
+/// without one. A `CompletionFragmentOffset` tells the tree that the action is done so that it
+/// may queue the next; Mannequin plays a queued fragment after the playing one, so its damage
+/// still lands, while the sim plays the next task at once and ends the attack. Observed: the
+/// black wolf's (`wolf_black`) `Attack_Bite` sequence sets `ChainAttack` and plays
+/// `Bite_Combo_CAGE_Task`, 1.37 s with its bite `atk1` at 0.5 to 0.6 s and a `ChainAttack`
+/// offset of 1.2 s: done at 0.17 s, it was cut 200 ms after its start in 29 of 29 starts and
+/// never bit (passive run 2026-12-03, build 0016), while viewers saw its start.
+fn last_damage_s(
+    action: &CageAction,
+    has_tag: &impl Fn(NameId) -> bool,
+    kind: NameId,
+) -> Option<f32> {
+    action
+        .variant(has_tag)
+        .into_iter()
+        .chain(action.weapon_variant(has_tag))
+        .flat_map(|variant| &variant.windows)
+        .filter(|window| window.kind == kind)
+        .map(|window| window.end_s.unwrap_or(window.start_s))
+        .reduce(f32::max)
+}
+
 /// How long a task the tree waits for plays when the length of its entry is Unknown, seconds.
 /// Design choice (no source has these lengths: build 25810808 leaves about 80 such tasks, for
 /// example the Anubian brute's `Alert_Turn` and the naga's `Combat_Turn`): the middle of the
@@ -254,7 +278,12 @@ pub struct Runtime {
     selected_pos: Option<KeyId>,
     /// `CAGE_<task>` keys by task, sorted by task.
     task_keys: Vec<(NameId, KeyId)>,
+    /// Undying (T390): the clip type of a damage clip (`CAGE-Damage`).
+    damage_clip: Option<NameId>,
 }
+
+/// Undying (T390): the clip type of a damage clip.
+const DAMAGE_CLIP: &str = "CAGE-Damage";
 
 impl Runtime {
     /// The runtime of `data`.
@@ -291,12 +320,14 @@ impl Runtime {
             .collect();
         task_keys.sort_unstable();
         let selected_pos = data.key(EngineKey::SelectedPos.name());
+        let damage_clip = name_ids.get(DAMAGE_CLIP).copied();
         Self {
             data,
             name_ids,
             sources,
             selected_pos,
             task_keys,
+            damage_clip,
         }
     }
 
@@ -1862,6 +1893,20 @@ impl<'a, W: World> Ctx<'a, '_, W> {
                 let done_at = cage_action
                     .done_after_s(&has_tag, self.facing_rad(cage_action.facing))
                     .or(unknown.then_some(UNKNOWN_LENGTH_S))
+                    // Undying (T390): not before its damage clips are over
+                    // ([`last_damage_s`]), and not after its fragment's end.
+                    .map(|seconds| {
+                        let length = cage_action.variant(&has_tag).and_then(|variant| {
+                            variant
+                                .length
+                                .seconds_at(self.facing_rad(cage_action.facing))
+                        });
+                        self.rt
+                            .damage_clip
+                            .and_then(|kind| last_damage_s(cage_action, &has_tag, kind))
+                            .map(|damage_s| length.map_or(damage_s, |end| damage_s.min(end)))
+                            .map_or(seconds, |damage_s| seconds.max(damage_s))
+                    })
                     .map(|seconds| self.now + ms_of(f64::from(seconds)));
                 for activity in cage_action
                     .tags
@@ -2843,6 +2888,90 @@ mod tests {
             let tasks = run(&data, &mut brain(&data), &mut world, 1_500);
             assert_eq!(tasks, ["Wait", expected], "succeed {succeed}");
         }
+    }
+
+    /// Undying (T390): a chained attack is not done before its bite. The black wolf's
+    /// `Bite_Combo_CAGE_Task` (1.37 s, bite 0.5 to 0.6 s) under `ChainAttack` is done 1.2 s
+    /// before its end; the tree played the next task at 0.17 s and the bite never came (passive
+    /// run 2026-12-03: 29 of 29 starts).
+    /// Undying (T390): a damage clip that ends after its fragment does not hold the tree past
+    /// the fragment's end: `Attack_Combo_1` (2.76 s) writes its last bite to 3.41 s.
+    #[test]
+    fn a_damage_clip_past_the_fragment_end_holds_the_tree_to_the_end_only() {
+        use crate::data::ProcWindow;
+        let mut build = Build::default();
+        let damage = build.name(DAMAGE_CLIP);
+        build.action(
+            "Combo",
+            FragmentLength::Seconds(2.76),
+            Vec::new(),
+            vec![ProcWindow {
+                kind: damage,
+                start_s: 3.29,
+                end_s: Some(3.41),
+                params: Vec::new(),
+            }],
+        );
+        let params = build.cage_params("Combo");
+        let combo = build.node(NodeKind::Cage(Box::new(params)));
+        let data = build.finish(combo);
+        let runtime = Runtime::new(data.clone());
+        let world = TestWorld::default();
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        let done = out.iter().find_map(|command| match command {
+            Command::PlayTask { done_at_ms, .. } => Some(*done_at_ms),
+            _ => None,
+        });
+        assert_eq!(done, Some(Some(2_760)), "done at the fragment's end");
+    }
+
+    #[test]
+    fn a_chained_attack_is_done_after_its_damage_clip() {
+        use crate::data::{CageCondition, Completion, ProcWindow};
+        const BITE_S: f32 = 1.37;
+        const CHAINED_OFFSET_S: f32 = 1.2;
+        let mut build = Build::default();
+        let chain = build.name("ChainAttack");
+        let damage = build.name(DAMAGE_CLIP);
+        let window = |kind, start_s, end_s| ProcWindow {
+            kind,
+            start_s,
+            end_s,
+            params: Vec::new(),
+        };
+        let marker = build.name("CAGE-Named");
+        let action = build.action(
+            "Bite_Combo",
+            FragmentLength::Seconds(BITE_S),
+            Vec::new(),
+            vec![
+                window(damage, 0.5, Some(0.6)),
+                window(marker, 0.0, Some(1.2)),
+            ],
+        );
+        build.data.cage_actions[action as usize].completion = Some(Completion {
+            default_offset_s: crate::build::COMPLETION_OFFSET_S,
+            conditional: vec![(CageCondition::Tag(chain), CHAINED_OFFSET_S)],
+        });
+        let params = build.cage_params("Bite_Combo");
+        let bite = build.node(NodeKind::Cage(Box::new(params)));
+        let chained = build.node(NodeKind::SetMannequinTag {
+            child: Some(bite),
+            tag: chain,
+        });
+        let data = build.finish(chained);
+        let runtime = Runtime::new(data.clone());
+        let world = TestWorld::default();
+        let mut mob = brain(&data);
+        let mut out = Vec::new();
+        mob.tick(&runtime, &world, &mut out);
+        let done = out.iter().find_map(|command| match command {
+            Command::PlayTask { done_at_ms, .. } => Some(*done_at_ms),
+            _ => None,
+        });
+        assert_eq!(done, Some(Some(600)), "done when the bite is over");
     }
 
     #[test]

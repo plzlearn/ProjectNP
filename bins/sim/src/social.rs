@@ -86,9 +86,15 @@ pub fn player_view(
         level,
         faction: NO_FACTION,
         world: world.hyphenated().to_string().into_bytes(),
+        // The presence byte is the client's online state (eOnlineState: 0 offline, 1 online;
+        // Observed 48 of 54 entries match the 4128 state, HiveNormaleStarstone); the callers
+        // set it.
         presence: NO_PLATFORM_PRESENCE,
         platform: NO_PLATFORM,
         platform_user: Vec::new(),
+        faction_tail: nw_messages::player_data::FACTION_TAIL,
+        tail_flag: nw_messages::player_data::ENTRY_TAIL_FLAG,
+        tail_value: nw_messages::player_data::ENTRY_TAIL_VALUE,
     }
 }
 

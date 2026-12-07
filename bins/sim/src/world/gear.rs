@@ -431,6 +431,28 @@ impl Gear {
         self.note_items(why, &item.item_id, i64::from(quantity));
     }
 
+    /// Undying (T452): binds each worn item that `binds_on_equip` names (its `BindOnEquip`) and
+    /// that is not bound yet, as the client's confirmed equip does: its states carry the bound
+    /// flag, so the client asks no more, and trades and sales leave it (`ItemRefusal::Bound`).
+    /// `true` when one was bound.
+    pub(super) fn bind_worn(&mut self, binds_on_equip: impl Fn(&str) -> bool) -> bool {
+        let mut bound = false;
+        for (_, stack) in &mut self.worn {
+            if let Some(stack) = stack.as_mut()
+                && !stack.item.bound
+                && binds_on_equip(&stack.item_id)
+            {
+                stack.item.bound = true;
+                bound = true;
+            }
+        }
+        if bound {
+            self.changed = true;
+            self.unsaved = true;
+        }
+        bound
+    }
+
     /// The worn items by paperdoll slot, without the emptied slots.
     pub(super) fn worn_items(&self) -> Vec<(u32, String)> {
         self.worn_stacks()
@@ -556,6 +578,14 @@ impl Gear {
     /// worn item but the weapons of the main-hand and off-hand options not in the hand (an
     /// off-hand option goes with its main-hand option: [`off_hand_of`]).
     pub(super) fn worn_perks(&self) -> Vec<(&str, u32)> {
+        self.worn_perk_items()
+            .into_iter()
+            .map(|(perk, gear_score, _)| (perk, gear_score))
+            .collect()
+    }
+
+    /// Undying (perks1): [`Self::worn_perks`], each with its item's id.
+    pub(super) fn worn_perk_items(&self) -> Vec<(&str, u32, &str)> {
         let held = self.held_option();
         let in_hand = |slot_id: u32| match slot_id {
             slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3 => held == Some(slot_id),
@@ -567,12 +597,23 @@ impl Gear {
         self.worn_stacks()
             .filter(|(slot_id, _)| in_hand(*slot_id))
             .flat_map(|(_, stack)| {
-                stack
-                    .perks
-                    .iter()
-                    .map(|perk| (perk.as_str(), stack.item.gear_score))
+                stack.perks.iter().map(|perk| {
+                    (
+                        perk.as_str(),
+                        stack.item.gear_score,
+                        stack.item_id.as_str(),
+                    )
+                })
             })
             .collect()
+    }
+
+    /// Undying (T190), tests: sets the perks of the item worn in `slot_id`.
+    #[cfg(test)]
+    pub(crate) fn set_worn_perks(&mut self, slot_id: u32, perks: Vec<String>) {
+        if let Some((_, Some(stack))) = self.worn.iter_mut().find(|(worn, _)| *worn == slot_id) {
+            stack.perks = perks;
+        }
     }
 
     /// The off-hand item worn with the weapon in the hand (a shield).
@@ -923,6 +964,15 @@ impl Gear {
         self.version + self.changed as u64
     }
 
+    /// Undying: a sim border hands the items over at the version the viewers have
+    /// (`shown`): theirs stays, and no paperdoll goes again.
+    pub(super) fn continue_version(&mut self, shown: u64) {
+        if shown > self.shown_version() {
+            self.version = shown;
+            self.changed = false;
+        }
+    }
+
     /// The weapon in the hand and the ammo; while a tool is in the gather hand, that hand
     /// ([`Gear::hold_tool`]: retail shows every weapon option sheathed then).
     pub(super) fn hands(&self) -> Hands {
@@ -1103,6 +1153,93 @@ impl Gear {
         self.changed = true;
         self.unsaved = true;
         self.note_items(why, item_id, -i64::from(quantity));
+        true
+    }
+
+    /// How many of `item_id` (any case) a craft may use: the bag's, the quick slots' (T481) and
+    /// those of storage chest `storage`, the one of the station's settlement (T208). Worn gear
+    /// never counts.
+    pub(super) fn craft_count(&self, item_id: &str, storage: Option<&[u8; RAW_ID_LEN]>) -> u32 {
+        let quick: u32 = self
+            .worn_stacks()
+            .filter(|(slot_id, stack)| {
+                slot::QUICK_SLOTS.contains(slot_id) && stack.item_id.eq_ignore_ascii_case(item_id)
+            })
+            .map(|(_, stack)| stack.item.quantity)
+            .fold(0, u32::saturating_add);
+        let stored = storage.map_or(0, |storage| self.stored_count(storage, item_id));
+        self.bag_count(item_id)
+            .saturating_add(quick)
+            .saturating_add(stored)
+    }
+
+    /// The item ids a craft may use: bag stacks first, then the quick slots', then those of
+    /// storage chest `storage` (no worn gear).
+    pub(super) fn craft_items(&self, storage: Option<&[u8; RAW_ID_LEN]>) -> Vec<String> {
+        let bag = self.bag.iter().flatten().map(|stack| stack.item_id.clone());
+        let quick = self
+            .worn_stacks()
+            .filter(|(slot_id, _)| slot::QUICK_SLOTS.contains(slot_id))
+            .map(|(_, stack)| stack.item_id.clone());
+        let stored = storage
+            .map(|storage| self.stored_item_ids(storage))
+            .unwrap_or_default();
+        bag.chain(quick).chain(stored).collect()
+    }
+
+    /// Takes `quantity` of `item_id` (any case) for a craft: from the bag first, then from the
+    /// quick slots, then from storage chest `storage` ([`Gear::craft_count`]; retail `Refining`
+    /// 98.805 s: 9 `BlockT2` emptied the bag's 21 stone, then took 15 of the storage's 326).
+    /// Whether there were that many (nothing taken when not).
+    pub(in crate::world) fn take_for_craft(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+        storage: Option<&[u8; RAW_ID_LEN]>,
+    ) -> bool {
+        if self.craft_count(item_id, storage) < quantity {
+            return false;
+        }
+        let from_bag = self.bag_count(item_id).min(quantity);
+        if from_bag > 0 && !self.take_as(item_id, (from_bag, sync), why) {
+            return false;
+        }
+        let mut left = quantity - from_bag;
+        let mut from_quick = 0;
+        while left > 0 {
+            let Some(at) = self.worn.iter().position(|(slot_id, stack)| {
+                slot::QUICK_SLOTS.contains(slot_id)
+                    && stack.as_ref().is_some_and(|stack| {
+                        stack.item.quantity > 0 && stack.item_id.eq_ignore_ascii_case(item_id)
+                    })
+            }) else {
+                break;
+            };
+            let Some(stack) = self.worn[at].1.as_mut() else {
+                break;
+            };
+            let taken = left.min(stack.item.quantity);
+            stack.item.quantity -= taken;
+            stack.reason = sync;
+            left -= taken;
+            from_quick += taken;
+            if stack.item.quantity == 0 {
+                let _ = self.empty_worn(at);
+            }
+        }
+        if from_quick > 0 {
+            self.changed = true;
+            self.unsaved = true;
+            self.note_items(why, item_id, -i64::from(from_quick));
+        }
+        if left > 0 {
+            // The count held them all: the rest is in the storage.
+            let Some(storage) = storage else {
+                return false;
+            };
+            return self.take_stored(storage, item_id, left, why);
+        }
         true
     }
 
@@ -1369,6 +1506,25 @@ impl Gear {
                 self.equip(bag_slot, slot_id, 1, instance, &disabled).ok()
             })
             .collect()
+    }
+
+    /// Undying: wears the class kit in the bag as a finished tutorial leaves it: head, weapon
+    /// and shield in their first slots ([`Self::wear_bag_gear`]), a second main-hand weapon in
+    /// weapon option 2. The ids worn, in order.
+    pub(super) fn wear_class_kit(&mut self) -> Vec<String> {
+        let mut worn = self.wear_bag_gear(|_| false, |_| Vec::new());
+        let second = self.bag.iter().enumerate().find_map(|(index, stack)| {
+            let stack = stack.as_ref()?;
+            (stack.kind == Some(EquipSlot::MainHand))
+                .then(|| (u32::try_from(index).ok(), stack.item.instance))
+        });
+        if let Some((Some(bag_slot), instance)) = second
+            && self.worn_item(slot::MAIN_HAND_OPTION_2).is_none()
+            && let Ok(id) = self.equip(bag_slot, slot::MAIN_HAND_OPTION_2, 1, instance, |_| false)
+        {
+            worn.push(id);
+        }
+        worn
     }
 
     /// Equips `quantity` of the item of instance `instance` in bag slot `bag_slot` into paperdoll

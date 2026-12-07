@@ -116,6 +116,16 @@ impl Routes {
         );
     }
 
+    /// Undying (gateway per box): the connections with a route (resuming ones too).
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// Whether no connection has a route.
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
     /// The sim that gets the inputs of `connection`; `None` for an unknown or resuming one.
     pub fn target(&self, connection: u64) -> Option<&BusId> {
         self.routes
@@ -271,6 +281,7 @@ mod tests {
                 })
                 .collect(),
             owners: Vec::new(),
+            layer: 1,
         }
     }
 
@@ -306,6 +317,29 @@ mod tests {
         );
         assert!(routes.lost(&table(&[("sim-b", GENERATION)])).is_empty());
         assert_eq!(routes.target(2), Some(&sim("sim-b")));
+    }
+
+    /// Undying (T060): every layer's table names the sims of every layer, so the tables of two
+    /// layers, in any order, resume nobody; a sim gone from them still resumes its players.
+    #[test]
+    fn the_tables_of_other_layers_resume_nobody() {
+        let mut routes = Routes::default();
+        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(2, &record(), sim("l2-sim-a"), GENERATION, ENTITY + 1);
+        let every = [("sim-a", GENERATION), ("l2-sim-a", GENERATION)];
+        let second = CellTable {
+            layer: 2,
+            ..table(&every)
+        };
+        assert!(routes.lost(&table(&every)).is_empty());
+        assert!(routes.lost(&second).is_empty());
+        let gone = CellTable {
+            layer: 2,
+            ..table(&[("sim-a", GENERATION)])
+        };
+        let jobs = routes.lost(&gone);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].connection, 2);
     }
 
     #[test]

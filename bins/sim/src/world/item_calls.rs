@@ -47,6 +47,10 @@ use crate::trading_post::{STORAGE_REACH_M, settlement_storage, settlement_wire_i
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
 /// The name the accept of an opened bag of dropped items carries (retail 3743 at the open).
 const DROPPED_ITEMS_NAME: &[u8] = b"@inv_DroppedItems";
+/// The unnamed `u32` of the accept of a settlement storage: the CRC-32 of its slice's lowercase
+/// interact tag `SettlementStorage` (`settlement_storage_geo_master`; retail: 87 of 87
+/// `@ui_global_storage` accepts in 1,229 ledgers).
+const STORAGE_ANSWER_EXTRA: u32 = 0x3fa1_daea;
 /// The name of a refusal (retail sends a name only with an accept).
 const NO_NAME: &[u8] = &[];
 /// Microseconds per millisecond, the unit of a cooldown's end.
@@ -226,12 +230,11 @@ impl SimWorld {
                         .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
                         .ok()
                 });
-                self.drop_items(
-                    entity,
-                    number,
-                    dropped.flatten().into_iter().collect(),
-                    now_ms,
-                );
+                let dropped: Vec<_> = dropped.flatten().into_iter().collect();
+                if !dropped.is_empty() {
+                    self.send_notification(entity, super::notifications::NEW_ITEMS_DROPPED, None);
+                }
+                self.drop_items(entity, number, dropped, now_ms);
             }
             ItemCallMsg::GiveItem {
                 container,
@@ -261,9 +264,12 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
+                let content = Arc::clone(&self.content);
                 self.refused(entity, "equip from storage", |gear| {
-                    gear.equip_from_storage(slot, instance, quantity)
-                        .map(|_| ())
+                    gear.equip_from_storage(slot, instance, quantity)?;
+                    // Undying (T452): it binds as an equip from the bag.
+                    gear.bind_worn(|item_id| content.binds_on_equip(item_id));
+                    Ok(())
                 });
             }
             ItemCallMsg::TradeUnequipItem { slot, instance, .. } => {
@@ -323,7 +329,7 @@ impl SimWorld {
             ItemCallMsg::SavePaperdollToLoadout { loadout, .. } => {
                 let content = Arc::clone(&self.content);
                 self.with_gear(entity, |gear, player| {
-                    let attributes = player.attributes.values(&content.progression.points);
+                    let attributes = player.attributes.own_values(&content.progression.points);
                     gear.save_to_loadout(loadout, attributes);
                 });
             }
@@ -761,8 +767,20 @@ impl SimWorld {
         name: &[u8],
     ) {
         let content = Arc::clone(&self.content);
-        let bag = self.bags.takeable(&request.target, number);
+        // Undying (T383): a bag out of reach does not open (the open is how its items are taken).
+        let reaches = self.world.get::<Body>(entity).is_some_and(|body| {
+            self.bags
+                .within_reach(&request.target, body.motion.position())
+        });
+        let bag = self
+            .bags
+            .takeable(&request.target, number)
+            .filter(|_| reaches);
         let is_bag = self.bags.holds_bag(&request.target);
+        // Undying (bags1): an opened bag waits while open, with one interactor (retail).
+        if let Some(bag) = &bag {
+            self.bags.open(&bag.id, number, self.last_now_ms);
+        }
         let storage = (bag.is_none() && !is_bag).then(|| self.storage_to_open(entity, &request));
         if let Some(Err(suspect)) = storage {
             tracing::info!(player = number, target = ?request.target, ?suspect, "storage open refused");
@@ -780,6 +798,7 @@ impl SimWorld {
         let Some(gear) = player.gear.as_mut() else {
             return;
         };
+        let accepted = bag.is_some() || matches!(storage, Some(Ok(_)));
         let answer = match bag {
             Some(bag) => {
                 let items = valued_kit_items(&content.kits, &bag.items, &bag.values);
@@ -789,20 +808,37 @@ impl SimWorld {
             None => match storage {
                 Some(Ok(storage)) => {
                     gear.open_storage(storage, true);
-                    gather_answer(number, request, GATHER_ACCEPTED, name)
+                    let mut answer = gather_answer(number, request, GATHER_ACCEPTED, name);
+                    if let ServerMessage::InteractionValidated(accept) = &mut answer {
+                        accept.extra = STORAGE_ANSWER_EXTRA;
+                    }
+                    answer
                 }
                 Some(Err(_)) | None => gather_answer(number, request, GATHER_BUSY, NO_NAME),
             },
         };
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
+        // Retail: an accepted open names the storage or bag as the interactor target (44 of 44
+        // new `@ui_global_storage` and 44 of 44 `@inv_DroppedItems` opens).
+        if accepted {
+            player
+                .extra_members
+                .push(interactor_target(request.target_entity));
+        }
     }
 
-    /// The player stopped using what its second container shows (2473).
+    /// The player stopped using what its second container shows (2473); a bag of dropped items
+    /// it had open lies shut again ([`SimWorld::bag_closed`]).
     pub(super) fn close_container(&mut self, entity: Entity) {
+        let mut bag = None;
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
         {
+            bag = gear.open_bag();
             gear.close_container();
+        }
+        if let Some(bag) = bag {
+            self.bag_closed(entity, &bag, self.last_now_ms);
         }
     }
 
@@ -1570,6 +1606,142 @@ mod tests {
             assert_eq!(gear_of(&world).open_bag(), None, "closed once emptied");
         }
 
+        /// Player 1 drops its flint and opens the bag of it; the bag.
+        fn drop_and_open_flint(world: &mut SimWorld) -> [u8; RAW_ID_LEN] {
+            let flint = flint_instance(world);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::DropInventoryItems {
+                    header: header(),
+                    entries: vec![nw_messages::DropEntry {
+                        bag_slot: 1,
+                        instance: flint,
+                        extra: u32::MAX,
+                        quantity: 0,
+                    }],
+                },
+                NOW,
+            );
+            let bag = world
+                .world
+                .get::<Player>(world.by_connection[&connection(1)])
+                .and_then(|player| player.loot.dropped_bag())
+                .expect("tracked");
+            world.interact(
+                &connection(1),
+                InteractionRequest {
+                    target: bag,
+                    target_entity: nw_messages::facet_of_raw_id(&bag),
+                    interaction: INTERACTION,
+                    kind: OPEN_STORAGE_KIND,
+                    gatherable: None,
+                },
+                b"",
+                NOW,
+            );
+            assert_eq!(gear_of(world).open_bag(), Some(bag), "open");
+            bag
+        }
+
+        /// Undying (bags1): the Dropped Items view stays while its owner is at the bag (and the
+        /// bag waits, past its 180 s), closes when the owner walks beyond reach (the bag lies
+        /// shut, still the owner's), and closes when the bag goes.
+        #[test]
+        fn the_dropped_items_view_closes_when_its_owner_leaves_or_the_bag_goes() {
+            const LIFE_MS: u64 = 180_000;
+            let mut world = world();
+            let bag = drop_and_open_flint(&mut world);
+            tick(&mut world, NOW + 1);
+            tick(&mut world, NOW + LIFE_MS + 1);
+            assert_eq!(gear_of(&world).open_bag(), Some(bag), "kept while near");
+            assert!(world.bags.lying(&bag), "no end while open");
+            walk_to(&mut world, crate::world::loot_bag::LOOT_BAG_REACH_M + 5.0);
+            tick(&mut world, NOW + LIFE_MS + 2);
+            assert_eq!(gear_of(&world).open_bag(), None, "closed: walked away");
+            assert!(world.bags.takeable(&bag, 1).is_some(), "the bag lies shut");
+            walk_to(&mut world, 0.0);
+            world.interact(
+                &connection(1),
+                InteractionRequest {
+                    target: bag,
+                    target_entity: nw_messages::facet_of_raw_id(&bag),
+                    interaction: INTERACTION + 1,
+                    kind: OPEN_STORAGE_KIND,
+                    gatherable: None,
+                },
+                b"",
+                NOW + LIFE_MS + 3,
+            );
+            assert_eq!(gear_of(&world).open_bag(), Some(bag), "open again");
+            // Taken by the loot interaction while open: the view goes with it.
+            let entity = world.by_connection[&connection(1)];
+            world.take_loot_bag(
+                entity,
+                1,
+                InteractionRequest {
+                    target: bag,
+                    target_entity: nw_messages::facet_of_raw_id(&bag),
+                    interaction: INTERACTION + 2,
+                    kind: crate::world::LOOT_KIND,
+                    gatherable: None,
+                },
+                NOW + LIFE_MS + 4,
+            );
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS, "taken back");
+            tick(&mut world, NOW + LIFE_MS + 5);
+            assert_eq!(gear_of(&world).open_bag(), None, "closed: the bag was taken");
+        }
+
+        /// Undying (bags1): a bag stays in its owner's view to 52 m and comes back within
+        /// retail's 50 m, not out to the 100 m interest radius.
+        #[test]
+        fn a_dropped_bag_leaves_the_view_beyond_retails_range() {
+            use crate::world::loot_bag::{BAG_ENTER_M, BAG_ENTITY_BASE, BAG_LEAVE_M};
+            let mut world = world();
+            let bag = drop_and_open_flint(&mut world);
+            let entity = world.by_connection[&connection(1)];
+            let in_view = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .is_some_and(|player| player.slots.assigned().contains_key(&BAG_ENTITY_BASE))
+            };
+            let mut now = NOW;
+            let mut at = |world: &mut SimWorld, x: f32| {
+                walk_to(world, x);
+                for _ in 0..3 {
+                    now += 100;
+                    tick(world, now);
+                }
+                in_view(world)
+            };
+            assert!(at(&mut world, 1.0), "at the bag");
+            assert!(at(&mut world, BAG_LEAVE_M - 1.0), "kept to 52 m");
+            assert!(!at(&mut world, BAG_LEAVE_M + 2.0), "left the view");
+            assert!(!at(&mut world, BAG_ENTER_M + 1.0), "not back yet");
+            assert!(at(&mut world, BAG_ENTER_M - 2.0), "back within 50 m");
+            assert!(world.bags.holds_bag(&bag));
+        }
+
+        /// Undying (bags1): the client's close of the view (2473) shuts the bag, so its life
+        /// runs again from the close and it ends 180 s later.
+        #[test]
+        fn a_closed_dropped_bag_ends_180_s_after_the_close() {
+            const LIFE_MS: u64 = 180_000;
+            let mut world = world();
+            let bag = drop_and_open_flint(&mut world);
+            let closed_at = NOW + 60_000;
+            tick(&mut world, closed_at);
+            let entity = world.by_connection[&connection(1)];
+            world.close_container(entity);
+            assert_eq!(gear_of(&world).open_bag(), None);
+            tick(&mut world, closed_at + LIFE_MS - 1);
+            assert!(world.bags.lying(&bag), "lies until 180 s after the close");
+            tick(&mut world, closed_at + LIFE_MS);
+            tick(&mut world, closed_at + LIFE_MS + 1);
+            assert!(!world.bags.holds_bag(&bag), "gone");
+        }
+
         /// UI class number of `UI_Refining`, the class of the test flint.
         const UI_REFINING: u64 = 90;
 
@@ -1626,6 +1798,64 @@ mod tests {
                 entity: 0,
                 extra: 0,
             }
+        }
+
+        /// Retail `Hivesellandbuyorder` record 3353: the accept of a settlement storage, header
+        /// and trailing id cut; the interactor state that followed it (component 26).
+        const RETAIL_STORAGE_ACCEPT: &str = "b325909b3cc6434f00000000000000004f43c63c9b9025b37308bd66f69e72351a01124075695f676c6f62616c5f73746f726167653fa1daea";
+
+        /// A settlement storage opens as retail's did: the same accept and the storage as
+        /// the player's interactor target.
+        #[test]
+        fn a_settlement_storage_opens_as_retail_did() {
+            use nw_messages::wire::BodyCodec;
+            const OUTPOST: u64 = 0xb325_909b_3cc6_434f;
+            let mut world = world_with_flint_rules();
+            let entity = world.by_connection[&connection(1)];
+            let at = world
+                .world
+                .get::<crate::world::Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            Arc::make_mut(&mut world.content).settlements =
+                crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {
+                    id: OUTPOST,
+                    x: at.x,
+                    y: at.y,
+                }]);
+            let retail = hex::decode(RETAIL_STORAGE_ACCEPT).expect("hex");
+            let mut target = [0; RAW_ID_LEN];
+            target.copy_from_slice(&retail[..16]);
+            let read = |at: usize| u64::from_be_bytes(retail[at..at + 8].try_into().expect("8"));
+            let request = InteractionRequest {
+                target,
+                target_entity: read(16),
+                interaction: read(24),
+                kind: OPEN_STORAGE_KIND,
+                gatherable: None,
+            };
+            let _ = std::mem::take(&mut world.combat_messages);
+            world.interact(&connection(1), request, b"@ui_global_storage", NOW);
+            let sent = std::mem::take(&mut world.combat_messages);
+            let accepts: Vec<String> = crate::world::tests::messages_for(&sent, &connection(1))
+                .into_iter()
+                .filter_map(|message| match message {
+                    ServerMessage::InteractionValidated(accept) => {
+                        let bytes = accept.encode().expect("encode");
+                        Some(hex::encode(&bytes[16..bytes.len() - 16]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(accepts, [RETAIL_STORAGE_ACCEPT]);
+            let player = world.world.get::<Player>(entity).expect("player");
+            assert!(
+                player
+                    .extra_members
+                    .contains(&crate::world::statics::interactor_target(request.target_entity)),
+                "the storage is the interactor target"
+            );
         }
 
         #[test]

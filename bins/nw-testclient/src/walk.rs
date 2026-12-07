@@ -109,7 +109,12 @@ pub async fn walk(
     {
         Err(WalkError::Refused { status, .. }) if status == StatusCode::UNAUTHORIZED.as_u16() => {
             let register_url = format!("{}{REGISTER_PATH}", settings.login_url);
-            post(client, "register", &register_url, None, &credentials).await?
+            let sign_up = nw_protocol::launcher_api::RegisterRequest {
+                username: credentials.username.clone(),
+                password: credentials.password.clone(),
+                email: format!("{}@test.invalid", credentials.username.to_ascii_lowercase()),
+            };
+            post(client, "register", &register_url, None, &sign_up).await?
         }
         other => other?,
     };

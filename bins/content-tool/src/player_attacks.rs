@@ -104,9 +104,13 @@ const TRANSITION_BUFFERED: &str = "CAGE-TransitionBuffered";
 const DAMAGE_CLIP: &str = "CAGE-Damage";
 /// The clip of a ranged attack (a player's or a mob's).
 pub const RANGED_CLIP: &str = "CAGE-RangedAttack";
-const CAST_CLIP: &str = "CAGE-CastSpell";
+pub(crate) const CAST_CLIP: &str = "CAGE-CastSpell";
 pub(crate) const NAMED_CLIP: &str = "CAGE-Named";
 pub(crate) const NAMED_CLIP_NAME: &str = "Name";
+/// Why a fragment has no hit when it holds no hit clip at all.
+pub(crate) const NO_HIT_CLIP: &str = "no damage, ranged or cast clip";
+/// Why a cast clip is no hit: its spell is no projectile (an area: the fragment's casts).
+pub(crate) const NO_PROJECTILE_SPELL: &str = "no projectile spell";
 /// The marker whose start lets the next attack action start (the action lists unset
 /// `AttackAction` on it: "Disable AttackAction on CanTransition").
 const CAN_TRANSITION_MARKER: &str = "CanTransition";
@@ -138,19 +142,33 @@ const NEW_ACTION: &str = "NewAction";
 const NEW_FRAGMENT: &str = "NewFragment";
 const DAMAGE_ROW: &str = "DamageTableRow";
 const RANGED_ATTACK_NAME: &str = "RangedAttackName";
-const SPELL_NAME: &str = "SpellName";
+/// The ranged clip parameter that names the projectile's slice.
+const SLICE_OVERRIDE: &str = "SliceOverride";
+pub(crate) const SPELL_NAME: &str = "SpellName";
 const TRUE_TEXT: &str = "true";
 
 /// The conditions of the charge fragment that wait for the key's release.
-const RELEASE_CONDITIONS: [&str; 5] = [
+/// The staffs' `CanAttack_Light_FireStaff` and `CanAttack_Light_LifeStaff` hold without the
+/// attack key (`playeractions_ability_firemagic` and `_lifemagic` action lists; held, only below
+/// the heavy's mana cost).
+const RELEASE_CONDITIONS: [&str; 7] = [
     "Attack_Heavy_NotHeld",
     "Attack_Heavy_NotHeld_Ammo",
     "Attack_Heavy_NotHeld_Magic",
     "Attack_Primary_NotHeld",
     "Attack_Primary_Released",
+    "CanAttack_Light_FireStaff",
+    "CanAttack_Light_LifeStaff",
 ];
-/// The conditions of the charge fragment that fire while the key is held.
-const HELD_CONDITIONS: [&str; 3] = ["", "Test_AlwaysTrue", "CanAttack_Heavy_Magic"];
+/// The conditions of the charge fragment that fire while the key is held (the staffs' heavy
+/// tests only the mana; the light above takes a release before it).
+const HELD_CONDITIONS: [&str; 5] = [
+    "",
+    "Test_AlwaysTrue",
+    "CanAttack_Heavy_Magic",
+    "CanAttack_Heavy_FireStaff",
+    "CanAttack_Heavy_LifeStaff",
+];
 
 /// The `Homing` parameters.
 const HOMING_RADIUS: &str = "Radius";
@@ -262,7 +280,7 @@ impl AnimationSources {
     /// reads only tags and holds), never (an unknown name, or one of tags alone that does not
     /// hold), or while its named condition holds at run time (it reads an active ability, the
     /// equipment or other state; [`Condition::reads_state`]).
-    fn clip_play(&self, clip: &ProcClip, tags: &[&str]) -> ClipPlay {
+    pub(crate) fn clip_play(&self, clip: &ProcClip, tags: &[&str]) -> ClipPlay {
         let Some(name) = clip.param(CONDITION).filter(|name| !name.is_empty()) else {
             return ClipPlay::Always;
         };
@@ -292,7 +310,7 @@ impl AnimationSources {
 }
 
 /// When a clip plays ([`AnimationSources::clip_play`]).
-enum ClipPlay {
+pub(crate) enum ClipPlay {
     /// Every time its fragment plays.
     Always,
     /// Never for this weapon.
@@ -396,8 +414,37 @@ pub fn slice_flight(root: &Element) -> Option<Flight> {
     })
 }
 
+/// The prefab of the slice a ranged clip names (`SliceOverride`
+/// `slices/items/weapons/basic_thrown.dynamicslice` is `items/weapons/basic_thrown`); `None`
+/// when it names none.
+pub(crate) fn slice_override(clip: &ProcClip) -> Option<String> {
+    let slice = clip
+        .param(SLICE_OVERRIDE)
+        .filter(|slice| !slice.is_empty())?
+        .to_lowercase();
+    let prefab = slice.strip_prefix(SLICE_PREFIX).unwrap_or(&slice);
+    Some(prefab.strip_suffix(SLICE_SUFFIX).unwrap_or(prefab).to_owned())
+}
+
+/// Undying: the slice a thrown weapon flies as when its ranged clip names none and it has no
+/// ammo, by stance tag. Observed (shot-entities table, asset catalog of build 25810808): the
+/// javelin rows spawn `0a5f89bb…` = `basic_thrown_spear`, the hatchet's aimed throw `df75c5ab…`
+/// = `basic_thrown`. Read: no data column names them (Unknown: where the client takes them).
+const THROWN_SLICES: [(&str, &str); 2] = [
+    ("Spear", "items/weapons/basic_thrown_spear"),
+    ("Axe", "items/weapons/basic_thrown"),
+];
+
+/// The thrown slice of a stance with `tags` ([`THROWN_SLICES`]).
+fn thrown_slice(tags: &[&str]) -> Option<String> {
+    THROWN_SLICES
+        .iter()
+        .find(|(tag, _)| tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+        .map(|(_, prefab)| (*prefab).to_owned())
+}
+
 /// The slice path of prefab `prefab` (`Items/Weapons/basic_arrow`).
-fn slice_path(prefab: &str) -> String {
+pub(crate) fn slice_path(prefab: &str) -> String {
     let prefab = prefab.to_lowercase();
     let prefab = prefab.strip_suffix(SLICE_SUFFIX).unwrap_or(&prefab);
     format!("{SLICE_PREFIX}{prefab}{SLICE_SUFFIX}")
@@ -546,6 +593,12 @@ impl BundleRows {
             weapon_classes,
             ranged_spell_prefabs: BTreeSet::new(),
         }
+    }
+
+    /// Whether a cast clip of spell `id` fires as a fragment's hit ([`fragment_attack`]): the
+    /// spell has a damage row, a ranged attack and a prefab.
+    pub(crate) fn fires_as_hit(&self, id: &str) -> bool {
+        self.spells.contains_key(id)
     }
 
     /// The prefabs whose flights the build needs: the spells' and the default ammo's.
@@ -864,7 +917,12 @@ pub(crate) fn fragment_attack(
         let damage_row = clip
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: ranged clip without a row"))?;
-        let hit = ranged_hit(ms(clip.start_s), ranged, weapon.ammo_prefab.as_ref())?;
+        // Undying: a throw flies as the slice its clip names (the hatchet's Rending Throw and
+        // Social Distancing: `basic_thrown_horizontal`), else as the weapon's ammo.
+        let prefab = slice_override(clip)
+            .or_else(|| weapon.ammo_prefab.clone())
+            .or_else(|| thrown_slice(tags));
+        let hit = ranged_hit(ms(clip.start_s), ranged, prefab.as_ref())?;
         return Ok(attack(damage_row, hit));
     }
     // A cast clip, else a spell the action casts while a marker clip is on.
@@ -885,7 +943,7 @@ pub(crate) fn fragment_attack(
         let (damage_row, profile, name, prefab) = rows
             .spells
             .get(spell)
-            .ok_or_else(|| format!("{fragment_name}: no projectile spell {spell}"))?;
+            .ok_or_else(|| format!("{fragment_name}: {NO_PROJECTILE_SPELL} {spell}"))?;
         let hit = ranged_hit(ms(start_s), ranged_attack(profile, name)?, Some(prefab))?;
         Ok((damage_row.clone(), hit))
     };
@@ -925,7 +983,7 @@ pub(crate) fn fragment_attack(
     if fragments.is_empty() {
         return Err(format!("{fragment_name}: no entry for the stance"));
     }
-    Err(format!("{fragment_name}: no damage, ranged or cast clip"))
+    Err(format!("{fragment_name}: {NO_HIT_CLIP}"))
 }
 
 /// How an attack of the action motion `driven` moves its player for `tags` ([`AttackMotion`]):
@@ -1086,6 +1144,28 @@ fn new_fragments(fragment: &Fragment) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
+/// Undying: the fragments that the instant transitions of `fragment` start, by a new fragment
+/// or by a new action's fragment ([`AnimationSources::fragment_of`]), the latest-starting first
+/// (in clip order among those that start together).
+fn released_to<'a>(sources: &'a AnimationSources, fragment: &'a Fragment) -> Vec<&'a str> {
+    let mut targets: Vec<(f64, &str)> = fragment
+        .clips_of(TRANSITION_INSTANT)
+        .filter_map(|clip| {
+            let to = clip
+                .param(NEW_FRAGMENT)
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    clip.param(NEW_ACTION)
+                        .filter(|name| !name.is_empty())
+                        .and_then(|action| sources.fragment_of(action))
+                })?;
+            Some((clip.start_s, to))
+        })
+        .collect();
+    targets.sort_by(|a, b| b.0.total_cmp(&a.0));
+    targets.into_iter().map(|(_, to)| to).collect()
+}
+
 /// The aimed shot and the drawn charge's shot of the stance of `tags` ([`Stance::aimed`],
 /// [`Stance::aimed_charged`]): the entry of an aim action's fragment for the stance while it
 /// aims (not the default entry), and its instant transitions to a fragment with an attack; a
@@ -1128,9 +1208,14 @@ fn aimed_of(
                 None => charges.push(next),
             }
         }
+        // Undying: the charge's latest release that shoots is the charged shot (T139, the long
+        // draw). `Bow_Charge_UpperBody` (`player_bow.adb`, build 25810808) releases to the
+        // fragment `Bow_Shoot_UpperBody` (`BowAttack1`) from 0 s and to the action
+        // `Bow_Shoot_Charged` (its fragment, `BowAttack2`, `Basic_Heavy`) from 0.5 s. Before,
+        // only fragment changes were read, and the charged shot was the plain `BowAttack1`.
         let charged = charges.into_iter().find_map(|charge| {
             let entry = sources.player_fragment_any_case(charge, &aiming)?;
-            new_fragments(entry).find_map(&mut shot_of)
+            released_to(sources, entry).into_iter().find_map(&mut shot_of)
         });
         if shot.is_some() || charged.is_some() {
             return (shot, charged);
@@ -1156,10 +1241,36 @@ fn charge_fragment<'a>(
     tags: &[&str],
     action: &str,
 ) -> Option<&'a Fragment> {
+    if barred_by_tags(sources, tags, action) {
+        return None;
+    }
     let fragment = sources.fragment_of(action)?;
     sources
         .player_fragment_any_case(fragment, tags)
         .filter(|entry| !entry.tags.is_empty())
+}
+
+/// Whether the action lists keep `action` from starting for a character with `tags`: its
+/// activation is an `And` with a `Not IfMannequinTag` part on one of them. The fire and life
+/// staffs have an `Attack_Start_Charge` entry, but that action needs `Not Fire` and `Not Heal`
+/// (`playeractions_attack.actionlist`): they charge with `Attack_Start_Charge_Upperbody`, whose
+/// light starts at 33 ms and heavy at 667 ms, and their casts link back to it.
+fn barred_by_tags(sources: &AnimationSources, tags: &[&str], action: &str) -> bool {
+    /// Whether `condition`, a part of an `And` (the parser reads `<ActivationCondition>` and
+    /// `<Not>` as an `And` of their parts), needs the character without one of `tags`.
+    fn bars(condition: &Condition, tags: &[&str], negated: bool) -> bool {
+        match condition {
+            Condition::All(parts) if !negated => parts.iter().any(|part| bars(part, tags, false)),
+            Condition::All(parts) => matches!(parts.as_slice(), [only] if bars(only, tags, true)),
+            Condition::Not(inner) if !negated => bars(inner, tags, true),
+            Condition::Tag(tag) => negated && tags.iter().any(|own| own.eq_ignore_ascii_case(tag)),
+            _ => false,
+        }
+    }
+    sources
+        .action(action)
+        .and_then(|action| action.activation.as_ref())
+        .is_some_and(|activation| bars(activation, tags, false))
 }
 
 /// The instant transitions of `fragment`, by start.
@@ -1605,6 +1716,31 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             Ok::<(), ToolError>(())
         },
     )?;
+    // Undying: the slices the databases' ranged clips name, read once the databases are.
+    let override_slices: HashMap<String, String> = sources
+        .player
+        .iter()
+        .chain(sources.attach.values())
+        .flat_map(|adb| &adb.fragments)
+        .flat_map(|fragment| fragment.clips_of(RANGED_CLIP))
+        .filter_map(slice_override)
+        .chain(THROWN_SLICES.iter().map(|(_, prefab)| (*prefab).to_owned()))
+        .filter(|prefab| !sources.flights.contains_key(prefab))
+        .map(|prefab| (slice_path(&prefab), prefab))
+        .collect();
+    if !override_slices.is_empty() {
+        source.for_each_entry(
+            |path| override_slices.contains_key(path),
+            |path, bytes| {
+                if let Some(prefab) = override_slices.get(path)
+                    && let Some(flight) = stream_root(&bytes).as_ref().and_then(slice_flight)
+                {
+                    sources.flights.insert(prefab.clone(), flight);
+                }
+                Ok::<(), ToolError>(())
+            },
+        )?;
+    }
     let names = clip_names(sources.player.iter().chain(sources.attach.values()));
     let folders = clip_folders(&animation_lists, PLAYER_ANIMATION_LIST);
     let skeletons: BTreeSet<String> = std::iter::once(PLAYER_SKELETON.to_owned())
@@ -1665,6 +1801,40 @@ mod tests {
     use nw_formats::objectstream::write_object_stream;
 
     use super::*;
+
+    /// Rending Throw's ranged clip names its projectile's slice (`player_axe.adb`).
+    #[test]
+    fn a_slice_override_names_the_prefab_of_the_throw() {
+        let clip = |params: Vec<(String, String)>| ProcClip {
+            kind: RANGED_CLIP.to_owned(),
+            start_s: 0.2,
+            end_s: None,
+            params,
+            layer: 0,
+        };
+        let named = clip(vec![(
+            SLICE_OVERRIDE.to_owned(),
+            "Slices/Items/Weapons/basic_thrown_horizontal.dynamicslice".to_owned(),
+        )]);
+        assert_eq!(
+            slice_override(&named).as_deref(),
+            Some("items/weapons/basic_thrown_horizontal")
+        );
+        assert_eq!(
+            slice_path("items/weapons/basic_thrown_horizontal"),
+            "slices/items/weapons/basic_thrown_horizontal.dynamicslice"
+        );
+        assert_eq!(slice_override(&clip(Vec::new())), None);
+        assert_eq!(
+            thrown_slice(&["2H_Melee", "Spear"]).as_deref(),
+            Some("items/weapons/basic_thrown_spear")
+        );
+        assert_eq!(thrown_slice(&["Bow"]), None);
+        assert_eq!(
+            slice_override(&clip(vec![(SLICE_OVERRIDE.to_owned(), String::new())])),
+            None
+        );
+    }
 
     /// A player database cut: the sword's charge, light and heavy fragments, the dodge and the
     /// uses (`player_sword.adb` and `player.adb`, build 25810808), with a perk-only clip, the
@@ -2045,7 +2215,8 @@ mod tests {
     /// The aim fragments of `player_2h_ranged.adb` and `player_bow.adb` (build 25810808), cut:
     /// the musket's aim changes to its aimed shot (`MusketAttack1` at 0.033 s) or lowers the
     /// weapon; the bow's aim shoots at once (`BowAttack1`) or draws a charge whose release
-    /// shoots the charged arrow (`BowAttack2`).
+    /// shoots the plain arrow before 0.5 s and the charged arrow's action after (`BowAttack2`;
+    /// Undying: the fragment and action releases as the real charge fragment holds them).
     const AIM_ADB: &str = r#"<AnimDB><FragmentList>
  <Firearm_Aim_UpperBody><Fragment Tags="2H_Ranged"><ProcLayer>
   <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Aim_Shoot"/><NewFragment value="Firearm_Shoot_Primary_UpperBody"/><NewAction value=""/></ProceduralParams></Procedural>
@@ -2063,7 +2234,11 @@ mod tests {
   <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Shoot_NoCharge_Bow"/><NewFragment value="Bow_Shoot_UpperBody"/><NewAction value=""/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Bow_Aim_UpperBody>
  <Bow_Charge_UpperBody><Fragment Tags="Bow"><ProcLayer>
-  <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Charge_Release_Bow"/><NewFragment value="Bow_Shoot_Charged"/><NewAction value=""/></ProceduralParams></Procedural>
+  <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Charge_Release_Bow"/><NewFragment value="Bow_Shoot_UpperBody"/><NewAction value=""/></ProceduralParams></Procedural>
+ </ProcLayer><ProcLayer>
+  <Blend ExitTime="0.5"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Charge_Release_Bow"/><NewFragment value=""/><NewAction value="Bow_Shoot_Charged"/></ProceduralParams></Procedural>
+ </ProcLayer><ProcLayer>
+  <Blend ExitTime="0.6666667"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Input value="Test_AlwaysTrue"/><NewFragment value="Bow_Aim_UpperBody"/><NewAction value=""/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Bow_Charge_UpperBody>
  <Bow_Shoot_UpperBody><Fragment Tags="Bow"><ProcLayer>
   <Blend ExitTime="0.033333335"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="Basic"/><DamageTableRow value="BowAttack1"/></ProceduralParams></Procedural>
@@ -2076,6 +2251,7 @@ mod tests {
     const AIM_ACTION_LIST: &str = r#"<ActionList><Actions>
  <Action Name="Firearm_AimShoot_SubState" FragmentName="Firearm_Aim_UpperBody"/>
  <Action Name="Bow_AimChargeShoot_SubState" FragmentName="Bow_Aim_UpperBody"/>
+ <Action Name="Bow_Shoot_Charged" FragmentName="Bow_Shoot_Charged"/>
 </Actions></ActionList>"#;
 
     #[test]

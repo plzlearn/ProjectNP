@@ -14,6 +14,20 @@ use uuid::Uuid;
 pub const GAME_EVENT_STAT: &str = "GameEvent";
 /// One game event counts once (Inferred: the boards it feeds count completions).
 pub const ONE_COMPLETION: f64 = 1.0;
+/// Undying (T202): `LeaderboardStatData` stat type of a won match (`top-pvp-arena-wins`,
+/// `top-outpost-rush-wins`).
+pub const WINS_STAT: &str = "Wins";
+/// Undying (T202): stat type of a lost match (its boards have no `LeaderboardData` row).
+pub const LOSSES_STAT: &str = "Losses";
+/// Undying (T202): stat type of a player killed by the character (`top-pvp-arena-kills`,
+/// `top-outpost-rush-kills`, `top-character-open-world-kills`).
+pub const PLAYER_KILLS_STAT: &str = "PlayerKills";
+/// Undying (T202): `GameMode` of the 3v3 arena stats.
+pub const ARENA_MODE: &str = "Arena3v3";
+/// Undying (T202): `GameMode` of the Outpost Rush stats.
+pub const OUTPOST_RUSH_MODE: &str = "OutpostRush";
+/// Undying (T202): `GameMode` of the open world PvP stats.
+pub const OPEN_WORLD_PVP_MODE: &str = "OpenWorldPvp";
 /// The scope of a character's own boards; boards of companies, groups and factions need values
 /// this server does not have yet.
 const CHARACTER_SCOPE: &str = "Character";

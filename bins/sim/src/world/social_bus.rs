@@ -88,6 +88,21 @@ impl SimWorld {
             .collect()
     }
 
+    /// Undying (T377): the save round's players, without those frozen for a handoff. A frozen
+    /// player's report could reach the social service after the taker's `Joined` and point it
+    /// back at this sim, which then marks it offline when this sim stops.
+    pub fn social_players_staying(&self, sim: &nw_bus::BusId) -> Vec<SocialPlayer> {
+        self.by_connection
+            .values()
+            .filter(|entity| {
+                self.world
+                    .get::<Player>(**entity)
+                    .is_some_and(|player| !player.frozen)
+            })
+            .filter_map(|entity| self.social_player_of(*entity, sim))
+            .collect()
+    }
+
     /// The messages of `deliveries` for the players of this sim, as outgoing envelopes. A
     /// recipient that is not here (it left or moved on) is skipped.
     pub fn social_outgoing(&self, deliveries: &[SocialDelivery]) -> Vec<Outgoing> {
@@ -213,6 +228,18 @@ mod tests {
         let envelope = Envelope::decode(&outgoing[0].envelopes[0]).expect("envelope");
         assert_eq!(envelope.type_index(), Some(RECEIVE_CHAT_MESSAGE_TYPE_INDEX));
         assert_eq!(envelope.body.last(), Some(&7));
+    }
+
+    /// Undying (T377): a player frozen for its handoff is left out of the save round's reports.
+    #[test]
+    fn the_save_round_leaves_out_a_player_frozen_for_its_handoff() {
+        let (mut world, _) = admitted();
+        let sim = BusId::try_from("sim-1".to_owned()).expect("id");
+        assert_eq!(world.social_players_staying(&sim).len(), 1);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").frozen = true;
+        assert!(world.social_players_staying(&sim).is_empty());
+        assert_eq!(world.social_players(&sim).len(), 1, "others still see it");
     }
 
     fn transfer(id: u128, character: Uuid, change: i64) -> CoinTransfer {

@@ -18,7 +18,8 @@ use nw_content::creature_animations::{CreatureRow, ReactionPace, tag_row};
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs};
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, SLICE_SUB_ID, paths_of};
 use nw_formats::mannequin::{
-    ActionList, AnimDatabase, CageGrid, ControllerDef, Fragment, GridList, TagDefinition,
+    ActionList, AnimDatabase, CageGrid, CageWorld, Condition, ControllerDef, Fragment, GridList,
+    Node, TagDefinition, parse_tree, reaction_table,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 
@@ -489,6 +490,27 @@ pub fn weapon_item(root: &Element) -> Option<String> {
     hand_item_in(&all, MAIN_HAND_SLOT).or_else(|| hand_item_in(&all, MOUTH_SLOT))
 }
 
+/// Undying (T147): the ammo slots of a creature paperdoll: the slot number and the `AmmoSlot`
+/// text a `CAGE-RangedAttack` clip names it by (`PaperdollSlotTypes`; Observed: the shipwrecked
+/// ghost holds `ShotT2` in slot 13, the bowmen `Arrow_AI` in slot 12).
+pub const AMMO_SLOTS: [(u32, &str); 4] = [
+    (12, "PaperdollSlotTypes::ARROW_AMMO_SLOT"),
+    (13, "PaperdollSlotTypes::CARTRIDGE_AMMO_SLOT"),
+    (14, "PaperdollSlotTypes::QUICK_SLOT_1"),
+    (15, "PaperdollSlotTypes::QUICK_SLOT_2"),
+];
+
+/// Undying (T147): the items of the ammo slots ([`AMMO_SLOTS`]) of the creature slice `root`'s
+/// paperdoll, each with its slot's `AmmoSlot` text.
+pub fn ammo_items(root: &Element) -> Vec<(&'static str, String)> {
+    let mut all = Vec::new();
+    descendants(root, &mut all);
+    AMMO_SLOTS
+        .iter()
+        .filter_map(|(slot, name)| hand_item_in(&all, *slot).map(|item| (*name, item)))
+        .collect()
+}
+
 /// The item of paperdoll slot `hand` among the elements `all` of a slice.
 fn hand_item_in(all: &[&Element], hand: u32) -> Option<String> {
     let item_crc = lowercase_crc32(ITEM_NAME_FIELD);
@@ -723,6 +745,138 @@ pub fn grid_action_lists<'a>(
         .collect())
 }
 
+/// The action whose `SetReactionFragment` plays a creature's full-body reactions.
+const REACTION_ACTION: &str = "Reaction";
+const ACTION_ELEMENT: &str = "Action";
+const ACTION_NAME_ATTRIBUTE: &str = "Name";
+const SET_REACTION_ELEMENT: &str = "SetReactionFragment";
+const REACTION_TABLE_ATTRIBUTE: &str = "ReactionTablePath";
+/// A `SetReactionFragment` option that plays while its named condition holds.
+const CONDITIONAL_OPTION: &str = "Conditional";
+const DEFAULT_OPTION: &str = "Default";
+
+/// The `Reaction` actions of action list `tree`.
+fn reaction_actions(tree: &Node) -> Vec<&Node> {
+    let mut actions = Vec::new();
+    tree.descendants(ACTION_ELEMENT, &mut actions);
+    actions.retain(|action| {
+        action
+            .attribute(ACTION_NAME_ATTRIBUTE)
+            .is_some_and(|name| name.eq_ignore_ascii_case(REACTION_ACTION))
+    });
+    actions
+}
+
+/// The `SetReactionFragment` options of `action`, in file order.
+fn reaction_options(action: &Node) -> Vec<&Node> {
+    let mut sets = Vec::new();
+    action.descendants(SET_REACTION_ELEMENT, &mut sets);
+    sets.into_iter().flat_map(|set| &set.children).collect()
+}
+
+/// The named condition of a reaction table that holds for a hit the creature's block took.
+const BLOCKED_CONDITION: &str = "blocked";
+
+/// A melee hit from straight ahead on a creature with tags `tags`, which its block took when
+/// `blocked`: every other test fails.
+struct FrontHit<'a> {
+    tags: &'a [String],
+    blocked: bool,
+}
+
+impl CageWorld for FrontHit<'_> {
+    fn tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
+    }
+    fn marker(&self, _marker: &str) -> bool {
+        false
+    }
+    fn input(&self, _input: &str) -> bool {
+        false
+    }
+    fn damaged_by_angle(&self, min_deg: i32, max_deg: i32) -> bool {
+        min_deg <= 0 && 0 <= max_deg
+    }
+    fn external(&self, name: &str) -> bool {
+        self.blocked && name.eq_ignore_ascii_case(BLOCKED_CONDITION)
+    }
+}
+
+/// `condition` with the named conditions of `list` in place of its external ones.
+fn with_named(condition: Condition, list: &ActionList) -> Condition {
+    match condition {
+        Condition::All(parts) => {
+            Condition::All(parts.into_iter().map(|part| with_named(part, list)).collect())
+        }
+        Condition::Any(parts) => {
+            Condition::Any(parts.into_iter().map(|part| with_named(part, list)).collect())
+        }
+        Condition::Not(part) => Condition::Not(Box::new(with_named(*part, list))),
+        // The hit fact stays for the hit to decide ([`FrontHit::external`]).
+        Condition::External(name) if name.eq_ignore_ascii_case(BLOCKED_CONDITION) => {
+            Condition::External(name)
+        }
+        Condition::External(name) => list
+            .resolved_condition(&name)
+            .unwrap_or(Condition::External(name)),
+        other => other,
+    }
+}
+
+/// Undying (mob behaviour 3): the rows of the reaction table that the `Reaction` action of a
+/// creature of grid `lists` plays, that hold for a hit from the front on it with tags `tags`
+/// ([`CreatureRow::reactions`]), a hit its block took when `blocked` (Undying, mob behaviour
+/// 4: [`CreatureRow::blocked_reactions`]). The table is that of the action's first
+/// `Conditional` option whose condition holds, else of its `Default`; the action lists are
+/// `trees` and `action_lists`, the tables `tables`, by pak path.
+fn creature_reactions(
+    lists: &[GridList],
+    trees: &HashMap<String, Node>,
+    action_lists: &HashMap<String, ActionList>,
+    tables: &HashMap<String, Vec<u8>>,
+    (tags, blocked): (&[String], bool),
+) -> Vec<(Option<u32>, String)> {
+    let hit = FrontHit { tags, blocked };
+    let table = lists
+        .iter()
+        .filter(|list| list.names(REACTION_ACTION))
+        .find_map(|list| {
+            let path = list.pak_path();
+            let action = reaction_actions(trees.get(&path)?).into_iter().next()?;
+            let named = action_lists.get(&path);
+            let options = reaction_options(action);
+            let holds = |option: &&Node| {
+                option.name == CONDITIONAL_OPTION
+                    && option
+                        .attribute(ACTION_NAME_ATTRIBUTE)
+                        .and_then(|name| named?.resolved_condition(name))
+                        .is_some_and(|condition| condition.holds_in(&hit))
+            };
+            options
+                .iter()
+                .copied()
+                .find(holds)
+                .or_else(|| {
+                    options
+                        .iter()
+                        .copied()
+                        .find(|option| option.name == DEFAULT_OPTION)
+                })?
+                .attribute(REACTION_TABLE_ATTRIBUTE)
+                .map(nw_formats::mannequin::pak_path)
+        });
+    let Some(text) = table.and_then(|table| text_of(tables.get(&table))) else {
+        return Vec::new();
+    };
+    let (Ok(rows), Ok(list)) = (reaction_table(text), ActionList::parse(text)) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter(|row| with_named(row.condition.clone(), &list).holds_in(&hit))
+        .map(|row| (row.power_level, row.fragment))
+        .collect()
+}
+
 /// Builds the rows of the creatures of `prefabs` from `source`, with the weapon tags of
 /// `tables`.
 ///
@@ -761,6 +915,21 @@ pub fn build_rows(
         })
         .collect();
     let action_lists = grid_action_lists(source, grids.values().map(Vec::as_slice))?;
+    let list_paths: HashSet<String> = grids.values().flatten().map(GridList::pak_path).collect();
+    let list_trees: HashMap<String, Node> = read_entries(source, &list_paths)?
+        .into_iter()
+        .filter_map(|(path, bytes)| {
+            Some((path, parse_tree(std::str::from_utf8(&bytes).ok()?).ok()?))
+        })
+        .collect();
+    let table_paths: HashSet<String> = list_trees
+        .values()
+        .flat_map(reaction_actions)
+        .flat_map(reaction_options)
+        .filter_map(|option| option.attribute(REACTION_TABLE_ATTRIBUTE))
+        .map(nw_formats::mannequin::pak_path)
+        .collect();
+    let reaction_tables = read_entries(source, &table_paths)?;
     let tag_files: HashSet<String> = controllers
         .values()
         .map(|def| def.tags_file.to_lowercase())
@@ -836,6 +1005,26 @@ pub fn build_rows(
                 reaction_paces(database, &controller.fragments, &default_tags, &lengths)
             })
             .unwrap_or_default();
+        let reactions = creature_reactions(
+            lists,
+            &list_trees,
+            &action_lists,
+            &reaction_tables,
+            (&default_tags, false),
+        );
+        let blocked_reactions = creature_reactions(
+            lists,
+            &list_trees,
+            &action_lists,
+            &reaction_tables,
+            (&default_tags, true),
+        );
+        // Kept only where the block changes a row.
+        let blocked_reactions = if blocked_reactions == reactions {
+            Vec::new()
+        } else {
+            blocked_reactions
+        };
         rows.push(CreatureRow {
             asset: name,
             slice: slice.clone(),
@@ -854,6 +1043,8 @@ pub fn build_rows(
             skin_gatherable: mannequin.skin_gatherable.clone(),
             spawned_vitals: spawned.get(asset).cloned().unwrap_or_default(),
             weapon_animation_database: weapon.and_then(|weapon| weapon.animation_database.clone()),
+            reactions,
+            blocked_reactions,
         });
     }
     rows.sort_by(|left, right| left.asset.cmp(&right.asset));
@@ -867,6 +1058,100 @@ mod tests {
     use nw_formats::objectstream::write_object_stream;
 
     use super::*;
+
+    /// Retail `baseai_reaction.actionlist` (build 25810808), cut: the `Reaction` action and its
+    /// `Elite` option.
+    const BASEAI_REACTION: &str = r#"<ActionList><Actions>
+ <Action Name="Reaction" FragmentName="r_R2_F" ServerStarted="true"><Activities>
+  <SetReactionFragment>
+   <Default ReactionTablePath="SharedAssets/AI/BaseAI_ReactionTableHarness.actionlist" IsFullBody="true"/>
+   <Conditional Name="Elite" ReactionTablePath="SharedAssets/AI/DamnedEliteReactionTableHarness.actionlist" IsFullBody="true"/>
+  </SetReactionFragment>
+ </Activities></Action>
+</Actions><Conditions>
+ <IfMannequinTag Name="Elite" TagName="Elite"/>
+</Conditions></ActionList>"#;
+
+    /// Retail `baseai_reactiontableharness.actionlist`, cut: the crawler row, the blocked rows,
+    /// the front rows and a back row.
+    const BASEAI_TABLE: &str = r#"<ActionList><Reactions>
+ <ReactionTableData PowerLevel="*" Reaction="r_R2_F"><IfExternalCondition ConditionName="crawler_react"/></ReactionTableData>
+ <ReactionTableData PowerLevel="0" Reaction="r_B1_F"><IfExternalCondition ConditionName="blocked"/></ReactionTableData>
+ <ReactionTableData PowerLevel="0" Reaction="r_R1_F"><IfExternalCondition ConditionName="damaged_front"/></ReactionTableData>
+ <ReactionTableData PowerLevel="0" Reaction="r_R1_B"><IfExternalCondition ConditionName="damaged_back"/></ReactionTableData>
+ <ReactionTableData PowerLevel="2" Reaction="r_R2_F"><IfExternalCondition ConditionName="damaged_front"/></ReactionTableData>
+ <ReactionTableData PowerLevel="3" Reaction="r_R3_F"><IfExternalCondition ConditionName="damaged_front"/></ReactionTableData>
+ <ReactionTableData PowerLevel="*" Reaction="r_R3_F"/>
+</Reactions><Conditions>
+ <Or Name="damaged_front">
+  <IfDamagedByAngle Max="45.000000" Min="0.000000" Tolerance="0.010000"/>
+  <IfDamagedByAngle Max="0.000000" Min="-45.000000" Tolerance="0.010000"/>
+ </Or>
+ <Or Name="damaged_back">
+  <IfDamagedByAngle Max="180.000000" Min="135.000000" Tolerance="0.010000"/>
+  <IfDamagedByAngle Max="-135.000000" Min="-180.000000" Tolerance="0.010000"/>
+ </Or>
+ <IfDamaged Name="blocked" FailOnNoReactionDamage="true" RequireDamageWasBlocked="true"/>
+ <IfMannequinTag Name="crawler_react" TagName="Crawler"/>
+</Conditions></ActionList>"#;
+
+    /// Undying (mob behaviour 3): a creature keeps the rows of its `Reaction` action's table
+    /// that hold for an unblocked front hit with its tags; the crawler's tag picks `r_R2_F`
+    /// for every level (Observed: 502 of 524 crawler reactions `r_R2_F`, the rest `r_Stun`).
+    #[test]
+    fn a_creature_keeps_the_front_rows_of_its_reaction_table() {
+        let list = GridList {
+            path: "SharedAssets/AI/BaseAI_Reaction.actionlist".to_owned(),
+            aliased: vec![nw_formats::mannequin::GridAction {
+                name: REACTION_ACTION.to_owned(),
+                alias: None,
+            }],
+            weapon_classes: Vec::new(),
+        };
+        let path = list.pak_path();
+        let trees = HashMap::from([(path.clone(), parse_tree(BASEAI_REACTION).expect("list"))]);
+        let action_lists =
+            HashMap::from([(path, ActionList::parse(BASEAI_REACTION).expect("list"))]);
+        let tables = HashMap::from([(
+            "sharedassets/ai/baseai_reactiontableharness.actionlist".to_owned(),
+            BASEAI_TABLE.as_bytes().to_vec(),
+        )]);
+        let lists = [list];
+        let plain = creature_reactions(&lists, &trees, &action_lists, &tables, (&[], false));
+        let row = |level: Option<u32>, fragment: &str| (level, fragment.to_owned());
+        assert_eq!(
+            plain,
+            vec![
+                row(Some(0), "r_R1_F"),
+                row(Some(2), "r_R2_F"),
+                row(Some(3), "r_R3_F"),
+                row(None, "r_R3_F"),
+            ]
+        );
+        let crawler = creature_reactions(
+            &lists,
+            &trees,
+            &action_lists,
+            &tables,
+            (&["Crawler".to_owned()], false),
+        );
+        assert_eq!(crawler.first(), Some(&row(None, "r_R2_F")));
+        // An elite plays the elite table, which this test does not hold.
+        let elite = creature_reactions(
+            &lists,
+            &trees,
+            &action_lists,
+            &tables,
+            (&["Elite".to_owned()], false),
+        );
+        assert!(elite.is_empty());
+        // Undying (mob behaviour 4): a blocked hit reads the `blocked` rows first (Observed:
+        // player hits of power level 0 and 1 that a block took without breaking played `r_B1_F`
+        // 188 of 216 times).
+        let blocked = creature_reactions(&lists, &trees, &action_lists, &tables, (&[], true));
+        assert_eq!(blocked.first(), Some(&row(Some(0), "r_B1_F")));
+        assert_eq!(blocked.get(1), Some(&row(Some(0), "r_R1_F")));
+    }
 
     /// The database `text` without sub databases.
     fn parsed_database(text: &str) -> Option<AnimDatabase> {
@@ -1130,6 +1415,14 @@ mod tests {
         assert_eq!(
             weapon_item(&ghost).as_deref(),
             Some("Ghost_Shipwrecked_Weapon")
+        );
+        // Undying (T147): its ammo, by the `AmmoSlot` text of the clips.
+        assert_eq!(
+            ammo_items(&ghost),
+            [(
+                "PaperdollSlotTypes::CARTRIDGE_AMMO_SLOT",
+                "ShotT2".to_owned()
+            )]
         );
         let soldier = Element::with_children(
             0,

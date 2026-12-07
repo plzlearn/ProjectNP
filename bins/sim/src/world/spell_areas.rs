@@ -37,6 +37,7 @@ use nw_messages::{
 use nw_sim_core::{Position, mob_hit};
 
 use super::abilities::{Caster, ENEMY_TARGETS, FRIEND_TARGETS, SELF_TARGET};
+use super::area_blockers::area_reaches;
 use super::attack::Pace;
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref, unowned};
 use super::{Player, SimWorld};
@@ -352,7 +353,10 @@ impl SimWorld {
                     evicted.extend(spawned.evicted);
                 }
             }
+            // Undying (skillc): its hits push from its centre.
+            self.forced.origin = Some(area.centre);
             results.extend(self.area_pass(&mut area, now_ms));
+            self.forced.origin = None;
             if now_ms < area.ends_ms {
                 open.push(area);
             } else if area.spell.lasting_ms().is_some() && area.spell.clear_on_end {
@@ -628,10 +632,12 @@ impl SimWorld {
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let radius = area.spell.radius_m.unwrap_or(POINT_RADIUS_M);
         let effects = area.spell.status_effects.clone();
+        // Undying (T476): not through a closed barrier or gate, nor far over or under it.
+        let walls = self.closed_walls();
         let inside: Vec<(u64, Entity)> = self
             .foe_places(caster)
             .into_iter()
-            .filter(|(_, at, _)| at.horizontal_distance(area.centre) <= radius)
+            .filter(|(_, at, _)| area_reaches(&walls, area.centre, radius, *at))
             .filter_map(|(number, _, _)| Some((number, self.player_by_number(number)?)))
             .collect();
         let mut results = Vec::new();
@@ -684,7 +690,7 @@ impl SimWorld {
         let targets = area.spell.target_types.clone().unwrap_or_default();
         let effects = area.spell.status_effects.clone();
         if ENEMY_TARGETS.contains(&targets.as_str()) {
-            let inside = self.players_within(area.centre, radius);
+            let inside = self.players_in_area(area.centre, radius);
             for player in &inside {
                 let Some(number) = self
                     .world

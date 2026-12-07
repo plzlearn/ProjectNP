@@ -166,6 +166,16 @@ pub struct EventGrant {
     /// success events, 50 for `PVPFaction-V2_*`, 100 for `PVPFactionV2_*`, 200 for
     /// `PVPFaction+V2_*`, each of `FactionInfluenceSrc` `Missions`). 0 for an event without one.
     pub faction_influence: u64,
+    /// Undying (T125): `GameEventType` (`RidingObjectiveCompletion`), for the effects that raise
+    /// the progression of a type (`GameEventTypeTradeskillExpMod`).
+    pub event_type: Option<String>,
+    /// `StatusEffectId`: the effect one firing puts on the player (Observed: retail
+    /// `MusicReward_Amazing_Buff_03` gave `MusicBuff_GroupXPSharing_T4_Amazing`, activities
+    /// report).
+    pub status_effect: Option<String>,
+    /// `RemoveStatusEffectCategories`, lowercase: held effects of these end first
+    /// (`MusicReward_*`: `MusicBuff`).
+    pub remove_categories: Vec<String>,
 }
 
 impl EventGrant {
@@ -245,6 +255,17 @@ impl EventGrants {
                                 .faction_influence_amount
                                 .and_then(|amount| u64::try_from(amount).ok())
                                 .unwrap_or_default(),
+                            event_type: row
+                                .game_event_type
+                                .clone()
+                                .filter(|kind| !kind.trim().is_empty()),
+                            status_effect: row
+                                .status_effect_id
+                                .clone()
+                                .filter(|id| !id.trim().is_empty()),
+                            remove_categories: crate::status_effects::names(
+                                row.remove_status_effect_categories.as_deref(),
+                            ),
                         },
                     )
                 }),

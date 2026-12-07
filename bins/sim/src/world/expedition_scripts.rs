@@ -89,6 +89,8 @@ pub(super) enum TaskEvent {
     EncounterStarted(&'static str),
     /// A player used an object of this slice (its gather ended).
     ObjectUsed(&'static str),
+    /// Undying: the level's own flow sent the event of this name ([`super::depths`]).
+    Level(&'static str),
     /// The stage of this index (the encounter's `EncounterComponent`s in stream order, as
     /// [`super::encounter_roots`] numbers them) of the encounter of this slice succeeded.
     StageSucceeded(&'static str, usize),
@@ -116,6 +118,14 @@ const fn started(done: u8, slice: &'static str) -> EventTask {
     EventTask {
         done,
         event: TaskEvent::EncounterStarted(slice),
+    }
+}
+
+/// The task waiting at `done` ends when the level's flow sends event `name`.
+const fn level(done: u8, name: &'static str) -> EventTask {
+    EventTask {
+        done,
+        event: TaskEvent::Level(name),
     }
 }
 
@@ -214,7 +224,8 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             used(3, "interactobject_azothscipt_prototype_02"),
             started(5, "dg_enc_windsward_00_vestibule"),
             succeeded(6, "dg_enc_windsward_00_vestibule"),
-            used(7, "interactobject_pressureplate_ancient_locked"),
+            // Observed: at the last of the three glyphs (184.0 s), which starts the grunt.
+            started(7, "dg_enc_windsward_00_grunt"),
             started(9, "dg_enc_windsward_00_chamber"),
             succeeded(10, "dg_enc_windsward_00_chamber"),
             stage_succeeded(11, "dg_enc_windsward_00_boss", 3),
@@ -361,6 +372,11 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
                 done: 7,
                 area: "AreaObjExplorePortal",
             },
+            // Undying: the first teleporter's arrival marker (EXP 319.775 s).
+            AreaTask {
+                done: 8,
+                area: "AreaCoreRoomTP00",
+            },
             AreaTask {
                 done: 10,
                 area: "AreaR3TP2Exit",
@@ -368,10 +384,6 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
             AreaTask {
                 done: 14,
                 area: "AreaObjDefeatPriest",
-            },
-            AreaTask {
-                done: 16,
-                area: "AreaCoreRoomTP01",
             },
             AreaTask {
                 done: 18,
@@ -385,8 +397,18 @@ pub(super) const EXPEDITION_SCRIPTS: [ExpeditionScript; 12] = [
         event_tasks: &[
             used(2, "interactobject_switch_azothseal"),
             used(3, "interactobject_ancient_artifact_locked"),
+            // Undying (retail EXP-The-Depths, June run): `Door_03`'s use (231.495 s), the
+            // way to Thorpe (246.83 s), the core room's first visit (356.04 s), the ring
+            // (428.906 s), `Door_05`'s use (444.47 s) and the return to the core room
+            // (645.2 s); the return's marker is no area task: the room is fought in before.
+            used(5, "interactobject_gate_ancient_tall_seal"),
+            level(6, super::depths::SEARCH_THORPE),
+            level(9, super::depths::CORE_CLEARED),
+            level(11, super::depths::RING_DONE),
+            used(12, "interactobject_gate_ancient_tall_seal_locked"),
             used(13, "interactobject_switch_azothseal_locked"),
             succeeded(15, "dg_enc_restlessshores_01_corruptedpriest"),
+            level(16, super::depths::CORE_RETURN),
             started(17, "dg_enc_restlessshores_01_core_01"),
             succeeded(19, "dg_enc_restlessshores_01_bear_00"),
             used(20, "interactobject_minormonolith"),
@@ -1057,7 +1079,8 @@ mod tests {
 
     /// Every event tie waits before the run's end, the ties of a script in rising order; 118
     /// ties in the twelve expeditions: batch E2's 115 of 113 steps and F2's three stage ties
-    /// (Amrine's vestibule starts at 5 and succeeds at 6, retail runs 2, 29 and 38).
+    /// (Amrine's vestibule starts at 5 and succeeds at 6, retail runs 2, 29 and 38); Undying:
+    /// six more of The Depths' level flow (124).
     #[test]
     fn the_event_tasks_end_before_the_run_does() {
         for script in &EXPEDITION_SCRIPTS {
@@ -1082,7 +1105,7 @@ mod tests {
             .iter()
             .map(|script| script.event_tasks.len())
             .sum();
-        assert_eq!(ties, 118);
+        assert_eq!(ties, 124);
         let amrine = expedition_script("DungeonAmrine").expect("Amrine");
         assert_eq!(
             amrine.event_tasks[1..3],

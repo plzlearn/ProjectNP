@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
-    AbilityCast, AbilityList, FragmentMarker, FragmentRow, FragmentTransition, HEARTGEM_CLASS,
+    AbilityCast, AbilityList, ClipCast, FragmentMarker, FragmentRow, FragmentTransition, HEARTGEM_CLASS,
     ListAction, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
 };
 use nw_content::player_attacks::stance_tags;
@@ -28,8 +28,8 @@ use nw_formats::mannequin::{
 
 use crate::melee_shapes::{WeaponBody, ends_in_loop, ms};
 use crate::player_attacks::{
-    AnimationSources, BundleRows, NAMED_CLIP, NAMED_CLIP_NAME, WeaponStance, fragment_attack,
-    weapon_body,
+    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, NO_HIT_CLIP,
+    NO_PROJECTILE_SPELL, SPELL_NAME, WeaponStance, fragment_attack, weapon_body,
 };
 
 /// Milliseconds per second.
@@ -409,7 +409,12 @@ fn tested_ids(condition: &Condition, cooldowns: &mut Vec<String>, costs: &mut Ve
 /// its `body`: its player and attach database entries for those tags, length, scopes, markers,
 /// transitions and hit. `None` when neither database has an entry for them.
 fn fragment_row(
-    (sources, rows, action_list): (&AnimationSources, &BundleRows, &ActionList),
+    (sources, rows, data, action_list): (
+        &AnimationSources,
+        &BundleRows,
+        &AbilityRows<'_>,
+        &ActionList,
+    ),
     (weapon, body): (
         Option<&WeaponStance>,
         Option<&Result<Option<WeaponBody<'_>>, String>>,
@@ -417,6 +422,7 @@ fn fragment_row(
     action_name: &str,
     fragment_name: &str,
     entry: &[&str],
+    skipped: &mut Vec<(String, String)>,
 ) -> Option<FragmentRow> {
     let player = sources.player_fragment_any_case(fragment_name, entry);
     let attach = weapon
@@ -443,6 +449,12 @@ fn fragment_row(
             action_name,
             fragment_name,
         )
+        .map_err(|why| {
+            // A fragment without a hit clip is no fault; a hit that cannot be built is.
+            if !why.ends_with(NO_HIT_CLIP) && !why.contains(NO_PROJECTILE_SPELL) {
+                skipped.push((format!("{action_name} {entry:?}"), why));
+            }
+        })
         .ok(),
         _ => None,
     };
@@ -462,8 +474,54 @@ fn fragment_row(
         loops: found.iter().any(|fragment| ends_in_loop(fragment)),
         markers: markers_of(&found),
         transitions: transitions_of(&found, action_list, &sources.actions),
+        casts: clip_casts((sources, rows, data), &found, entry, hit.is_some(), skipped),
         hit,
     })
+}
+
+/// The `CAGE-CastSpell` clips of `fragments` (the first that holds any: the weapon's attach
+/// entry, then the player's, as [`fragment_attack`] reads them) that play for `tags`, as clip
+/// casts by start. A clip whose spell the fragment's hit fires is left out (with `has_hit`, a
+/// spell with a damage row, ranged attack and prefab: [`BundleRows::fires_as_hit`]), and so is
+/// a clip whose condition never holds for `tags`; a spell without a row goes into `skipped`.
+fn clip_casts(
+    (sources, rows, data): (&AnimationSources, &BundleRows, &AbilityRows<'_>),
+    fragments: &[&Fragment],
+    tags: &[&str],
+    has_hit: bool,
+    skipped: &mut Vec<(String, String)>,
+) -> Vec<ClipCast> {
+    let Some(fragment) = fragments
+        .iter()
+        .find(|fragment| fragment.clips_of(CAST_CLIP).next().is_some())
+    else {
+        return Vec::new();
+    };
+    let mut casts = Vec::new();
+    for clip in fragment.clips_of(CAST_CLIP) {
+        let condition = match sources.clip_play(clip, tags) {
+            ClipPlay::Always => None,
+            ClipPlay::When(condition) => Some(condition),
+            ClipPlay::Never => continue,
+        };
+        let Some(name) = clip.param(SPELL_NAME).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if has_hit && rows.fires_as_hit(name) {
+            continue;
+        }
+        let Some(spell) = data.spell(name, sources, skipped, true) else {
+            skipped.push((name.to_owned(), "cast clip spell: no row".to_owned()));
+            continue;
+        };
+        casts.push(ClipCast {
+            start_ms: ms(clip.start_s),
+            condition,
+            spell,
+        });
+    }
+    casts.sort_by_key(|cast| cast.start_ms);
+    casts
 }
 
 /// The ability list of the grid list `list`, whose action list is `action_list`.
@@ -502,11 +560,12 @@ fn list_of(
         for entry_tags in entry_tags_of(sources, &fragment_name, possible) {
             let entry: Vec<&str> = entry_tags.iter().map(String::as_str).collect();
             let row = fragment_row(
-                (sources, rows, action_list),
+                (sources, rows, data, action_list),
                 (weapon, body.as_ref()),
                 &action_name,
                 &fragment_name,
                 &entry,
+                skipped,
             );
             let Some(row) = row else {
                 continue;

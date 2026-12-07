@@ -293371,7 +293371,20 @@
         }
       },
       "length_ms": 1167,
-      "links": [],
+      "links": [
+        {
+          "from_ms": 267,
+          "until_ms": 967,
+          "starts_at_ms": 967,
+          "step": 0
+        },
+        {
+          "from_ms": 967,
+          "until_ms": 1167,
+          "starts_at_ms": null,
+          "step": 0
+        }
+      ],
       "can_transition_ms": null,
       "dodge_cancel_ms": [
         [
@@ -293390,10 +293403,10 @@
         ]
       ]
     },
-    "light_from_ms": 0,
+    "light_from_ms": 33,
     "heavy_from_ms": null,
     "heavy": null,
-    "charged_at_ms": 167,
+    "charged_at_ms": 667,
     "charged": {
       "action": "Fire_Staff_Cast_Heavy",
       "fragment": "Magic_Staff_Cast_Primary_C2",
@@ -293412,7 +293425,20 @@
         }
       },
       "length_ms": 1100,
-      "links": [],
+      "links": [
+        {
+          "from_ms": 267,
+          "until_ms": 900,
+          "starts_at_ms": 900,
+          "step": 0
+        },
+        {
+          "from_ms": 900,
+          "until_ms": 1100,
+          "starts_at_ms": null,
+          "step": 0
+        }
+      ],
       "can_transition_ms": null,
       "dodge_cancel_ms": [
         [
@@ -298902,7 +298928,20 @@
         }
       },
       "length_ms": 1167,
-      "links": [],
+      "links": [
+        {
+          "from_ms": 267,
+          "until_ms": 967,
+          "starts_at_ms": 967,
+          "step": 0
+        },
+        {
+          "from_ms": 967,
+          "until_ms": 1167,
+          "starts_at_ms": null,
+          "step": 0
+        }
+      ],
       "can_transition_ms": null,
       "dodge_cancel_ms": [
         [
@@ -298921,10 +298960,10 @@
         ]
       ]
     },
-    "light_from_ms": 0,
+    "light_from_ms": 33,
     "heavy_from_ms": null,
     "heavy": null,
-    "charged_at_ms": 167,
+    "charged_at_ms": 667,
     "charged": {
       "action": "Life_Staff_Cast_Heavy",
       "fragment": "Magic_Staff_Cast_Primary_C2",
@@ -298943,7 +298982,20 @@
         }
       },
       "length_ms": 1230,
-      "links": [],
+      "links": [
+        {
+          "from_ms": 267,
+          "until_ms": 900,
+          "starts_at_ms": 900,
+          "step": 0
+        },
+        {
+          "from_ms": 900,
+          "until_ms": 1230,
+          "starts_at_ms": null,
+          "step": 0
+        }
+      ],
       "can_transition_ms": null,
       "dodge_cancel_ms": [
         [
@@ -304433,7 +304485,20 @@
         }
       },
       "length_ms": 1167,
-      "links": [],
+      "links": [
+        {
+          "from_ms": 267,
+          "until_ms": 967,
+          "starts_at_ms": 967,
+          "step": 0
+        },
+        {
+          "from_ms": 967,
+          "until_ms": 1167,
+          "starts_at_ms": null,
+          "step": 0
+        }
+      ],
       "can_transition_ms": null,
       "dodge_cancel_ms": [
         [
@@ -304452,10 +304517,10 @@
         ]
       ]
     },
-    "light_from_ms": 0,
+    "light_from_ms": 33,
     "heavy_from_ms": null,
     "heavy": null,
-    "charged_at_ms": 167,
+    "charged_at_ms": 667,
     "charged": {
       "action": "Life_Staff_Cast_Heavy",
       "fragment": "Magic_Staff_Cast_Primary_C2",
@@ -304474,7 +304539,20 @@
         }
       },
       "length_ms": 1230,
-      "links": [],
+      "links": [
+        {
+          "from_ms": 267,
+          "until_ms": 900,
+          "starts_at_ms": 900,
+          "step": 0
+        },
+        {
+          "from_ms": 900,
+          "until_ms": 1230,
+          "starts_at_ms": null,
+          "step": 0
+        }
+      ],
       "can_transition_ms": null,
       "dodge_cancel_ms": [
         [

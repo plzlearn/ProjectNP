@@ -18,11 +18,20 @@
 //! parse; this server refuses to start instead, so no override is lost without notice. The
 //! table types of the retail lines are supported: [`LootLimitData`],
 //! [`CategoricalProgressionRankData`] and [`AfkModeData`]; a line for another type is refused.
+//!
+//! Undying (season screen, 2026-12-06): also [`SeasonPassRankData`] (row name `Level`) and
+//! [`SeasonsRewardsSeasonData`] (row name `SeasonId`), so our layers can empty the reward track
+//! and rename the season. Inferred: the client applies a line of any table type, as its
+//! managers of these tables are of the same template as the retail ones
+//! (`GameSystemDataManager<...>` RTTI); not seen live.
 
 use std::path::Path;
 
 use crate::Tables;
-use crate::generated::{AfkModeData, CategoricalProgressionRankData, LootLimitData};
+use crate::generated::{
+    AfkModeData, CategoricalProgressionRankData, LootLimitData, SeasonPassRankData,
+    SeasonsRewardsSeasonData,
+};
 use crate::table::{FromDatasheet, Table};
 
 /// Separates the entries of a line.
@@ -168,6 +177,10 @@ pub fn apply(
                 apply_to(&mut tables.categorical_progression_rank_data, line)
             }
             AfkModeData::TYPE_NAME => apply_to(&mut tables.afk_mode_data, line),
+            SeasonPassRankData::TYPE_NAME => apply_to(&mut tables.season_pass_rank_data, line),
+            SeasonsRewardsSeasonData::TYPE_NAME => {
+                apply_to(&mut tables.seasons_rewards_season_data, line)
+            }
             other => Err(DatatableOverrideError::UnsupportedType(other.to_owned())),
         }?;
     }
@@ -343,6 +356,48 @@ impl OverrideRow for AfkModeData {
                 self.update_player_population_check_delay_seconds = whole(value)?;
             }
             "WarnSeconds" => self.warn_seconds = whole(value)?,
+            _ => return Err(NOT_A_COLUMN),
+        }
+        Ok(())
+    }
+}
+
+impl OverrideRow for SeasonPassRankData {
+    fn key(&self) -> String {
+        self.level.to_string()
+    }
+
+    fn set(&mut self, column: &str, value: &str) -> Result<(), &'static str> {
+        match column {
+            // An empty reward id leaves the level without that reward.
+            "FreeRewardId" => self.free_reward_id = value.to_owned(),
+            "InfluenceCost" => self.influence_cost = whole(value)?,
+            "Level" => self.level = whole(value)?,
+            "MaximumInfluence" => self.maximum_influence = whole(value)?,
+            "PremiumRewardId" => self.premium_reward_id = optional_text(value),
+            _ => return Err(NOT_A_COLUMN),
+        }
+        Ok(())
+    }
+}
+
+impl OverrideRow for SeasonsRewardsSeasonData {
+    fn key(&self) -> String {
+        self.season_id.clone()
+    }
+
+    fn set(&mut self, column: &str, value: &str) -> Result<(), &'static str> {
+        match column {
+            "Description" => self.description = value.to_owned(),
+            "DisplayName" => self.display_name = value.to_owned(),
+            "FreshStartWorldGen" => self.fresh_start_world_gen = whole(value)?,
+            "Name" => self.name = value.to_owned(),
+            "PremiumEntitlementId" => self.premium_entitlement_id = value.to_owned(),
+            "PurchasedLevelsEntitlementId" => {
+                self.purchased_levels_entitlement_id = value.to_owned();
+            }
+            "SeasonId" => self.season_id = value.to_owned(),
+            "SeasonIndex" => self.season_index = whole(value)?,
             _ => return Err(NOT_A_COLUMN),
         }
         Ok(())
@@ -539,5 +594,82 @@ mod tests {
             refused("JavelinData_LootLimits,LootLimitData,GypsumGreen,IsReplicated:maybe"),
             DatatableOverrideError::Cell { .. }
         ));
+    }
+
+    #[test]
+    fn season_lines_empty_the_track_and_rename_the_season() {
+        let level = |level: i64, premium: Option<&str>| SeasonPassRankData {
+            free_reward_id: format!("S10_BattlePass_Free_{level:02}"),
+            influence_cost: 2750,
+            level,
+            maximum_influence: 2750,
+            premium_reward_id: premium.map(str::to_owned),
+        };
+        let mut tables = Tables {
+            season_pass_rank_data: vec![table(
+                "datatables/seasonsrewards/season10/javelindata_seasonpassdata_season10.datasheet",
+                vec![level(0, None), level(1, Some("S10_BattlePass_Premium_01"))],
+            )],
+            seasons_rewards_season_data: vec![table(
+                "datatables/seasonsrewards/javelindata_seasondata.datasheet",
+                vec![SeasonsRewardsSeasonData {
+                    description: "@data_season_10_desc".to_owned(),
+                    display_name: "@data_season_10_display_name".to_owned(),
+                    fresh_start_world_gen: 3,
+                    name: "@data_season_10_name".to_owned(),
+                    premium_entitlement_id: "Entitlement_SeasonPassPurchase_Season10".to_owned(),
+                    purchased_levels_entitlement_id: "Entitlement_SeasonPassLevels_Season10"
+                        .to_owned(),
+                    season_id: "Season10".to_owned(),
+                    season_index: 10,
+                }],
+            )],
+            seasons_reward_data: vec![table(
+                "datatables/seasonsrewards/season10/javelindata_rewarddata_season10.datasheet",
+                vec![crate::generated::SeasonsRewardData {
+                    display_item_id: None,
+                    entitlement_ids: None,
+                    flip_world_tag_check_to_exclude: None,
+                    is_high_value: None,
+                    item_id: Some("SomeItem".to_owned()),
+                    limiting_entitlement_id: None,
+                    requires_premium: None,
+                    requires_world_tags: None,
+                    reward_id: "S10_BattlePass_Free_01".to_owned(),
+                    reward_index: 1,
+                    reward_type: "BattlePass_Free".to_owned(),
+                    seasons_xp: None,
+                }],
+            )],
+            ..Tables::default()
+        };
+        let before = crate::seasons::SeasonCatalog::from_tables(&tables);
+        assert_eq!(
+            before.rewards[0].level,
+            Some(1),
+            "the track gives it at level 1"
+        );
+        let lines = parsed(&[
+            "JavelinData_SeasonPassData_Season10, SeasonPassRankData, 0, FreeRewardId:, PremiumRewardId:",
+            "JavelinData_SeasonPassData_Season10, SeasonPassRankData, 1, FreeRewardId:, PremiumRewardId:",
+            "JavelinData_SeasonData, SeasonsRewardsSeasonData, Season10, Name:Seasonal Rewards",
+        ]);
+        apply(&mut tables, &lines).expect("applied");
+        for row in &tables.season_pass_rank_data[0].rows {
+            assert_eq!(
+                (
+                    row.free_reward_id.as_str(),
+                    row.premium_reward_id.as_deref()
+                ),
+                ("", None)
+            );
+            assert_eq!(row.maximum_influence, 2750, "the levels stay");
+        }
+        assert_eq!(
+            tables.seasons_rewards_season_data[0].rows[0].name,
+            "Seasonal Rewards"
+        );
+        let catalog = crate::seasons::SeasonCatalog::from_tables(&tables);
+        assert_eq!(catalog.rewards[0].level, None, "no level gives it any more");
     }
 }

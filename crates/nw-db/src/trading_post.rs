@@ -462,6 +462,9 @@ pub struct Delivery {
 /// A delivery a sim took, with its order as it is after the take.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TakenDelivery {
+    /// Undying: its row (`delivery_id`), which [`settle_deliveries`] removes; 0 for one
+    /// [`take_deliveries`] already removed.
+    pub id: i64,
     /// The delivery.
     pub delivery: Delivery,
     /// The order; `None` for a delivery without one.
@@ -516,6 +519,14 @@ struct OrderRow {
 }
 
 /// The columns of a delivery row joined with its order.
+/// Undying: a delivery row with its id ([`peek_deliveries`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct IdDeliveryRow {
+    delivery_id: i64,
+    #[sqlx(flatten)]
+    row: DeliveryRow,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct DeliveryRow {
     character_id: Uuid,
@@ -1411,10 +1422,187 @@ async fn try_take_deliveries(
             }),
         )
         .await?;
-        taken.push(TakenDelivery { delivery, order });
+        taken.push(TakenDelivery {
+            id: 0,
+            delivery,
+            order,
+        });
     }
     transaction.commit().await?;
     Ok(taken)
+}
+
+/// The columns of a delivery row ([`DeliveryRow`]).
+const DELIVERY_COLUMNS: &str = "character_id, contract_id, notice, coins, item_id, quantity, \
+     completed_count, request_id, gear_score, durability, perks, bound, dye, appearance, skin_dye";
+
+/// Undying (T082): the deliveries owed to `characters` but those of the rows `skip` (a sim gave
+/// them and settles them), oldest first, each with its order as it is after its settle (a fully
+/// completed order whose proceeds its creator takes is resolved then). Nothing is removed: the
+/// sim gives them and stores the character with their removal in one transaction
+/// ([`settle_deliveries`]), so a sim that stops between leaves them owed, neither lost nor
+/// doubled.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails.
+pub async fn peek_deliveries(
+    world: &PgPool,
+    characters: &[Uuid],
+    skip: &[i64],
+) -> Result<Vec<TakenDelivery>, DbError> {
+    let rows: Vec<IdDeliveryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT delivery_id, {DELIVERY_COLUMNS} FROM trading_post_delivery \
+         WHERE character_id = ANY($1) AND NOT (delivery_id = ANY($2)) ORDER BY delivery_id"
+    )))
+    .bind(characters)
+    .bind(skip)
+    .fetch_all(world)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = rows.iter().filter_map(|row| row.row.contract_id).collect();
+    let orders: Vec<OrderRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        order_columns!(),
+        " FROM trading_post_contract WHERE contract_id = ANY($1)"
+    ))
+    .bind(&ids)
+    .fetch_all(world)
+    .await?;
+    let orders: Vec<Order> = orders
+        .into_iter()
+        .map(OrderRow::order)
+        .collect::<Result<_, _>>()?;
+    rows.into_iter()
+        .map(|row| {
+            let delivery = row.row.delivery()?;
+            let order = delivery
+                .order
+                .and_then(|id| orders.iter().find(|order| order.id == id).cloned())
+                .map(|order| settled_order(order, delivery.notice));
+            Ok(TakenDelivery {
+                id: row.delivery_id,
+                delivery,
+                order,
+            })
+        })
+        .collect()
+}
+
+/// `order` as the settle of a delivery of `notice` leaves it: a completed order whose proceeds
+/// are taken is resolved ([`settle_deliveries`]).
+fn settled_order(mut order: Order, notice: DeliveryNotice) -> Order {
+    if notice == DeliveryNotice::FullyCompleted && order.status == OrderStatus::Completed {
+        order.status = OrderStatus::Resolved;
+        order.version = order.version.saturating_add(1);
+    }
+    order
+}
+
+/// Undying (T082): settles deliveries a sim gave, in one transaction: removes the rows `ids`,
+/// resolves the fully completed orders whose proceeds they held, audits each, owes `leftovers`
+/// again (what the character could not receive) and stores `save`, the character's state with
+/// them. `Ok(false)` when a row is gone (another sim settled it): nothing is stored.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails (nothing is stored).
+pub async fn settle_deliveries(
+    world: &PgPool,
+    ids: &[i64],
+    leftovers: &[Delivery],
+    save: Option<&CharacterSave>,
+) -> Result<bool, DbError> {
+    with_retries!(try_settle_deliveries(world, ids, leftovers, save))
+}
+
+async fn try_settle_deliveries(
+    world: &PgPool,
+    ids: &[i64],
+    leftovers: &[Delivery],
+    save: Option<&CharacterSave>,
+) -> Result<bool, DbError> {
+    let mut transaction = serializable(world).await?;
+    let rows: Vec<DeliveryRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM trading_post_delivery WHERE delivery_id = ANY($1) RETURNING {DELIVERY_COLUMNS}"
+    )))
+    .bind(ids)
+    .fetch_all(&mut *transaction)
+    .await?;
+    if rows.len() != ids.len() {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+    let deliveries: Vec<Delivery> = rows
+        .into_iter()
+        .map(DeliveryRow::delivery)
+        .collect::<Result<_, _>>()?;
+    let finished: Vec<Uuid> = deliveries
+        .iter()
+        .filter(|delivery| delivery.notice == DeliveryNotice::FullyCompleted)
+        .filter_map(|delivery| delivery.order)
+        .collect();
+    sqlx::query(
+        "UPDATE trading_post_contract SET status = $2, version = version + 1, \
+         updated_at = now() WHERE contract_id = ANY($1) AND status = $3",
+    )
+    .bind(&finished)
+    .bind(STATUS_RESOLVED)
+    .bind(STATUS_COMPLETED)
+    .execute(&mut *transaction)
+    .await?;
+    for (delivery, sign) in deliveries
+        .iter()
+        .map(|delivery| (delivery, 1_i32))
+        .chain(leftovers.iter().map(|delivery| (delivery, -1_i32)))
+    {
+        audit(
+            &mut transaction,
+            AUDIT_DELIVERED,
+            delivery.character,
+            None,
+            delivery.order,
+            i64::from(sign) * signed(delivery.coins, "coins")?,
+            delivery.item.as_ref().map(|(item, quantity)| {
+                (
+                    item.as_str(),
+                    sign * i32::try_from(*quantity).unwrap_or(i32::MAX),
+                    &delivery.rolls,
+                )
+            }),
+        )
+        .await?;
+    }
+    for leftover in leftovers {
+        deliver(&mut transaction, leftover).await?;
+    }
+    if let Some(save) = save {
+        save_characters_in(&mut transaction, std::slice::from_ref(save)).await?;
+    }
+    transaction.commit().await?;
+    Ok(true)
+}
+
+/// Undying (T068): the open orders of the world at `now_ms`, buy and sell: the trading post
+/// state's `totalBuyContracts` and `totalSellContracts`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails.
+pub async fn count_open_orders(world: &PgPool, now_ms: u64) -> Result<(u32, u32), DbError> {
+    let (buy, sell): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE kind = $2), count(*) FILTER (WHERE kind = $3) \
+         FROM trading_post_contract WHERE status = $1 AND expires_at > to_timestamp($4)",
+    )
+    .bind(STATUS_AVAILABLE)
+    .bind(OrderKind::Buy.column())
+    .bind(OrderKind::Sell.column())
+    .bind(seconds(now_ms))
+    .fetch_one(world)
+    .await?;
+    Ok((unsigned(buy, "buy orders")?, unsigned(sell, "sell orders")?))
 }
 
 /// Owes `deliveries` again: the parts of taken deliveries the character could not receive (a
@@ -1770,6 +1958,86 @@ mod infra_tests {
             Some(("BeeswaxT1".to_owned(), 2))
         );
         assert_eq!(again, Err(OrderRefusal::NotOpen));
+    }
+
+    /// Undying (T082): a peek leaves the delivery owed; its settle removes it with the
+    /// character's state in one transaction, and a second settle of the same row stores nothing.
+    #[tokio::test]
+    async fn a_settle_removes_the_given_delivery_with_the_character_state() {
+        let (peeked, skipped, settled, after, stored_state, again, counts) =
+            with_test_schema(async |pool| {
+                WORLD_MIGRATOR.run(pool).await.expect("migrate");
+                let seller = character(pool, "Seller").await;
+                let buyer = character(pool, "Buyer").await;
+                let posted = post_order(pool, &order(OrderKind::Sell, seller, 2), None)
+                    .await
+                    .expect("post")
+                    .expect("posted");
+                let counts = count_open_orders(pool, NOW_MS).await.expect("count");
+                complete_order(
+                    pool,
+                    posted.id,
+                    buyer,
+                    2,
+                    RATE,
+                    Uuid::new_v4(),
+                    (&SavedItemRolls::default(), None),
+                    NOW_MS,
+                )
+                .await
+                .expect("complete")
+                .expect("completed");
+                let peeked = peek_deliveries(pool, &[seller], &[]).await.expect("peek");
+                let ids: Vec<i64> = peeked.iter().map(|taken| taken.id).collect();
+                let skipped = peek_deliveries(pool, &[seller], &ids).await.expect("skip");
+                let coins = peeked[0].delivery.coins;
+                let settled = settle_deliveries(
+                    pool,
+                    &ids,
+                    &[],
+                    Some(&state(seller, coins, "WoodT1", 1, NOW_MS)),
+                )
+                .await
+                .expect("settle");
+                let after = peek_deliveries(pool, &[seller], &[]).await.expect("after");
+                let stored_state = stored(pool, seller).await;
+                let again = settle_deliveries(
+                    pool,
+                    &ids,
+                    &[],
+                    Some(&state(seller, 2 * coins, "WoodT1", 1, NOW_MS + 1)),
+                )
+                .await
+                .expect("again");
+                (
+                    peeked,
+                    skipped.len(),
+                    settled,
+                    after.len(),
+                    stored_state,
+                    again,
+                    counts,
+                )
+            })
+            .await;
+        assert_eq!(counts, (0, 1), "one open sell order");
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(
+            peeked[0].order.as_ref().map(|order| order.status),
+            Some(OrderStatus::Resolved),
+            "as its settle leaves it"
+        );
+        assert_eq!(skipped, 0, "a row given is not taken again");
+        assert!(settled);
+        assert_eq!(after, 0, "the row is gone with the save");
+        assert_eq!(
+            stored_state,
+            (
+                peeked[0].delivery.coins,
+                Some(("WoodT1".to_owned(), 1))
+            )
+        );
+        assert!(!again, "a row settled once stores nothing the second time");
     }
 
     #[tokio::test]

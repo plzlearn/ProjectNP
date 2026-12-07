@@ -34,6 +34,7 @@ impl PgAccounts {
 fn store_error(error: DbError) -> StoreError {
     match error {
         DbError::DuplicateUsername => StoreError::DuplicateUsername,
+        DbError::DuplicateEmail => StoreError::DuplicateEmail,
         DbError::DuplicateCharacterName => StoreError::DuplicateCharacterName,
         other => StoreError::unavailable(other),
     }
@@ -173,6 +174,183 @@ impl AccountStore for PgAccounts {
             .map_err(store_error)
     }
 
+    async fn create_password_account_with_email(
+        &self,
+        username: &str,
+        password_hash: &str,
+        email: &crate::pii::Sealed,
+    ) -> Result<Account, StoreError> {
+        let email = nw_db::SealedRef {
+            hash: &email.hash,
+            enc: &email.enc,
+        };
+        nw_db::create_password_account_with_email(&self.pool, username, password_hash, Some(email))
+            .await
+            .map_err(store_error)
+    }
+
+    async fn account_has_email(&self, account_id: Uuid) -> Result<bool, StoreError> {
+        nw_db::account_has_email(&self.pool, account_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn add_account_email(
+        &self,
+        account_id: Uuid,
+        email: &crate::pii::Sealed,
+    ) -> Result<bool, StoreError> {
+        let email = nw_db::SealedRef {
+            hash: &email.hash,
+            enc: &email.enc,
+        };
+        nw_db::add_account_email(&self.pool, account_id, email)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn record_ip(&self, account_id: Uuid, ip: &crate::pii::Sealed) -> Result<(), StoreError> {
+        let ip = nw_db::SealedRef {
+            hash: &ip.hash,
+            enc: &ip.enc,
+        };
+        nw_db::record_account_ip(&self.pool, account_id, ip)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn value_ban(
+        &self,
+        kind: nw_db::BanKind,
+        hash: [u8; 32],
+    ) -> Result<Option<String>, StoreError> {
+        Ok(nw_db::active_value_ban(&self.pool, kind, &hash)
+            .await
+            .map_err(store_error)?
+            .map(|ban| ban.reason))
+    }
+
+    async fn account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
+        account_by_id(&self.pool, account_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn second_factor(
+        &self,
+        account_id: Uuid,
+    ) -> Result<Option<nw_db::SecondFactorRow>, StoreError> {
+        nw_db::second_factor_state(&self.pool, account_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn set_enrol_secret(&self, account_id: Uuid, enc: &[u8]) -> Result<(), StoreError> {
+        nw_db::set_enrol_secret(&self.pool, account_id, enc)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn confirm_totp(
+        &self,
+        account_id: Uuid,
+        step: i64,
+        recovery_hashes: &[[u8; 32]],
+    ) -> Result<bool, StoreError> {
+        nw_db::confirm_totp(&self.pool, account_id, step, recovery_hashes)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn accept_totp_step(&self, account_id: Uuid, step: i64) -> Result<bool, StoreError> {
+        nw_db::accept_totp_step(&self.pool, account_id, step)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn use_recovery_code(
+        &self,
+        account_id: Uuid,
+        hash: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        nw_db::use_recovery_code(&self.pool, account_id, &hash)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn second_factor_failure(
+        &self,
+        account_id: Uuid,
+        max_failures: u32,
+        lock_seconds: u64,
+    ) -> Result<Option<i64>, StoreError> {
+        nw_db::second_factor_failure(&self.pool, account_id, max_failures, lock_seconds)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn create_pending_login(
+        &self,
+        token_hash: [u8; 32],
+        account_id: Uuid,
+        ip_hash: [u8; 32],
+        purpose: nw_db::PendingPurpose,
+        expires_at: i64,
+    ) -> Result<(), StoreError> {
+        nw_db::create_pending_login(
+            &self.pool,
+            &token_hash,
+            account_id,
+            &ip_hash,
+            purpose,
+            expires_at,
+        )
+        .await
+        .map_err(store_error)
+    }
+
+    async fn pending_login(
+        &self,
+        token_hash: [u8; 32],
+    ) -> Result<Option<nw_db::PendingLogin>, StoreError> {
+        nw_db::pending_login(&self.pool, &token_hash)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn take_pending_login(&self, token_hash: [u8; 32]) -> Result<bool, StoreError> {
+        nw_db::take_pending_login(&self.pool, &token_hash)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn mark_session_verified(&self, token_hash: [u8; 32]) -> Result<(), StoreError> {
+        nw_db::mark_launcher_session_verified(&self.pool, &token_hash)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn session_verified(&self, token_hash: [u8; 32]) -> Result<bool, StoreError> {
+        nw_db::launcher_session_verified(&self.pool, &token_hash)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn security_event(
+        &self,
+        account_id: Uuid,
+        event: &str,
+        ip: Option<&crate::pii::Sealed>,
+    ) -> Result<(), StoreError> {
+        let ip = ip.map(|ip| nw_db::SealedRef {
+            hash: &ip.hash,
+            enc: &ip.enc,
+        });
+        nw_db::insert_security_event(&self.pool, account_id, event, ip)
+            .await
+            .map_err(store_error)
+    }
+
     async fn password_login(
         &self,
         username: &str,
@@ -245,6 +423,8 @@ mod tests {
         with_test_schema(async |pool| {
             GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
             contract::accounts(PgAccounts::new(pool.clone())).await;
+            contract::second_factor(PgAccounts::new(pool.clone())).await;
+            contract::emails(PgAccounts::new(pool.clone())).await;
         })
         .await;
     }

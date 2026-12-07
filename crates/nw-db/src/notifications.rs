@@ -6,6 +6,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -52,18 +53,26 @@ pub(crate) async fn save_character_notifications(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for &(notification, shown) in &notifications.shown {
-        let notification: i64 = to_column(notification, "notification")?;
-        let shown = i32::try_from(shown).map_err(|_| DbError::OutOfRange { field: "shown" })?;
-        sqlx::query(
-            "INSERT INTO character_notification (character_id, notification, shown) \
-             VALUES ($1, $2, $3)",
-        )
-        .bind(character_id)
-        .bind(notification)
-        .bind(shown)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let rows = notifications
+        .shown
+        .iter()
+        .map(|&(notification, shown)| {
+            let notification: i64 = to_column(notification, "notification")?;
+            let shown =
+                i32::try_from(shown).map_err(|_| DbError::OutOfRange { field: "shown" })?;
+            Ok((notification, shown))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_notification (character_id, notification, shown) ",
+        &rows,
+        |row, (notification, shown)| {
+            row.push_bind(character_id)
+                .push_bind(*notification)
+                .push_bind(*shown);
+        },
+    )
+    .await?;
     Ok(())
 }

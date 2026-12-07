@@ -3,6 +3,7 @@
 //! the live panel, on a loopback address, over HTTPS, or through the admin relay.
 
 pub mod access;
+pub mod accounts;
 pub mod assets;
 pub mod captures;
 pub mod config;

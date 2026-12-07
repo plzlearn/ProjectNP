@@ -72,8 +72,47 @@ const VERSIONS_PER_TIMELINE: u64 = 2;
 const ONE_INTERACTOR: u32 = 1;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
+/// Undying (dng-amrine2): how near a plate's middle a player stands on it. Observed (retail
+/// `EXP-Amrine Excavation`): PressureGlyph went 8 as the player came onto it (202.3 s) and
+/// flickered to 4 and back with the player 1.58 m from its middle (207.9 to 208.0 s).
+const PLATE_REACH_M: f32 = 1.75;
+/// The height within which a player stands on a plate.
+const PLATE_HEIGHT_M: f32 = 2.5;
+
+/// The levels whose pressure plates a player's standing uses ([`LevelGates::plates_stepped`]):
+/// Amrine only for now (other levels' plates are their agents' to check).
+const PLATE_LEVELS: [&str; 1] = ["nw_dungeon_windsward_00"];
+
+/// Whether `slice` is a pressure plate (Amrine's glyphs).
+fn is_plate(slice: &str) -> bool {
+    slice.contains("pressureplate")
+}
 /// Half of an angle.
 const HALF: f32 = 0.5;
+
+/// Mined stage-start rules the sim drops: (script slice end, gate, encounter, stage). The miner
+/// paired a gate change with a stage start of the same tick that did not cause it. Observed:
+/// Starstone's `DoorBossObelisk` stayed locked (128) from its first card (339 s), turned 4 at
+/// 360.171 s and opened (8) only at a player's 15 s use (406.2 -> 421.2 s); the crypt door
+/// encounter started after it (421 s; `EXP-Starstone-Barrows`, post 1566049684898713680). Bug
+/// before: the crypt door's `Wave_0` starts with the instance, so the door opened at once.
+const IGNORED_STAGE_RULES: [(&str, &str, &str, &str); 1] = [(
+    "shatteredobeliskdungeon.dynamicslice",
+    "DoorBossObelisk",
+    "EncounterCryptDoor",
+    "Wave_0",
+)];
+
+/// Whether the mined `rule` of gate `gate` in level script `script_slice` is one of
+/// [`IGNORED_STAGE_RULES`].
+fn ignored_rule(script_slice: &str, gate: &str, rule: &GateRule) -> bool {
+    let Trigger::StageStarted { encounter, stage } = &rule.when else {
+        return false;
+    };
+    IGNORED_STAGE_RULES.iter().any(|(slice_end, name, by, at)| {
+        script_slice.ends_with(slice_end) && gate == *name && encounter == by && stage == at
+    })
+}
 
 /// What the level script did in one tick that a gate rule can name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +185,8 @@ struct LiveGate {
     closed_by: Option<String>,
     /// Its slot key in [`super::crafting::Stations`].
     number: Option<u64>,
+    /// Undying (dng-amrine2): a pressure plate a player stood on ([`LevelGates::plates_stepped`]).
+    stepped: bool,
 }
 
 /// The gatherable state member of component `component`.
@@ -226,6 +267,7 @@ impl LiveGate {
             end: None,
             closed_by: None,
             number: None,
+            stepped: false,
         }
     }
 
@@ -369,12 +411,16 @@ pub(super) struct LevelGates {
     rules: Vec<(usize, GateRule)>,
     /// Switches used since the last step.
     switches_used: Vec<String>,
+    /// Undying (dng-amrine2): a player standing on its plates uses them ([`PLATE_LEVELS`]).
+    plates: bool,
     /// Switches whose use began since the last step.
     switches_started: Vec<String>,
     /// The encounter statuses of the last step.
     watch: EncounterWatch,
     /// The solids of the standing gates.
     solids: ShownSolids,
+    /// Undying: events of the level's own flow for the next step ([`super::depths`]).
+    pending: Vec<ScriptEvent>,
 }
 
 impl LevelGates {
@@ -403,7 +449,12 @@ impl LevelGates {
                 None => Entry::Absent,
             };
             if let Some(set) = mined {
-                all_rules.extend(set.rules.iter().map(|rule| (index, rule.clone())));
+                all_rules.extend(
+                    set.rules
+                        .iter()
+                        .filter(|rule| !ignored_rule(&level.script_slice, &set.gate, rule))
+                        .map(|rule| (index, rule.clone())),
+                );
             }
             if let Entry::Present { state } = entry {
                 gate.present = true;
@@ -418,9 +469,11 @@ impl LevelGates {
             gates,
             rules: all_rules,
             switches_used: Vec::new(),
+            plates: PLATE_LEVELS.contains(&level.level.as_str()),
             switches_started: Vec::new(),
             watch: EncounterWatch::default(),
             solids: ShownSolids::default(),
+            pending: Vec::new(),
         };
         (gates, spawns)
     }
@@ -488,11 +541,61 @@ impl LevelGates {
             .and_then(|live| live.number)
     }
 
-    /// A player used the gate of slot key `number` (its gather ended).
-    pub(super) fn switch_used(&mut self, number: u64) {
-        if let Some(live) = self.gates.iter().find(|live| live.number == Some(number)) {
-            self.switches_used.push(live.def.name.clone());
+    /// The names of the switches used since the last step.
+    pub(super) fn switches_pending(&self) -> &[String] {
+        &self.switches_used
+    }
+
+    /// The name and gatherable value of the gate of slot key `number`.
+    pub(super) fn name_and_state(&self, number: u64) -> Option<(&str, Option<u8>)> {
+        self.gates
+            .iter()
+            .find(|live| live.number == Some(number))
+            .map(|live| (live.def.name.as_str(), live.state))
+    }
+
+    /// Undying: `events` of the level's own flow go with the next step.
+    pub(super) fn push_events(&mut self, events: Vec<ScriptEvent>) {
+        self.pending.extend(events);
+    }
+
+    /// A player used the gate of slot key `number` (its gather ended); its name.
+    pub(super) fn switch_used(&mut self, number: u64) -> Option<String> {
+        let live = self.gates.iter().find(|live| live.number == Some(number))?;
+        self.switches_used.push(live.def.name.clone());
+        Some(live.def.name.clone())
+    }
+
+    /// Undying (dng-amrine2): the slot keys of the standing plates (gatherable 4) that a living
+    /// player at one of `living` stepped onto first now. Observed (retail Amrine, three
+    /// ledgers): a plate has its interact off and no client message comes; it goes 8 as a
+    /// player stands on it. A plate latches (one use per plate), so that a short group can pass
+    /// (retail plates went back to 4 when the player left).
+    pub(super) fn plates_stepped(&mut self, living: &[Position]) -> Vec<u64> {
+        let mut stepped = Vec::new();
+        if !self.plates || living.is_empty() {
+            return stepped;
         }
+        for live in &mut self.gates {
+            if live.stepped
+                || !live.present
+                || live.state != Some(HEALTHY_GATHERABLE)
+                || !is_plate(&live.def.slice)
+            {
+                continue;
+            }
+            let at = live.position();
+            if let Some(number) = live.number
+                && living.iter().any(|player| {
+                    player.horizontal_distance(at) <= PLATE_REACH_M
+                        && (player.z - at.z).abs() <= PLATE_HEIGHT_M
+                })
+            {
+                live.stepped = true;
+                stepped.push(number);
+            }
+        }
+        stepped
     }
 
     /// A player began to use the gate of slot key `number` (its gather started).
@@ -507,6 +610,7 @@ impl LevelGates {
     /// due.
     pub(super) fn step(&mut self, events: &[ScriptEvent], now_ms: u64) -> Vec<GateChange> {
         let mut events = events.to_vec();
+        events.append(&mut self.pending);
         events.extend(
             std::mem::take(&mut self.switches_started)
                 .into_iter()
@@ -680,7 +784,11 @@ impl SimWorld {
             return;
         };
         let rules = content.dungeon_gate_rules.of_level(&level.script_slice);
-        self.spawn_gates(level, rules, salt);
+        // Undying: The Depths' mined rules, fixed ([`super::depths::gate_rules`]).
+        let fixed = rules
+            .filter(|_| super::depths::is_depths(&level.script_slice))
+            .map(super::depths::gate_rules);
+        self.spawn_gates(level, fixed.as_ref().or(rules), salt);
     }
 
     /// The gates of `level` with its `rules`, their ids salted with `salt`, in the world.
@@ -767,10 +875,26 @@ impl SimWorld {
             .and_then(|gates| gates.switch_at(gde_ref, position, reach_m))
     }
 
+    /// Undying: `events` of the level's own flow go with the gates' next step.
+    pub(super) fn push_gate_events(&mut self, events: Vec<ScriptEvent>) {
+        if let Some(gates) = &mut self.dungeon_gates
+            && !events.is_empty()
+        {
+            gates.push_events(events);
+        }
+    }
+
     /// A player's gather of the gate of slot key `number` ended.
     pub(super) fn gate_switch_used(&mut self, number: u64) {
-        if let Some(gates) = &mut self.dungeon_gates {
-            gates.switch_used(number);
+        let used = self
+            .dungeon_gates
+            .as_mut()
+            .and_then(|gates| gates.switch_used(number));
+        // Undying (dng-amrine): it may start an encounter.
+        if let Some(name) = used
+            && let Some(run) = &mut self.dungeon_run
+        {
+            run.switch_used(&name);
         }
     }
 
@@ -1018,6 +1142,47 @@ mod tests {
     }
 
     #[test]
+    fn starstone_s_obelisk_door_does_not_open_with_the_crypt_door_wave() {
+        let slice = "slices/dungeon/levelscripts/shatteredobeliskdungeon.dynamicslice";
+        let door = "DoorBossObelisk";
+        let mut level = level();
+        level.script_slice = slice.to_owned();
+        level.gates = vec![gate(door, [0.0, 0.0, 0.0])];
+        let rule = |when, then| GateRule { when, then };
+        let rules = LevelRules {
+            script_slice: slice.to_owned(),
+            ledgers: vec!["test".to_owned()],
+            gates: vec![GateRuleSet {
+                gate: door.to_owned(),
+                entry: Entry::Present { state: Some(128) },
+                rules: vec![
+                    rule(
+                        Trigger::SwitchUsed {
+                            switch: door.to_owned(),
+                        },
+                        set(DEPLETED_GATHERABLE, "Timeline_Open"),
+                    ),
+                    rule(
+                        Trigger::StageStarted {
+                            encounter: "EncounterCryptDoor".to_owned(),
+                            stage: "Wave_0".to_owned(),
+                        },
+                        set(DEPLETED_GATHERABLE, "Timeline_Open"),
+                    ),
+                ],
+            }],
+        };
+        let (mut gates, _) = LevelGates::new(&level, Some(&rules), 1);
+        let wave = ScriptEvent::StageStarted("EncounterCryptDoor".to_owned(), "Wave_0".to_owned());
+        assert!(gates.step(&[wave], 0).is_empty());
+        let used = gates.step(&[ScriptEvent::SwitchUsed(door.to_owned())], 1);
+        assert_eq!(
+            change_of(&used, 0).and_then(gatherable_of),
+            Some(DEPLETED_GATHERABLE)
+        );
+    }
+
+    #[test]
     fn a_reset_reopens_the_door_its_encounter_closed() {
         let rules = rules();
         let (mut gates, _) = LevelGates::new(&level(), Some(&rules), NAMESPACE);
@@ -1185,6 +1350,64 @@ mod tests {
             gatherable_of(change_of(&changes, 3).expect("the switch")),
             Some(DEPLETED_GATHERABLE)
         );
+    }
+
+    /// Undying (dng-amrine2): a player standing on a shown plate uses it once; a hidden plate
+    /// (128) and a player beside it do nothing.
+    #[test]
+    fn a_player_on_a_shown_plate_uses_it_once() {
+        const PLATE: &str = "PressureGlyph";
+        let mut plate = gate(PLATE, [855.0, 674.0, 141.1]);
+        plate.slice =
+            "slices/interactobjects/pressureplates/interactobject_pressureplate_ancient_locked.dynamicslice"
+                .to_owned();
+        let level = GateLevel {
+            level: "nw_dungeon_windsward_00".to_owned(),
+            gates: vec![plate],
+            ..level()
+        };
+        let rules = LevelRules {
+            script_slice: level.script_slice.clone(),
+            ledgers: Vec::new(),
+            gates: vec![GateRuleSet {
+                gate: PLATE.to_owned(),
+                entry: Entry::Present {
+                    state: Some(128),
+                },
+                rules: vec![
+                    GateRule {
+                        when: Trigger::EncounterStarted {
+                            encounter: "EncounterVestibule".to_owned(),
+                        },
+                        then: GateAction::Set {
+                            state: HEALTHY_GATHERABLE,
+                            timeline: None,
+                        },
+                    },
+                    GateRule {
+                        when: Trigger::SwitchUsed {
+                            switch: PLATE.to_owned(),
+                        },
+                        then: set(DEPLETED_GATHERABLE, "Timeline_Open"),
+                    },
+                ],
+            }],
+        };
+        let (mut gates, _) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        gates.set_number(0, Some(7));
+        let on = Position { x: 855.5, y: 675.0, z: 141.3 };
+        let beside = Position { x: 855.0, y: 677.0, z: 141.3 };
+        assert!(gates.plates_stepped(&[on]).is_empty(), "hidden until the vestibule");
+        gates.step(&[ScriptEvent::EncounterStarted("EncounterVestibule".to_owned())], NOW);
+        assert!(gates.plates_stepped(&[beside]).is_empty(), "2 m off");
+        assert_eq!(gates.plates_stepped(&[beside, on]), [7]);
+        assert_eq!(gates.switch_used(7).as_deref(), Some(PLATE));
+        let changes = gates.step(&[], NOW);
+        assert_eq!(
+            gatherable_of(change_of(&changes, 0).expect("the plate")),
+            Some(DEPLETED_GATHERABLE)
+        );
+        assert!(gates.plates_stepped(&[on]).is_empty(), "once");
     }
 
     /// The retail lever pull (`CATACOMBS2` 431.572 to 436.938 s): the lever (one timeline)

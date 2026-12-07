@@ -11,6 +11,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -355,49 +356,68 @@ pub(crate) async fn save_character_travel(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for (position, home) in travel.homes.iter().enumerate() {
-        let record = &home.record;
-        sqlx::query(
-            "INSERT INTO character_home (character_id, plot, position_bits, purchased_ms, \
-             position, plot_facet, plot_extra, house_data, house_data_facet, house_type, \
-             territory, taxes_due_ms, fast_travel_ready_ms) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(character_id)
-        .bind(home.plot.as_slice())
-        .bind(bits_list(&home.position))
-        .bind(to_column(home.purchased_ms, "purchased_ms")?)
-        .bind(i16::try_from(position).map_err(|_| DbError::OutOfRange {
-            field: "home position",
-        })?)
-        .bind(id_column(record.plot_facet))
-        .bind(id_column(record.plot_extra))
-        .bind(record.house_data.as_slice())
-        .bind(id_column(record.house_data_facet))
-        .bind(i64::from(record.house_type))
-        .bind(i32::from(record.territory))
-        .bind(to_column(record.taxes_due_ms, "taxes_due_ms")?)
-        .bind(to_column(
-            record.fast_travel_ready_ms,
-            "fast_travel_ready_ms",
-        )?)
-        .execute(&mut **transaction)
-        .await?;
-        for item in &home.items {
-            sqlx::query(
-                "INSERT INTO character_home_item (character_id, plot, item_index, item, \
-                 position_bits, rotation_bits) VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(character_id)
-            .bind(home.plot.as_slice())
-            .bind(i32::from(item.index))
-            .bind(i64::from(item.item))
-            .bind(bits_list(&item.position))
-            .bind(bits_list(&item.rotation))
-            .execute(&mut **transaction)
-            .await?;
-        }
-    }
+    let homes = travel
+        .homes
+        .iter()
+        .enumerate()
+        .map(|(position, home)| {
+            let record = &home.record;
+            Ok((
+                home,
+                to_column(home.purchased_ms, "purchased_ms")?,
+                i16::try_from(position).map_err(|_| DbError::OutOfRange {
+                    field: "home position",
+                })?,
+                to_column(record.taxes_due_ms, "taxes_due_ms")?,
+                to_column(record.fast_travel_ready_ms, "fast_travel_ready_ms")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    // Every home before the furniture that references it.
+    insert_rows(
+        transaction,
+        "INSERT INTO character_home (character_id, plot, position_bits, purchased_ms, \
+         position, plot_facet, plot_extra, house_data, house_data_facet, house_type, \
+         territory, taxes_due_ms, fast_travel_ready_ms) ",
+        &homes,
+        |row, (home, purchased_ms, position, taxes_due_ms, fast_travel_ready_ms)| {
+            let record = &home.record;
+            row.push_bind(character_id)
+                .push_bind(home.plot.as_slice())
+                .push_bind(bits_list(&home.position))
+                .push_bind(*purchased_ms)
+                .push_bind(*position)
+                .push_bind(id_column(record.plot_facet))
+                .push_bind(id_column(record.plot_extra))
+                .push_bind(record.house_data.as_slice())
+                .push_bind(id_column(record.house_data_facet))
+                .push_bind(i64::from(record.house_type))
+                .push_bind(i32::from(record.territory))
+                .push_bind(*taxes_due_ms)
+                .push_bind(*fast_travel_ready_ms);
+        },
+    )
+    .await?;
+    let items: Vec<_> = travel
+        .homes
+        .iter()
+        .flat_map(|home| home.items.iter().map(move |item| (home, item)))
+        .collect();
+    insert_rows(
+        transaction,
+        "INSERT INTO character_home_item (character_id, plot, item_index, item, \
+         position_bits, rotation_bits) ",
+        &items,
+        |row, (home, item)| {
+            row.push_bind(character_id)
+                .push_bind(home.plot.as_slice())
+                .push_bind(i32::from(item.index))
+                .push_bind(i64::from(item.item))
+                .push_bind(bits_list(&item.position))
+                .push_bind(bits_list(&item.rotation));
+        },
+    )
+    .await?;
     Ok(())
 }
 

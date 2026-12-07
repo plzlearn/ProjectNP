@@ -119,6 +119,8 @@ enum Outcome {
     Declared(u64, Option<nw_db::Declaration>),
     /// The war lotteries the database drew.
     Draws(Vec<nw_db::LotteryDraw>),
+    /// The race lines due.
+    Races(Vec<nw_social::RaceLine>),
     /// What the database did with a town project start; `None` when it failed.
     ProjectStarted(u64, Option<nw_db::ProjectStarted>),
     /// Whether the database cancelled a town project; `None` when it failed.
@@ -273,10 +275,11 @@ async fn claim_count_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) 
 }
 
 /// Moves the territory races, conflicts and war lotteries on every [`CONFLICT_STEP`]
-/// ([`nw_db::advance_conflicts`]) and sends the drawn lotteries to the loop; a failed step is
-/// done again at the next.
+/// ([`nw_db::advance_conflicts`]) and sends the drawn lotteries and the race lines due
+/// ([`nw_social::RaceNews`]) to the loop; a failed step is done again at the next.
 async fn conflict_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) {
     let mut tick = tokio::time::interval(CONFLICT_STEP);
+    let mut news = nw_social::RaceNews::default();
     loop {
         tick.tick().await;
         // Each entry has the same chance: the random bits of a new UUID, below the count.
@@ -289,6 +292,25 @@ async fn conflict_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) {
                 }
             }
             Err(error) => tracing::warn!(%error, "territory conflicts not moved on; next try soon"),
+        }
+        let now_ms = unix_ms();
+        match (
+            nw_db::territory_conflicts(&db, now_ms).await,
+            nw_db::territory_owners(&db).await,
+        ) {
+            (Ok(conflicts), Ok(owners)) => {
+                let owners: Vec<(u16, u8)> = owners
+                    .iter()
+                    .map(|owner| (owner.territory, owner.faction))
+                    .collect();
+                let lines = news.step(&conflicts, &owners, now_ms);
+                if !lines.is_empty() && outcomes.send(Outcome::Races(lines)).is_err() {
+                    return;
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!(%error, "territory races not read; next try soon");
+            }
         }
     }
 }
@@ -350,6 +372,9 @@ async fn serve_loop(
     let mut group_queries = bus
         .subscribe::<GroupQuery>(subject::social_group(config.world_id))
         .await?;
+    let mut group_sims = bus
+        .subscribe::<nw_bus::GroupSimsQuery>(subject::social_group_sims(config.world_id))
+        .await?;
     bus.flush().await?;
     let (stores, store_jobs) = mpsc::channel(STORE_QUEUE);
     // Unbounded so that the store task never waits for the loop while the loop waits for it: an
@@ -406,13 +431,28 @@ async fn serve_loop(
                 }
                 Err(error) => tracing::warn!(%error, "bad group query"),
             },
+            Some(query) = group_sims.next() => match query {
+                Ok(query) => {
+                    // Undying (T060): where a joining character's group is, for its layer.
+                    let answer = state.world.group_sims(query.message.character);
+                    let bus = state.bus.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = bus.reply(&query, &answer).await {
+                            tracing::warn!(%error, "group sims query not answered");
+                        }
+                    });
+                }
+                Err(error) => tracing::warn!(%error, "bad group sims query"),
+            },
             Some(beat) = beats.next() => match beat {
                 Ok(beat) => {
-                    let SimHeartbeat { id, instance, .. } = beat.message;
+                    let SimHeartbeat { id, instance, layer, .. } = beat.message;
                     let phase = instance
                         .and_then(|instance| instance.running)
                         .map(|running| running.phase);
                     state.world.set_sim_phase(&id, phase);
+                    // Undying (T060, slice 4): area chat stays in the layer.
+                    state.world.set_sim_layer(&id, layer);
                     state.sims.insert(id, Instant::now());
                 }
                 Err(error) => tracing::warn!(%error, "bad sim heartbeat"),
@@ -447,6 +487,7 @@ async fn serve_loop(
                         state.world.war_declared(ticket, declaration, unix_ms())
                     }
                     Outcome::Draws(draws) => state.world.lotteries_drawn(draws, unix_ms()),
+                    Outcome::Races(lines) => state.world.race_lines(lines),
                     Outcome::ProjectStarted(ticket, started) => {
                         state.world.town_project_started(ticket, started, unix_ms())
                     }
@@ -593,6 +634,13 @@ impl Loop {
                         .or_default()
                         .project_answers
                         .push(answer);
+                }
+                Effect::GroupFinderStarted { sim, start } => {
+                    self.pending
+                        .entry(sim)
+                        .or_default()
+                        .group_finder_starts
+                        .push(start);
                 }
                 Effect::CompanyAnswered { sim, answer } => {
                     self.pending

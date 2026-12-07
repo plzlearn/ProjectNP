@@ -55,6 +55,9 @@ const JAVELIN: &str = "javelin";
 const XP_MULTIPLIERS: &str = "xp-multipliers";
 /// Its key of the free fast travel switch, a bool (client cvar `FUN_140169720`).
 const FAST_TRAVEL_FREE: &str = "playtest-disable-fast-travel-costs";
+/// Its key of the expedition minimum group check of the entrance screen, a bool
+/// ([`crate::expeditions`]).
+const DUNGEON_GROUP_RESTRICTION: &str = "enable-dungeon-group-restriction";
 /// Its key of the influence a held tower gives every 5 s, an unsigned number: the client's tower
 /// text "+{TowerInfluenceValue} Influence every 5 seconds" (client cvar
 /// `javelin.faction-influence-tower-influence-amount`, a UInt; no retail layer sets it), served
@@ -68,9 +71,10 @@ const TOWER_INFLUENCE_PERCENT_BONUS: &str = "faction-influence-tower-influence-p
 /// A whole in percent: the tower bonus share is the percent over this.
 const PERCENT_OF_WHOLE: f64 = 100.0;
 /// The keys of [`JAVELIN`] the server fills, which no file may set.
-const SERVER_KEYS: [&str; 4] = [
+const SERVER_KEYS: [&str; 5] = [
     XP_MULTIPLIERS,
     FAST_TRAVEL_FREE,
+    DUNGEON_GROUP_RESTRICTION,
     TOWER_INFLUENCE_AMOUNT,
     TOWER_INFLUENCE_PERCENT_BONUS,
 ];
@@ -290,6 +294,25 @@ impl RemoteConfigSets {
                 return Err(RemoteConfigError::Unexpected(path));
             }
         }
+        // Undying (world list layers): a client that picked a layer row may name the row's id;
+        // it gets its world's layer.
+        for world in &config.worlds {
+            for (row, _) in world.rows() {
+                for application in APPLICATIONS {
+                    let own = object_key(
+                        application,
+                        Dimension::WorldId,
+                        &world.id.to_string(),
+                        VERSIONLESS,
+                    );
+                    let alias =
+                        object_key(application, Dimension::WorldId, &row.to_string(), VERSIONLESS);
+                    if let Some(body) = objects.get(&own).cloned() {
+                        objects.entry(alias).or_insert(body);
+                    }
+                }
+            }
+        }
         Ok(Self {
             objects: S3Objects::new(objects),
         })
@@ -383,6 +406,10 @@ fn with_server_keys(
     javelin.insert(
         FAST_TRAVEL_FREE.to_owned(),
         Value::Bool(config.fast_travel.free),
+    );
+    javelin.insert(
+        DUNGEON_GROUP_RESTRICTION.to_owned(),
+        Value::Bool(!config.expeditions.small_group_entry),
     );
     javelin.insert(
         TOWER_INFLUENCE_AMOUNT.to_owned(),
@@ -484,6 +511,7 @@ pub(crate) mod tests {
             "publicGameplay",
             Dimension::ProductId,
             &[
+                "javelin/enable-dungeon-group-restriction",
                 "javelin/faction-influence-tower-influence-amount",
                 "javelin/faction-influence-tower-influence-percent-bonus",
                 "javelin/playtest-disable-fast-travel-costs",
@@ -539,6 +567,9 @@ pub(crate) mod tests {
                 "javelin/red-button-npa-override",
                 "javelin/schedule-overrides",
                 "javelin/seasons-rewards.season-end-datetime",
+                // Season screen (2026-12-06): no season pass purchase buttons.
+                "javelin/seasons-rewards.purchase-season-pass-levels-enabled",
+                "javelin/seasons-rewards.purchase-season-pass-premium-enabled",
                 "javelin/social/enable-company-only-war-slots",
                 "javelin/storage-search.crafting-enabled",
                 "javelin/storage-search.enabled",
@@ -551,7 +582,11 @@ pub(crate) mod tests {
         (
             "publicGameplay",
             Dimension::WorldId,
-            &["services/matchmaking/disable-instance-polling"],
+            // Undying (T390): our world layer lifts the retail dagger ban (merged last).
+            &[
+                "javelin/disabled-item-classes",
+                "services/matchmaking/disable-instance-polling",
+            ],
         ),
     ];
 
@@ -600,6 +635,42 @@ pub(crate) mod tests {
         }
         expected_keys.sort_unstable();
         assert_eq!(sets.keys(), expected_keys);
+    }
+
+    /// Season screen (2026-12-06): the client's season pass purchase buttons are off, and the
+    /// track levels have no rewards in both layers that carry the override lines.
+    #[test]
+    fn tracked_sets_turn_the_season_pass_purchases_off_and_empty_the_track() {
+        let sets = sets();
+        let gameplay = served_json(
+            &sets,
+            &object_key(
+                "publicGameplay",
+                Dimension::CognitoId,
+                COGNITO_ID,
+                VERSIONLESS,
+            ),
+        );
+        for key in [
+            "seasons-rewards.purchase-season-pass-premium-enabled",
+            "seasons-rewards.purchase-season-pass-levels-enabled",
+        ] {
+            assert_eq!(gameplay["javelin"][key], Value::Bool(false), "{key}");
+        }
+        for application in ["public", "publicGameplay"] {
+            let layer = served_json(
+                &sets,
+                &object_key(application, Dimension::CognitoId, COGNITO_ID, VERSIONLESS),
+            );
+            let lines: Vec<&str> = layer["javelin"]["dynamic-datatable-config"]
+                .as_array()
+                .expect("lines")
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|line| line.contains("SeasonPassRankData"))
+                .collect();
+            assert_eq!(lines.len(), 101, "{application}: levels 0 to 100");
+        }
     }
 
     #[test]
@@ -677,6 +748,25 @@ pub(crate) mod tests {
         let mut config = valid();
         config.remote_config.directory = dir.path().to_path_buf();
         (dir, config)
+    }
+
+    #[test]
+    fn a_layer_row_id_gets_the_world_layer() {
+        let mut config = valid();
+        config.worlds[0].layer_rows = 3;
+        let layered = committed_sets(&config);
+        let world = config.worlds[0].id;
+        for application in APPLICATIONS {
+            let own = object_key(application, Dimension::WorldId, WORLD_ID, VERSIONLESS);
+            for (row, _) in config.worlds[0].rows() {
+                let alias =
+                    object_key(application, Dimension::WorldId, &row.to_string(), VERSIONLESS);
+                assert_eq!(layered.body(&alias), layered.body(&own), "{alias}");
+            }
+        }
+        let second = crate::layer_counts::layer_row_id(world, 2).to_string();
+        let second_key = object_key("public", Dimension::WorldId, &second, VERSIONLESS);
+        assert!(sets().body(&second_key).is_none(), "no row without layer rows");
     }
 
     #[test]
@@ -888,6 +978,18 @@ pub(crate) mod tests {
         config.fast_travel.free = true;
         let served = served_javelin(&RemoteConfigSets::load(&config).expect("sets"));
         assert_eq!(served[FAST_TRAVEL_FREE], Value::Bool(true));
+    }
+
+    #[test]
+    fn small_groups_may_enter_by_default_and_the_retail_check_comes_back_when_off() {
+        assert_eq!(
+            served_javelin(&sets())[DUNGEON_GROUP_RESTRICTION],
+            Value::Bool(false)
+        );
+        let (_dir, mut config) = copied_sets();
+        config.expeditions.small_group_entry = false;
+        let served = served_javelin(&RemoteConfigSets::load(&config).expect("sets"));
+        assert_eq!(served[DUNGEON_GROUP_RESTRICTION], Value::Bool(true));
     }
 
     #[test]

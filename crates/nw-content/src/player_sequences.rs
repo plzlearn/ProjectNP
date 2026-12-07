@@ -29,7 +29,9 @@
 //! `local-data/scratch-work/ranged-shots-2026-11-18/findings.md`; the re-fires, reloads, aim legs
 //! and shot gap of 2026-11-19: the miners in `local-data/scratch-work/ranged-shots-2026-11-19/`;
 //! the bow's full draw hold, [`DrawHold`]).
-//! Unknown (no retail data on the pinned build): the dagger.
+//! The pack table has no attack rows for the dagger (no retail data on the pinned build): Undying
+//! merges its own rows over it at load ([`UNDYING_OVERRIDES`], mined from 4 retail ledgers of
+//! build 6017213, whose numbering is the table's).
 //!
 //! The client sends no slayer state for a weapon ability either (input row 1 is empty at every
 //! ability key press): the server starts the ability's animation in the own state after the
@@ -620,8 +622,25 @@ impl StanceSequences {
     pub fn release_after(&self, running: RunningAttack) -> Option<RunningAttack> {
         self.releases
             .iter()
-            .find(|step| step.after == running)
+            .find(|step| step.after == running && step.from_records.is_none())
             .map(|step| step.start)
+    }
+
+    /// Undying: what a release starts while `running` plays when the key was held long enough
+    /// (`reached` says whether the hold passed a count of records): the heavy attack of the
+    /// longest reached [`AttackStep::from_records`].
+    pub fn held_release_after(
+        &self,
+        running: RunningAttack,
+        reached: impl Fn(u16) -> bool,
+    ) -> Option<RunningAttack> {
+        self.releases
+            .iter()
+            .filter(|step| step.after == running)
+            .filter_map(|step| Some((step.from_records?, step.start)))
+            .filter(|(records, _)| reached(*records))
+            .max_by_key(|(records, _)| *records)
+            .map(|(_, start)| start)
     }
 
     /// What a hold of the attack key starts while the attack `running` plays, and after how
@@ -678,6 +697,10 @@ pub struct AttackStep {
     pub after: RunningAttack,
     /// The attack the release starts.
     pub start: RunningAttack,
+    /// Undying: a release this many input records after the start of `after` or later starts
+    /// `start` (the heavy attack); `None`: any release (the light attack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_records: Option<u16>,
 }
 
 /// What the retail server started when the attack key stayed down while `after` played (the
@@ -738,6 +761,67 @@ pub struct AbilityPlay {
     pub cast: Option<AbilityCast>,
     /// How many presses showed the start.
     pub seen: u32,
+    /// Undying (skillb): the other forms retail plays, the first that fits in place of the row's
+    /// own ([`AbilityPlay::form`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<AbilityForm>,
+}
+
+/// Undying (skillb): another form of an ability's animation, played when the action that
+/// started it and the legs fit (Observed, 1,217 ledgers, `skillb-scratch/castctx.py`: Net Shot
+/// plays `13=08 15=4466` from its full-body action and `16=33 18=103` from its upper-body one;
+/// Sacred Ground aims with `18=5024 21=450` from standing legs and `18=142 21=449` from moving
+/// ones). A field left out fits any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbilityForm {
+    /// The action that started the ability (any case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// The legs stood still (true) or moved (false) at the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<bool>,
+    /// The first slot; `None` for an upper-body form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<FirstPlay>,
+    /// The slots past the first and the marker.
+    #[serde(default)]
+    pub slots: SlotsChange,
+    /// What follows the start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<TimedSlots>,
+    /// What it sends when it fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cast: Option<AbilityCast>,
+}
+
+impl AbilityForm {
+    /// Whether it fits a start by `action` with legs `standing`.
+    fn fits(&self, action: &str, standing: bool) -> bool {
+        self.action
+            .as_deref()
+            .is_none_or(|own| own.eq_ignore_ascii_case(action))
+            && self.standing.is_none_or(|own| own == standing)
+    }
+}
+
+impl AbilityPlay {
+    /// Undying (skillb): the animation of a start by `action` with legs `standing`: the first
+    /// of its [`AbilityPlay::forms`] that fits, else its own.
+    #[must_use]
+    pub fn form(&self, action: &str, standing: bool) -> Self {
+        let Some(form) = self.forms.iter().find(|form| form.fits(action, standing)) else {
+            return self.clone();
+        };
+        Self {
+            ability: self.ability.clone(),
+            first: form.first,
+            slots: form.slots,
+            after: form.after.clone(),
+            cast: form.cast.clone(),
+            seen: self.seen,
+            forms: Vec::new(),
+        }
+    }
 }
 
 /// What an aimed ability sends when it fires (its cast or its shot, after the aim): Sacred
@@ -781,6 +865,8 @@ struct TableFile {
     stations: Vec<StationPlay>,
     #[serde(default)]
     gathers: Vec<GatherPlay>,
+    #[serde(default)]
+    emotes: Vec<EmotePlay>,
 }
 
 /// A pair of sequences of a rider's change, by the legs it starts on.
@@ -887,6 +973,27 @@ pub struct ReactionPlay {
     pub sequence: u64,
 }
 
+/// Undying: the sequence of one emote (state `13=1d`), by the emote's `UniqueTagID`, and its
+/// length when it ends on its own. Mined from the retail recordings (emotes study 2026-12-04,
+/// `reports/recordings/emotes.md`): the own state 31 to 52 ms after each of the 145 emote lines
+/// (1291, channel 6) of `1565680885385138217_Emotes`; the other players' starts at their emote
+/// lines agreed in 298 of 302 cases (66 ledgers, 6 client languages). The length is the time to
+/// the stand (`13=1f`) that followed with no key pressed (74 emotes); an emote without one plays
+/// until the player moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmotePlay {
+    /// The emote's `UniqueTagID`.
+    pub emote: String,
+    /// `slayerSequenceId`.
+    pub sequence: u64,
+    /// Milliseconds from its start to the stand, when it ends on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_ms: Option<u64>,
+    /// Undying (T203): the emote walks: it keeps playing while the player moves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walks: bool,
+}
+
 /// The table.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayerSequences {
@@ -904,7 +1011,32 @@ pub struct PlayerSequences {
     stations: HashMap<String, u64>,
     /// The gathers' sequences, by lowercase fragment or action.
     gathers: HashMap<String, GatherPlay>,
+    /// The emotes' sequences, by lowercase `UniqueTagID`.
+    emotes: HashMap<String, EmotePlay>,
 }
+
+/// Undying: our rows merged over the pack table at load
+/// ([`PlayerSequences::parse_with_overrides`]). Mined from the own states against the own
+/// inputs of the 4 retail ledgers with dagger attacks (`tools/seqmine`; ledger, input counter):
+/// - press `4808` (16 seen; `1539314111588990986` 1798, 1871, 2033);
+/// - releases `4808`->`1185` (17; 1802, 1961), `5052`->`4851` (10; 2492, 3585), `3112`->`4851`
+///   (3; 1904), `1666`->`2517` (14; 1839, 3603), `2645`->`2517` (2; 2305);
+/// - holds at 9 records (the dagger's `charged_at_ms` 333): `4808`->`582` (9; 1880, 2042),
+///   `5052`->`2645` (4; 2360), `3112`->`2645` (3; 2282), `1666`->`591` (2; 1928); `2645`->`591`
+///   at 30 (3; 2390);
+/// - `Ability_Dagger_DashSlice`: `8/171` after the press in 5 of 5 casts.
+///
+/// The client names `5052`, `1666` and `3112` itself (row 1). Self-loops are not added: the
+/// ledgers show none.
+///
+/// The other weapons (all 1,324 ledgers, `reports/recordings/weapons.md` for each proof): the
+/// heavy attacks ([`AttackStep::from_records`]: a release 9 or more records into the sword's
+/// `1595` sent `597`, 20 of 20); the pack's release self-loops of five stances (hatchet
+/// `458`->`479`, 17 seen); five combo holds the pack lacks; dodges of the war hammer, void
+/// gauntlet, flail and dagger; the dagger's moves and block; the stops of the life staff and both
+/// gauntlets (the pack named other moves); Essence Rupture without a first slot (none in 31
+/// of 57 casts, `31/1019` in 6).
+pub const UNDYING_OVERRIDES: &str = include_str!("player_sequences_undying.json");
 
 /// The mount type whose rider sequences a type without a row plays (**Inferred**: the horse is
 /// the type with the most rides in the captures after the wolf, and the one of every mount
@@ -928,7 +1060,50 @@ impl PlayerSequences {
         let path = layout.file(PLAYER_SEQUENCES);
         let text = std::fs::read_to_string(&path)
             .map_err(|source| PlayerSequencesError::Io { path, source })?;
-        Self::parse(&text)
+        Self::parse_with_overrides(&text, UNDYING_OVERRIDES)
+    }
+
+    /// Undying: the table in `text` with `overrides` (the table's form) merged over it. A stance
+    /// replaces the fields it names of the stance with its tags (a new stance is added); an
+    /// ability replaces the row of its id; a follow-up the row of its client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlayerSequencesError::Json`] when either text is not the table.
+    pub fn parse_with_overrides(text: &str, overrides: &str) -> Result<Self, PlayerSequencesError> {
+        let mut table: serde_json::Value = serde_json::from_str(text)?;
+        let overrides: serde_json::Value = serde_json::from_str(overrides)?;
+        for (list, key) in [
+            ("stances", "tags"),
+            ("abilities", "ability"),
+            ("follow_ups", "client"),
+            ("emotes", "emote"),
+        ] {
+            let Some(rows) = overrides.get(list).and_then(|rows| rows.as_array()) else {
+                continue;
+            };
+            // A list the pack table lacks (the emotes) comes from the overrides alone.
+            if table.get(list).is_none()
+                && let Some(table) = table.as_object_mut()
+            {
+                table.insert(list.to_owned(), serde_json::Value::Array(Vec::new()));
+            }
+            let Some(base) = table.get_mut(list).and_then(|rows| rows.as_array_mut()) else {
+                continue;
+            };
+            for row in rows {
+                match base.iter_mut().find(|old| old.get(key) == row.get(key)) {
+                    Some(old) if list == "stances" => {
+                        if let (Some(old), Some(new)) = (old.as_object_mut(), row.as_object()) {
+                            old.extend(new.clone());
+                        }
+                    }
+                    Some(old) => *old = row.clone(),
+                    None => base.push(row.clone()),
+                }
+            }
+        }
+        Self::parse(&table.to_string())
     }
 
     /// The table in `text`.
@@ -961,6 +1136,11 @@ impl PlayerSequences {
             .into_iter()
             .map(|play| (play.animation.to_lowercase(), play))
             .collect();
+        table.emotes = file
+            .emotes
+            .into_iter()
+            .map(|play| (play.emote.to_lowercase(), play))
+            .collect();
         Ok(table)
     }
 
@@ -992,6 +1172,11 @@ impl PlayerSequences {
     pub fn gather(&self, animation: Option<&str>) -> Option<&GatherPlay> {
         let row = |name: &str| self.gathers.get(&name.to_lowercase());
         animation.and_then(row).or_else(|| row(NO_GATHER_ANIMATION))
+    }
+
+    /// The sequence of the emote whose `UniqueTagID` is `emote`.
+    pub fn emote(&self, emote: &str) -> Option<&EmotePlay> {
+        self.emotes.get(&emote.to_lowercase())
     }
 
     /// The same table with the reaction sequences `reactions`.
@@ -1041,6 +1226,7 @@ impl PlayerSequences {
             interactions: HashMap::new(),
             stations: HashMap::new(),
             gathers: HashMap::new(),
+            emotes: HashMap::new(),
         }
     }
 
@@ -1510,5 +1696,143 @@ mod tests {
         let table = PlayerSequences::parse(text).expect("table");
         assert_eq!(table.reaction("unarmed_r2_f+grtswrd_r2_f"), Some(2960));
         assert_eq!(table.reaction("unarmed_r2_f"), None);
+    }
+
+    /// Undying: a release step with `from_records` is the heavy attack: only a hold that reached
+    /// it starts it, and the plain release ignores it.
+    #[test]
+    fn a_heavy_release_needs_its_records() {
+        let stance: StanceSequences = serde_json::from_str(
+            r#"{"tags": "1H_Melee,Sword",
+                "releases": [
+                    {"after": {"slot": "first", "sequence": 1595}, "start": {"slot": "first", "sequence": 473}},
+                    {"after": {"slot": "first", "sequence": 1595}, "start": {"slot": "first", "sequence": 597},
+                     "from_records": 9}
+                ]}"#,
+        )
+        .expect("stance");
+        let charge = RunningAttack {
+            slot: AttackSlot::First,
+            sequence: 1595,
+        };
+        assert_eq!(stance.release_after(charge).map(|a| a.sequence), Some(473));
+        assert_eq!(stance.held_release_after(charge, |records| records <= 8), None);
+        assert_eq!(
+            stance
+                .held_release_after(charge, |records| records <= 9)
+                .map(|a| a.sequence),
+            Some(597)
+        );
+    }
+
+    /// Undying: an override replaces only the stance fields it names, adds a stance, and
+    /// replaces an ability and a follow-up by their keys.
+    #[test]
+    fn an_override_merges_over_the_table_field_by_field() {
+        const OVERRIDES: &str = r#"{
+            "stances": [
+                {"tags": "2H_Melee,GreatSword",
+                 "press": {"slot": "first", "sequence": 1, "state": 10, "marker": 1}},
+                {"tags": "1H_Melee,Dagger",
+                 "press": {"slot": "first", "sequence": 4808, "state": 10, "marker": 1}}
+            ],
+            "follow_ups": [{"client": 5051, "server": 2, "at_release": false, "seen": 1}],
+            "abilities": [{"ability": "Ability_Flail_Trip", "first": {"state": 8, "sequence": 3},
+                           "slots": {"marker": 1}, "seen": 1}]
+        }"#;
+        let table = PlayerSequences::parse_with_overrides(TABLE, OVERRIDES).expect("table");
+        let sword = table
+            .stance(stance_key("2H_Melee,GreatSword"))
+            .expect("sword");
+        assert_eq!(sword.press.map(|press| press.start.sequence), Some(1));
+        assert_eq!(sword.holds.len(), 1, "the fields it does not name stay");
+        assert!(sword.dodge.is_some());
+        let dagger = table.stance(stance_key("1H_Melee,Dagger")).expect("dagger");
+        assert_eq!(dagger.press.map(|press| press.start.sequence), Some(4808));
+        assert_eq!(table.follow_up(5051).map(|f| f.server), Some(2));
+        let trip = table
+            .ability(lowercase_crc32("Ability_Flail_Trip"))
+            .expect("trip");
+        assert_eq!(trip.first.map(|first| first.sequence), Some(3));
+        assert!(
+            table
+                .ability(lowercase_crc32("Ability_Lifestaff_SacredGround"))
+                .is_some()
+        );
+    }
+
+    /// Undying: our dagger rows read and chain C1 to its heavy at 9 records.
+    #[test]
+    fn our_overrides_give_the_emotes_their_recorded_sequences() {
+        let table = PlayerSequences::parse_with_overrides(TABLE, UNDYING_OVERRIDES).expect("table");
+        // `1565680885385138217_Emotes`: the wave `13=1d 15=1720`, its stand 2,452 ms later.
+        let wave = table.emote("Emote_Wave").expect("wave");
+        assert_eq!((wave.sequence, wave.length_ms), (1720, Some(2452)));
+        // A dance plays until the player moves.
+        let disco = table.emote("emote_disco").expect("disco");
+        assert_eq!((disco.sequence, disco.length_ms), (883, None));
+        assert_eq!(table.emote("Emote_Sit").map(|sit| sit.sequence), Some(4626));
+        // Undying (T203): the emotes that walk keep playing while the player moves.
+        assert!(table.emote("Emote_RunningMan").is_some_and(|play| play.walks));
+        assert!(!wave.walks && !disco.walks);
+        assert!(table.emote("Emote_NoSuchEmote").is_none());
+    }
+
+    #[test]
+    fn an_ability_plays_the_form_of_its_action_and_legs() {
+        let table = PlayerSequences::parse_with_overrides(TABLE, UNDYING_OVERRIDES).expect("table");
+        let play = |name: &str| table.ability(lowercase_crc32(name)).expect(name).clone();
+        let net = play("Ability_Blunderbuss_NetShot");
+        let full = net.form("ability_blunderbuss_netshot", false);
+        assert_eq!(full.first, Some(FirstPlay { state: 8, sequence: 4466 }));
+        assert_eq!(full.slots.marker, Some(1));
+        let upper = net.form("Ability_Blunderbuss_NetShot_UB", false);
+        assert_eq!(upper.first, None);
+        assert_eq!(
+            (upper.slots.second_state, upper.slots.second_sequence, upper.slots.marker),
+            (Some(33), Some(103), Some(3))
+        );
+        let ground = play("Ability_Lifestaff_SacredGround");
+        let aim = |form: &AbilityPlay| (form.slots.second_sequence, form.slots.third_sequence);
+        assert_eq!(aim(&ground.form("Ability_Life_Staff_HealingWave", true)), (Some(5024), Some(450)));
+        assert_eq!(aim(&ground.form("Ability_Life_Staff_HealingWave", false)), (Some(142), Some(449)));
+        let own = ground.form("Ability_Life_Staff_HealingWave_SelfLoop", true);
+        assert_eq!((own.slots.second_state, own.slots.second_sequence), (Some(33), Some(993)));
+        assert!(own.forms.is_empty());
+        let embrace = play("Ability_Lifestaff_DivineEmbrace").form("Ability_Life_Staff_TouchOfLife_SelfCast", false);
+        assert_eq!((embrace.slots.second_sequence, embrace.cast), (Some(149), None));
+        let pillar = play("Ability_Firestaff_PillarofFire").form("Ability_Fire_Staff_Pillar", true);
+        assert_eq!(aim(&pillar), (Some(134), Some(1177)));
+        assert_eq!(pillar.cast.and_then(|cast| cast.slots.second_sequence), Some(136));
+    }
+
+    #[test]
+    fn our_overrides_give_the_dagger_its_mined_rows() {
+        let table = PlayerSequences::parse_with_overrides(TABLE, UNDYING_OVERRIDES).expect("table");
+        let dagger = table.stance(stance_key("1H_Melee,Dagger")).expect("dagger");
+        let press = dagger.press.expect("press");
+        assert_eq!(
+            (press.start.sequence, press.state, press.marker),
+            (4808, 10, 1)
+        );
+        let first = |sequence| RunningAttack {
+            slot: AttackSlot::First,
+            sequence,
+        };
+        assert_eq!(dagger.release_after(first(4808)), Some(first(1185)));
+        assert_eq!(dagger.release_after(first(5052)), Some(first(4851)));
+        assert_eq!(dagger.release_after(first(1666)), Some(first(2517)));
+        assert_eq!(dagger.hold_after(first(4808)), Some((first(582), 9)));
+        assert_eq!(dagger.hold_after(first(1666)), Some((first(591), 9)));
+        let dash = table
+            .ability(lowercase_crc32("Ability_Dagger_DashSlice"))
+            .expect("dash slice");
+        assert_eq!(
+            dash.first,
+            Some(FirstPlay {
+                state: 8,
+                sequence: 171
+            })
+        );
     }
 }

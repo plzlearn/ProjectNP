@@ -571,6 +571,46 @@ fn with_reviews(rows: Vec<PlayerReportRow>, reviews: &[ReportReview]) -> Vec<Rep
         .collect()
 }
 
+/// Undying(T229): one line of `blighted-admin reports`: id, time, reporter, reported, reason,
+/// category, state, the texts and both places of the proof.
+pub fn report_line(view: &ReportView) -> String {
+    let report = &view.report;
+    let state = view.review.as_ref().map_or_else(
+        || "open".to_owned(),
+        |review| {
+            let by = review
+                .closed_by
+                .map_or_else(|| "local".to_owned(), |by| by.to_string());
+            format!(
+                "closed {} by {by}: {}",
+                review.closed_at_unix_ms, review.outcome
+            )
+        },
+    );
+    let place = |party: &str| {
+        report
+            .proof
+            .get(party)
+            .and_then(|part| part.get("place"))
+            .filter(|place| !place.is_null())
+            .map_or_else(|| "-".to_owned(), serde_json::Value::to_string)
+    };
+    format!(
+        "#{} at {} reporter {} reported {:?} ({}) reason {} category {} {state} | comment {:?} | detail {:?} | target place {} | reporter place {}",
+        report.id,
+        report.at_unix_ms,
+        report.reporter,
+        report.reported_name,
+        report.reported,
+        report.reason,
+        report.category,
+        report.comment,
+        report.detail,
+        place("target"),
+        place("reporter"),
+    )
+}
+
 #[cfg(test)]
 pub mod memory {
     //! The in-memory staff store of the tests: one world.
@@ -793,6 +833,53 @@ pub mod memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Undying(T229): a report line names both parties, the texts, the places and the close.
+    #[test]
+    fn a_report_line_names_the_parties_the_texts_the_places_and_the_close() {
+        let mut view = ReportView {
+            report: nw_db::PlayerReportRow {
+                id: 7,
+                at_unix_ms: 1_796_200_000_000,
+                reporter: Uuid::from_u128(1),
+                reported: Uuid::from_u128(2),
+                reported_name: "Quickfoot".to_owned(),
+                reason: 3,
+                category: 1,
+                comment: "speed hack".to_owned(),
+                detail: String::new(),
+                locale: "en-us".to_owned(),
+                proof: serde_json::json!({
+                    "target": {"place": {"level": "newworld_vitaeeterna", "position": [1.0, 2.0, 3.0]}},
+                    "reporter": {"place": null}
+                }),
+            },
+            review: None,
+        };
+        let line = report_line(&view);
+        assert!(
+            line.starts_with(
+                "#7 at 1796200000000 reporter 00000000-0000-0000-0000-000000000001 reported \"Quickfoot\""
+            ),
+            "{line}"
+        );
+        assert!(line.contains("reason 3 category 1 open"), "{line}");
+        assert!(line.contains("comment \"speed hack\""), "{line}");
+        assert!(
+            line.contains(
+                "target place {\"level\":\"newworld_vitaeeterna\",\"position\":[1.0,2.0,3.0]}"
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with("reporter place -"), "{line}");
+        view.review = Some(nw_db::ReportReview {
+            report_id: 7,
+            closed_by: None,
+            closed_at_unix_ms: 9,
+            outcome: "warned".to_owned(),
+        });
+        assert!(report_line(&view).contains("closed 9 by local: warned"));
+    }
 
     const CHARACTER: Uuid = Uuid::from_u128(1);
     const OTHER: Uuid = Uuid::from_u128(2);

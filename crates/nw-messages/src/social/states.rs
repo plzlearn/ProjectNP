@@ -17,7 +17,7 @@
 use crate::buildables::GuildCrest;
 use crate::items::FullList;
 use crate::slots::{read_slot_byte, read_wide_children, write_known_children, write_wide_children};
-use crate::social::text::{CharacterRef, read_text, write_text};
+use crate::social::text::{CharacterRef, read_count, read_text, write_count, write_text};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
 /// Type index of `Javelin::GroupsComponentReplicatedState`.
@@ -217,13 +217,26 @@ pub struct GroupInviteData {
     pub activity: [u8; RAW_ID_LEN],
     /// [`GROUP_INVITE_SOURCE`].
     pub source: u8,
-    /// The two booleans, the `u32` and the three booleans of the end (all 0 in plain invites but
-    /// one boolean in one war invite; meaning Unknown).
+    /// The two booleans before the `u32`. The second is set when `group` is zero, i.e. the
+    /// inviter has no group yet (Observed: 20 of 20 retail invites with no group, 0 of 20 with
+    /// one). The first is Unknown (0 in plain invites, set in one war invite).
     pub flags: [bool; 2],
     /// The `u32` of the end.
     pub value: u32,
     /// The last three booleans.
     pub tail: [bool; 3],
+}
+
+/// Whether every byte of `id` is zero.
+const fn is_zero(id: &[u8; RAW_ID_LEN]) -> bool {
+    let mut index = 0;
+    while index < RAW_ID_LEN {
+        if id[index] != 0 {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 impl GroupInviteData {
@@ -248,7 +261,7 @@ impl GroupInviteData {
             optional: None,
             activity: [0; RAW_ID_LEN],
             source: GROUP_INVITE_SOURCE,
-            flags: [false; 2],
+            flags: [false, is_zero(&group)],
             value: 0,
             tail: [false; 3],
         }
@@ -256,6 +269,11 @@ impl GroupInviteData {
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let key = reader.raw_id()?;
+        Self::read_value(key, reader)
+    }
+
+    /// The fields after the map key.
+    fn read_value(key: [u8; RAW_ID_LEN], reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let invite = reader.raw_id()?;
         let group = reader.raw_id()?;
         let raid = reader.u64()?;
@@ -287,8 +305,12 @@ impl GroupInviteData {
     }
 
     fn write(&self, writer: &mut Writer) {
+        writer.bytes(&self.key);
+        self.write_value(writer);
+    }
+
+    fn write_value(&self, writer: &mut Writer) {
         writer
-            .bytes(&self.key)
             .bytes(&self.invite)
             .bytes(&self.group)
             .u64(self.raid)
@@ -310,6 +332,79 @@ impl GroupInviteData {
             .boolean(self.tail[1])
             .boolean(self.tail[2]);
     }
+}
+
+/// The first byte of a list in the full form (a count of 0); any other starts the delta form.
+const FULL_FORM_BYTE: u8 = 0;
+/// Entries per mask byte of a delta-form list.
+const DELTA_GROUP: usize = 8;
+
+/// One change of an invite list in the delta form: retail `20261031-200352-520` sent 3 of its
+/// 1994 bodies so (an outbound invite added): a count, then per 8 entries a mask byte, and per
+/// entry its 16-byte key, its version (a flag, then a wide number) and, when its mask bit is
+/// set, the invite after its key; the same form as the group entity's house list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupInviteChange {
+    /// The map key.
+    pub key: [u8; RAW_ID_LEN],
+    /// The entry's version.
+    pub version: Option<u64>,
+    /// The invite; `None`: the entry is gone (mask bit clear).
+    pub invite: Option<GroupInviteData>,
+}
+
+fn read_invite_changes(reader: &mut Reader<'_>) -> Result<Vec<GroupInviteChange>, MessageError> {
+    let count = read_count(reader)?;
+    let mut changes = Vec::with_capacity(count);
+    while changes.len() < count {
+        let group = (count - changes.len()).min(DELTA_GROUP);
+        let mask = reader.u8()?;
+        for entry in 0..group {
+            let key = reader.raw_id()?;
+            let version = if reader.boolean()? {
+                Some(reader.wide_prefixed()?)
+            } else {
+                None
+            };
+            let invite = if mask & 1 << entry != 0 {
+                Some(GroupInviteData::read_value(key, reader)?)
+            } else {
+                None
+            };
+            changes.push(GroupInviteChange {
+                key,
+                version,
+                invite,
+            });
+        }
+    }
+    Ok(changes)
+}
+
+fn write_invite_changes(
+    writer: &mut Writer,
+    changes: &[GroupInviteChange],
+) -> Result<(), MessageError> {
+    write_count(writer, changes.len())?;
+    for group in changes.chunks(DELTA_GROUP) {
+        let mask = group
+            .iter()
+            .enumerate()
+            .filter(|(_, change)| change.invite.is_some())
+            .fold(0_u8, |mask, (entry, _)| mask | 1 << entry);
+        writer.u8(mask);
+        for change in group {
+            writer.bytes(&change.key);
+            match change.version {
+                Some(version) => writer.boolean(true).wide_prefixed(version),
+                None => writer.boolean(false),
+            };
+            if let Some(invite) = &change.invite {
+                invite.write_value(writer);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `gameInviteData` (vtable `0x1481dc1f8`): retail's login card sets it on every player (an id
@@ -346,6 +441,10 @@ pub struct GroupsState {
     pub inbound_invites: Option<FullList<GroupInviteData>>,
     /// Slot 1 child 6 `outboundGroupInvites`.
     pub outbound_invites: Option<FullList<GroupInviteData>>,
+    /// Slot 1 child 5 in the delta form (instead of [`Self::inbound_invites`]).
+    pub inbound_invite_changes: Option<Vec<GroupInviteChange>>,
+    /// Slot 1 child 6 in the delta form (instead of [`Self::outbound_invites`]).
+    pub outbound_invite_changes: Option<Vec<GroupInviteChange>>,
     /// Slot 1 child 7 `nextEligibleAbandonGameModeVoteTime`.
     pub next_abandon_vote_ns: Option<u64>,
     /// Slot 1 child 8 `gameInviteData`.
@@ -373,10 +472,20 @@ impl GroupsState {
                 (_, GROUP_FINDER_CREATOR) => state.group_finder_creator = Some(reader.boolean()?),
                 (_, CREATE_SOURCE) => state.create_source = Some(reader.u8()?),
                 (_, INBOUND_INVITES) => {
-                    state.inbound_invites = Some(FullList::read(reader, GroupInviteData::read)?);
+                    if reader.rest().first() == Some(&FULL_FORM_BYTE) {
+                        state.inbound_invites =
+                            Some(FullList::read(reader, GroupInviteData::read)?);
+                    } else {
+                        state.inbound_invite_changes = Some(read_invite_changes(reader)?);
+                    }
                 }
                 (_, OUTBOUND_INVITES) => {
-                    state.outbound_invites = Some(FullList::read(reader, GroupInviteData::read)?);
+                    if reader.rest().first() == Some(&FULL_FORM_BYTE) {
+                        state.outbound_invites =
+                            Some(FullList::read(reader, GroupInviteData::read)?);
+                    } else {
+                        state.outbound_invite_changes = Some(read_invite_changes(reader)?);
+                    }
                 }
                 (_, NEXT_ABANDON_VOTE) => state.next_abandon_vote_ns = Some(reader.u64()?),
                 (_, GAME_INVITE) => {
@@ -411,8 +520,8 @@ impl GroupsState {
             self.group_finder_creator.is_some(),
             self.create_source.is_some(),
             false,
-            self.inbound_invites.is_some(),
-            self.outbound_invites.is_some(),
+            self.inbound_invites.is_some() || self.inbound_invite_changes.is_some(),
+            self.outbound_invites.is_some() || self.outbound_invite_changes.is_some(),
             self.next_abandon_vote_ns.is_some(),
             self.game_invite.is_some(),
             self.group_pristine.is_some(),
@@ -452,8 +561,18 @@ impl GroupsState {
                     (_, CREATE_SOURCE) => {
                         self.create_source.map(|value| writer.u8(value));
                     }
-                    (_, INBOUND_INVITES) => write_invites(writer, &self.inbound_invites)?,
-                    (_, OUTBOUND_INVITES) => write_invites(writer, &self.outbound_invites)?,
+                    (_, INBOUND_INVITES) => match &self.inbound_invite_changes {
+                        Some(changes) if self.inbound_invites.is_none() => {
+                            write_invite_changes(writer, changes)?;
+                        }
+                        _ => write_invites(writer, &self.inbound_invites)?,
+                    },
+                    (_, OUTBOUND_INVITES) => match &self.outbound_invite_changes {
+                        Some(changes) if self.outbound_invites.is_none() => {
+                            write_invite_changes(writer, changes)?;
+                        }
+                        _ => write_invites(writer, &self.outbound_invites)?,
+                    },
                     (_, NEXT_ABANDON_VOTE) => {
                         self.next_abandon_vote_ns.map(|value| writer.u64(value));
                     }
@@ -946,6 +1065,46 @@ mod tests {
         state
     }
 
+    /// Retail outbound invite in the delta form (`20261031-200352-520`, 3 bodies): one entry with
+    /// its mask bit set, its key, version 693 and the invite after the key; ids replaced.
+    const RETAIL_OUTBOUND_DELTA: &str = concat!(
+        "02400101",
+        "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e101b50a",
+        "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+        "00000000000000000000000000000000000000000000000000",
+        "05c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "05d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "18e3b29fddef846400",
+        "00000000000000000000000000000000",
+        "04000100000000000000",
+    );
+
+    #[test]
+    fn a_retail_delta_invite_list_reads_and_writes_back() {
+        let state = groups_round(&hex(RETAIL_OUTBOUND_DELTA));
+        assert_eq!(state.outbound_invites, None);
+        let changes = state.outbound_invite_changes.expect("delta form");
+        let [change] = changes.as_slice() else {
+            panic!("one change: {changes:?}");
+        };
+        assert_eq!(change.version, Some(693));
+        let invite = change.invite.as_ref().expect("set");
+        assert_eq!((invite.key, invite.invite), ([0xe1; 16], [0xe1; 16]));
+        assert_eq!(invite.source, GROUP_INVITE_SOURCE);
+        // A removed entry: mask bit clear, no invite bytes.
+        let removed = GroupsState {
+            inbound_invite_changes: Some(vec![GroupInviteChange {
+                key: [7; RAW_ID_LEN],
+                version: None,
+                invite: None,
+            }]),
+            ..GroupsState::default()
+        };
+        let mut writer = Writer::new();
+        removed.write(&mut writer).expect("writes");
+        assert_eq!(groups_round(&writer.finish()), removed);
+    }
+
     /// Retail own change after an accepted invite (HiveDynastiHealer): the group id, and the
     /// inbound invites emptied; ids replaced.
     const RETAIL_JOINED: &str = "0301a1a2a3a4a5a6a7a8a9aaabacadaeafb0200001830f00";
@@ -962,6 +1121,38 @@ mod tests {
         "00000000000000000000000000000000",
         "04000000000000000000",
     );
+    /// Retail inbound invite from an inviter with no group (starstone_barrows_group_run 48.6 s):
+    /// group zero, second flag set; ids replaced.
+    const RETAIL_INBOUND_NO_GROUP: &str = concat!(
+        "02200001830f01",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "00000000000000000000000000000000",
+        "000000000000000000",
+        "05c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        "05d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "18b950df3943b904",
+        "00",
+        "00000000000000000000000000000000",
+        "04000100000000000000",
+    );
+
+    #[test]
+    fn an_invite_with_no_group_sets_the_second_flag() {
+        let state = groups_round(&hex(RETAIL_INBOUND_NO_GROUP));
+        let invite = &state.inbound_invites.expect("invites").elements[0];
+        assert_eq!(invite.flags, [false, true]);
+        assert_eq!(
+            *invite,
+            GroupInviteData::plain(
+                invite.invite,
+                [0; RAW_ID_LEN],
+                invite.inviter,
+                invite.invitee,
+                invite.created_ns
+            )
+        );
+    }
+
     /// Retail login card body of the groups state (newchar 2026-09-18): the game invite data;
     /// ids replaced.
     const RETAIL_LOGIN: &str = concat!(

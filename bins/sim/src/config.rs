@@ -12,7 +12,7 @@ use nw_db::DatabaseConfig;
 use std::sync::Arc;
 
 use nw_content::combat::{CombatData, CombatRows};
-use nw_content::instances::{InstanceCatalog, InstanceKind};
+use nw_content::instances::{InstanceCatalog, InstanceKind, InstanceMode};
 use nw_content::leaderboards::{RotationCalendar, RotationSettings};
 use nw_content::resets::ResetClock;
 use nw_messages::LevelSpec;
@@ -51,11 +51,29 @@ pub const DEFAULT_REACH_MARGIN_M: f32 = 1.0;
 /// Default shortest time between two attacks of a player: the retail sword's hit spacing, the
 /// fastest of the tutorial weapons (swing note: sword 400, axe 700, hammer 830 ms).
 pub const DEFAULT_MIN_ATTACK_INTERVAL_MS: u64 = 400;
+/// Undying (skillb): the attack interval of the weapons whose retail swings come faster than
+/// [`DEFAULT_MIN_ATTACK_INTERVAL_MS`], by `MannequinTag`: about 0.9 of the fastest retail gap
+/// between the first hits of two attack-key swings on one target, so that with the tick of slack
+/// the floor sits some 20 % below it (Observed, `wpn-mine/all2.pickle` of 1,217 ledgers, ability
+/// starts left out: sword 271 ms in 2,596 gaps, hatchet 276 in 6,865, rapier 257 in 356, great
+/// axe 388 in 826, void gauntlet 199 in 335; every other weapon 442 ms or more).
+pub const DEFAULT_ATTACK_INTERVALS: [(&str, u64); 5] = [
+    ("1H_Melee,Sword", 250),
+    ("1H_Melee,Axe,Throwable", 250),
+    ("1H_Melee,Rapier", 240),
+    ("2H_Melee,GreatAxe", 350),
+    ("MagicGauntlet,VoidGauntlet", 190),
+];
 /// Default mob respawn: the retail time (Inferred from the one clean retail respawn, mobs note
 /// 2026-10-31: `corrupted_sailor_starterbeach_named_00` came back 62.0 s after its death with the
 /// player within 30 m all the time; its spawner slice says 360 s, and the rule that shortens it
 /// is Unknown).
 pub const DEFAULT_MOB_RESPAWN_MS: u64 = 62_000;
+/// Undying (T479): default respawn of a named mob or boss ([`nw_content::combat::MobType::named`]):
+/// retail traces of 1,217 ledgers, open-world named rows, 53 death-to-spawn gaps of 90 s (39
+/// named mobs, e.g. `Undead_Berserker_Named_12MB10`, `Desert_Scorpion_Named_00`), the most
+/// common gap; other named gaps spread from 60 s to 600 s.
+pub const DEFAULT_NAMED_RESPAWN_MS: u64 = 90_000;
 /// Default shortest time from a death to a respawn request: below the lowest captured gap
 /// (M6-B spec F7).
 pub const DEFAULT_MIN_RESPAWN_MS: u64 = 2_000;
@@ -63,6 +81,8 @@ pub const DEFAULT_MIN_RESPAWN_MS: u64 = 2_000;
 pub const DEFAULT_ASSET_SUB_ID: u32 = 2;
 /// Default loot drop multiplier: the game data's drop chance, as retail.
 pub const DEFAULT_LOOT_DROP_MULTIPLIER: f64 = 1.0;
+/// Undying (T174): the default player armor factor: the game data's rating.
+pub const DEFAULT_PLAYER_ARMOR_FACTOR: f64 = 1.0;
 
 /// Section `[combat]` (M6-A spec section 9).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -86,8 +106,14 @@ pub struct CombatConfig {
     pub reach_margin_m: f32,
     /// Shortest time between two attacks of a player.
     pub min_attack_interval_ms: u64,
+    /// Undying (skillb): the shortest time between two attacks of a player whose drawn weapon
+    /// has the `MannequinTag` key, in place of `min_attack_interval_ms`
+    /// ([`DEFAULT_ATTACK_INTERVALS`]).
+    pub min_attack_interval_by_weapon: std::collections::BTreeMap<String, u64>,
     /// Time from a mob's death to its respawn.
     pub mob_respawn_ms: u64,
+    /// Undying (T479): time from a named mob's or boss's death to its respawn.
+    pub named_respawn_ms: u64,
     /// Shortest time from a player's death to a respawn on its request.
     pub min_respawn_ms: u64,
     /// A fixed seed of the dice (crits, loot, crafting, salvage, fishing, gathering): a replay
@@ -99,6 +125,10 @@ pub struct CombatConfig {
     /// Times a mob type's `LootDropChance` (at most a sure drop): 1.0 is the game data's chance,
     /// 2.0 twice as many kills roll loot, 0.5 half as many.
     pub loot_drop_multiplier: f64,
+    /// Undying (T174): times a player's worn armor rating (every hit on it). 1.0 (the default)
+    /// keeps the game data's rating. The retail tutorial hits fit 1.0359 (owner decision: the
+    /// cause is not in the game data, `SimWorld::player_armor`).
+    pub player_armor_factor: f64,
 }
 
 impl Default for CombatConfig {
@@ -114,11 +144,17 @@ impl Default for CombatConfig {
             attack_reach_m: DEFAULT_ATTACK_REACH_M,
             reach_margin_m: DEFAULT_REACH_MARGIN_M,
             min_attack_interval_ms: DEFAULT_MIN_ATTACK_INTERVAL_MS,
+            min_attack_interval_by_weapon: DEFAULT_ATTACK_INTERVALS
+                .iter()
+                .map(|(tag, ms)| ((*tag).to_owned(), *ms))
+                .collect(),
             mob_respawn_ms: DEFAULT_MOB_RESPAWN_MS,
+            named_respawn_ms: DEFAULT_NAMED_RESPAWN_MS,
             min_respawn_ms: DEFAULT_MIN_RESPAWN_MS,
             seed: None,
             asset_sub_id: DEFAULT_ASSET_SUB_ID,
             loot_drop_multiplier: DEFAULT_LOOT_DROP_MULTIPLIER,
+            player_armor_factor: DEFAULT_PLAYER_ARMOR_FACTOR,
         }
     }
 }
@@ -149,17 +185,105 @@ impl CombatConfig {
             self.sleep_after_ms,
             self.min_attack_interval_ms,
             self.mob_respawn_ms,
+            self.named_respawn_ms,
             self.min_respawn_ms,
         ];
         if times.contains(&0) {
             return invalid("combat.times", "must be above 0");
         }
+        if self.min_attack_interval_by_weapon.values().any(|ms| *ms == 0) {
+            return invalid("combat.min_attack_interval_by_weapon", "must be above 0");
+        }
         let share = |value: f64| (0.0..1.0).contains(&value);
         if !share(self.armor_share) {
             return invalid("combat.armor_share", "must be at least 0 and below 1");
         }
+        if !(self.player_armor_factor.is_finite() && self.player_armor_factor > 0.0) {
+            return invalid(
+                "combat.player_armor_factor",
+                "must be a finite number above 0",
+            );
+        }
         if !positive(self.wake_radius_m.unwrap_or(interest_radius_m)) {
             return invalid("combat.wake_radius_m", "must be a finite number above 0");
+        }
+        Ok(())
+    }
+}
+
+/// Undying (T079): section `[rates]`, the server's rate multipliers; 1.0 keeps the game data.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rates {
+    /// Times the items of a gather of a gathering trade skill (mining, logging, harvesting,
+    /// skinning, fishing).
+    pub gather_yield: f64,
+    /// Times the coins and repair parts of a repair; 0.0 makes a repair free.
+    pub repair_cost: f64,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            gather_yield: 1.0,
+            repair_cost: 1.0,
+        }
+    }
+}
+
+impl Rates {
+    fn validate(&self) -> Result<(), SimConfigError> {
+        let rate = |value: f64| value.is_finite() && value >= 0.0;
+        if !(rate(self.gather_yield) && rate(self.repair_cost)) {
+            return Err(SimConfigError::Invalid {
+                key: "rates",
+                reason: "every rate must be a finite number of at least 0",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Undying (T249): section `[duel]`: the duel area. Left out: no area, as before.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DuelConfig {
+    /// The radius of the duel area around the middle of the two players at the duel's start,
+    /// in metres. A player that stays outside it for `leave_grace_ms` in the fight loses (a
+    /// forfeit). `None`: no area. Retail's radius is Unknown (no game data names it).
+    pub area_radius_m: Option<f32>,
+    /// How long a player may stay outside the duel area before it forfeits, in milliseconds.
+    pub leave_grace_ms: u64,
+}
+
+/// Undying (T249): the default wait outside the duel area (Inferred, not retail data).
+pub const DEFAULT_DUEL_LEAVE_GRACE_MS: u64 = 10_000;
+
+impl Default for DuelConfig {
+    fn default() -> Self {
+        Self {
+            area_radius_m: None,
+            leave_grace_ms: DEFAULT_DUEL_LEAVE_GRACE_MS,
+        }
+    }
+}
+
+impl DuelConfig {
+    fn validate(&self) -> Result<(), SimConfigError> {
+        if self
+            .area_radius_m
+            .is_some_and(|radius| !(radius.is_finite() && radius > 0.0))
+        {
+            return Err(SimConfigError::Invalid {
+                key: "duel.area_radius_m",
+                reason: "must be a finite number above 0",
+            });
+        }
+        if self.leave_grace_ms == 0 {
+            return Err(SimConfigError::Invalid {
+                key: "duel.leave_grace_ms",
+                reason: "must be above 0",
+            });
         }
         Ok(())
     }
@@ -224,6 +348,10 @@ pub struct SimConfig {
     pub ghost_ttl_ms: u64,
     /// Threads of the bundle step; 0 means every core of the PC.
     pub tick_threads: usize,
+    /// Undying (T389): fewest players for each thread of the bundle step; left out:
+    /// [`crate::world::MIN_PLAYERS_PER_THREAD`].
+    #[serde(default = "default_bundle_min_players")]
+    pub bundle_min_players: usize,
     /// Time between position saves.
     pub save_interval_ms: u64,
     /// Time between heartbeats.
@@ -249,6 +377,26 @@ pub struct SimConfig {
     /// What this sim runs: cells of the open map, or one instance at a time.
     #[serde(default)]
     pub role: SimRole,
+    /// Undying (T060): the layer (copy of the open world) whose cells this sim shares; 1 with
+    /// one layer. Tutorial and instance sims keep 1.
+    #[serde(default = "nw_bus::layer::first_layer")]
+    pub layer: u16,
+    /// Undying (t-09): a player whose border handoff a full sim refuses asks the director for
+    /// another layer at its spot; on by default, `false` (`NW_SIM_LAYER_OVERFLOW=false`) keeps
+    /// it here retrying the handoff.
+    #[serde(default = "default_layer_overflow")]
+    pub layer_overflow: bool,
+    /// Esc menu layers (2026-12-06): how often, in milliseconds, the sim reads the new
+    /// "Submit Feedback" forms of the global database and answers each of its senders with the
+    /// layer list ([`crate::feedback_layers`]); 0 turns it off.
+    #[serde(default = "default_feedback_layer_list_ms")]
+    pub feedback_layer_list_ms: u64,
+    /// Undying (T071): every settlement's storage shed opens the character's one shared
+    /// storage (all its chests' stacks as one list, no weight limit shown); each stack stays
+    /// saved under the chest it went into, so `false` gives every town its own back. Off by
+    /// default.
+    #[serde(default)]
+    pub shared_storage: bool,
     /// Longest wait for the director's answer to an expedition request (it asks the social
     /// service and opens the instance first).
     #[serde(default = "default_instance_request_timeout_ms")]
@@ -257,21 +405,94 @@ pub struct SimConfig {
     /// character no tool). Empty in every world players use.
     #[serde(default)]
     pub start_tools: Vec<StartTool>,
-    /// The queued game modes this sim keeps closed: a join of one gets the answer of a mode that
-    /// does not run here (1234). An operator closes a mode whose run is not complete on this
-    /// build. Empty by default: every queued mode of the catalog is open.
+    /// Undying: the game modes this sim keeps closed (`closed_modes`; the older key
+    /// `closed_queues` still reads). A queue join gets 1234 and a failed 4970, an entry a 6776
+    /// `ScheduledNotAvailable`; both get [`Self::closed_mode_message`] as a system chat line.
+    /// Left out: all eight closed (the owner's order of 2026-12-06).
+    #[serde(default = "default_closed_modes", alias = "closed_queues")]
+    pub closed_modes: Vec<ClosedMode>,
+    /// Undying: the system chat line a player gets on a closed mode; empty sends none.
+    #[serde(default = "default_closed_mode_message")]
+    pub closed_mode_message: String,
+    /// Undying (T259): section `[marks]`: where `!mark` writes. Left out: `!mark` is off.
     #[serde(default)]
-    pub closed_queues: Vec<QueuedMode>,
+    pub marks: MarksConfig,
     /// Whether the mobs walk on the walk map (`nw_sim_core::walk_map`): a mob then takes no step
     /// onto a place where its body does not stand. On by default since 2026-11-27 (the project
     /// owner's order after two days of live play with it on: off by default, no operator
     /// tests it); `false` turns it off.
     #[serde(default = "default_mob_walk_map")]
     pub mob_walk_map: bool,
+    /// Undying (walk map file): whether the walk map reads the level's walk map built ahead of
+    /// time (`levels/<level>/walk-map.bin`) when the content has one; on by default. The answers
+    /// are the same; `false` judges every cell live.
+    #[serde(default = "default_mob_walk_map")]
+    pub mob_walk_map_file: bool,
     /// The beach a new character goes to after the tutorial (a tutorial sim reads it). Left
     /// out, each character gets a random one.
     #[serde(default)]
     pub start_beach: StartBeachChoice,
+    /// Undying (intro1): a new character that skipped the tutorial gets the tutorial's kit,
+    /// potions, lore and beach quest at its first open-world login. On by default.
+    #[serde(default = "default_skip_kit")]
+    pub skip_kit: bool,
+    /// Undying: minutes without real input before a player is removed (the AFK kick); 0 is
+    /// off. Where the game mode's own AFK rule is shorter (expeditions, arenas), that rule
+    /// holds.
+    #[serde(default = "default_afk_kick_minutes")]
+    pub afk_kick_minutes: u64,
+    /// Undying: minutes before the AFK kick that the client shows its AFK warning; 0 is none.
+    #[serde(default = "default_afk_warn_minutes")]
+    pub afk_warn_minutes: u64,
+    /// Undying: game masters are never AFK kicked.
+    #[serde(default = "default_true")]
+    pub afk_exempt_game_masters: bool,
+    /// Undying (T405): an instance with no player for this many milliseconds sleeps: its mobs
+    /// and scripts stop until a player is back. 0 is never. The director's
+    /// `[instances] empty_timeout_ms` still ends it.
+    #[serde(default = "default_instance_sleep_after_ms")]
+    pub instance_sleep_after_ms: u64,
+    /// Undying: any player may open an expedition alone or with a group under its
+    /// `MinGroupSize` (edge-http `[expeditions] small_group_entry` tells the client). On when
+    /// left out.
+    #[serde(default = "default_true")]
+    pub small_group_entry: bool,
+    /// Undying (T079): the server's rate multipliers.
+    #[serde(default)]
+    pub rates: Rates,
+    /// Undying (T083): the folder of the coin and item reason log
+    /// (`ledger-<sim>-<YYYY-MM-DD>.jsonl`); left out, no log is written.
+    #[serde(default)]
+    pub ledger_dir: Option<PathBuf>,
+    /// Undying (T249): the duel area.
+    #[serde(default)]
+    pub duel: DuelConfig,
+    /// Undying: how the mutation weeks that no retail capture holds are picked: `seeded` (the
+    /// default) or `retail_cycle`.
+    #[serde(default)]
+    pub mutation_rotation: nw_content::mutations::MutationRotation,
+    /// Undying (T190): attribute points of item perks the datasheets leave at 0
+    /// (`[[gear_attribute_perks]]`, [`nw_content::gear_attributes`]). Empty by default: the
+    /// normal attribute perks give none, as before.
+    #[serde(default)]
+    pub gear_attribute_perks: Vec<GearAttributePerk>,
+}
+
+/// Undying (T190): one `[[gear_attribute_perks]]` entry: the points an item perk gives at gear
+/// score 100, grown with its `ScalingPerGearScore`. The retail values are not in the game data
+/// (owner decision).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GearAttributePerk {
+    /// The `PerkID` (`PerkID_Stat_ArmorSentry`).
+    pub perk: String,
+    /// The points: Constitution, Focus, Strength, Dexterity, Intelligence.
+    pub points: [i64; 5],
+}
+
+/// Undying (intro1): `skip_kit` left out is on.
+const fn default_skip_kit() -> bool {
+    true
 }
 
 /// The beach a new character goes to after the tutorial (`start_beach`).
@@ -298,54 +519,94 @@ impl StartBeachChoice {
     }
 }
 
-/// A game mode that players enter by the matchmaking queue (`closed_queues`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueuedMode {
-    /// The 3v3 arena.
-    Arena,
-    /// Outpost Rush.
-    OutpostRush,
-    /// Capture the flag.
-    CaptureTheFlag,
-    /// The catacombs.
-    Catacombs,
+/// The owner's line for a closed mode (2026-12-06).
+pub const CLOSED_MODE_MESSAGE: &str =
+    "Sorry, this does not work at this minute please check back later";
+
+fn default_closed_mode_message() -> String {
+    CLOSED_MODE_MESSAGE.to_owned()
 }
 
-impl QueuedMode {
-    /// Its bit in [`ClosedQueues`].
+fn default_closed_modes() -> Vec<ClosedMode> {
+    ClosedMode::ALL.to_vec()
+}
+
+/// A group of game modes an operator can close (`closed_modes`). Expeditions are never closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosedMode {
+    /// The 3v3 arena (queue).
+    Arena,
+    /// Outpost Rush (queue).
+    OutpostRush,
+    /// Capture the flag (queue).
+    CaptureTheFlag,
+    /// The catacombs (queue).
+    Catacombs,
+    /// Raids: `IsPUGRaidTrial` (Hive of Gorgons, Monarch's Bluffs).
+    Raids,
+    /// Soul trials: `IsSoloTrial` (story and season soul trials).
+    SoulTrials,
+    /// Season trials: `IsSeasonTrial`.
+    SeasonTrials,
+    /// Elite trials: the other `IsRaidTrial` modes (the Sandworm).
+    EliteTrials,
+}
+
+impl ClosedMode {
+    /// Every group.
+    pub const ALL: [Self; 8] = [
+        Self::Arena,
+        Self::OutpostRush,
+        Self::CaptureTheFlag,
+        Self::Catacombs,
+        Self::Raids,
+        Self::SoulTrials,
+        Self::SeasonTrials,
+        Self::EliteTrials,
+    ];
+
+    /// Its bit in [`ClosedModes`].
     const fn bit(self) -> u8 {
         1 << self as u8
     }
 
-    /// The mode of a queued instance kind; `None` for a kind entered by an entrance.
-    const fn of(kind: InstanceKind) -> Option<Self> {
-        match kind {
+    /// The group of `mode`; `None` for an expedition.
+    pub fn of(mode: &InstanceMode, catalog: &InstanceCatalog) -> Option<Self> {
+        match mode.kind {
             InstanceKind::Arena => Some(Self::Arena),
             InstanceKind::OutpostRush => Some(Self::OutpostRush),
             InstanceKind::CaptureTheFlag => Some(Self::CaptureTheFlag),
             InstanceKind::Catacombs => Some(Self::Catacombs),
-            InstanceKind::Expedition | InstanceKind::RaidTrial | InstanceKind::SoloTrial => None,
+            InstanceKind::SoloTrial => Some(Self::SoulTrials),
+            InstanceKind::RaidTrial if catalog.is_season_trial(mode.crc) => {
+                Some(Self::SeasonTrials)
+            }
+            InstanceKind::RaidTrial if catalog.is_raid(mode.crc) => Some(Self::Raids),
+            InstanceKind::RaidTrial => Some(Self::EliteTrials),
+            InstanceKind::Expedition => None,
         }
     }
 }
 
-/// The set of closed queued modes ([`SimConfig::closed_queues`]).
+/// The set of closed groups ([`SimConfig::closed_modes`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ClosedQueues(u8);
+pub struct ClosedModes(u8);
 
-impl ClosedQueues {
+impl ClosedModes {
     /// The set of `modes`.
-    pub fn of(modes: &[QueuedMode]) -> Self {
+    pub fn of(modes: &[ClosedMode]) -> Self {
         Self(modes.iter().fold(0, |bits, mode| bits | mode.bit()))
     }
 
-    /// Whether the queue of instance kind `kind` is closed.
-    pub const fn holds(self, kind: InstanceKind) -> bool {
-        match QueuedMode::of(kind) {
-            Some(mode) => self.0 & mode.bit() != 0,
-            None => false,
-        }
+    /// Whether group `group` is closed.
+    pub const fn closes(self, group: ClosedMode) -> bool {
+        self.0 & group.bit() != 0
+    }
+
+    /// Whether game mode `mode` of `catalog` is closed.
+    pub fn holds(self, mode: &InstanceMode, catalog: &InstanceCatalog) -> bool {
+        self.0 != 0 && ClosedMode::of(mode, catalog).is_some_and(|group| self.closes(group))
     }
 }
 
@@ -382,11 +643,77 @@ const fn default_instance_request_timeout_ms() -> u64 {
     DEFAULT_INSTANCE_REQUEST_TIMEOUT_MS
 }
 
+/// Undying (T389): the bundle step's fewest players per thread when the file does not say.
+const fn default_bundle_min_players() -> usize {
+    crate::world::MIN_PLAYERS_PER_THREAD
+}
+
 /// Whether the mobs walk on the walk map when the file does not say.
 const DEFAULT_MOB_WALK_MAP: bool = true;
 
 const fn default_mob_walk_map() -> bool {
     DEFAULT_MOB_WALK_MAP
+}
+
+/// Undying (t-09): overflow layer moves are on unless the file says not.
+const fn default_layer_overflow() -> bool {
+    true
+}
+
+/// Esc menu layers: the default time between two reads of new feedback forms.
+pub const DEFAULT_FEEDBACK_LAYER_LIST_MS: u64 = 2_000;
+
+const fn default_feedback_layer_list_ms() -> u64 {
+    DEFAULT_FEEDBACK_LAYER_LIST_MS
+}
+
+/// Undying: the default AFK kick: 30 minutes without real input (owner request).
+pub const DEFAULT_AFK_KICK_MINUTES: u64 = 30;
+/// Undying: the default warning before the AFK kick: 2 minutes, the time left that retail's
+/// expedition warning (2139) carried (`Expedition` row, 300 - 180 s).
+pub const DEFAULT_AFK_WARN_MINUTES: u64 = 2;
+const MS_PER_MINUTE: u64 = 60_000;
+
+const fn default_afk_kick_minutes() -> u64 {
+    DEFAULT_AFK_KICK_MINUTES
+}
+
+const fn default_afk_warn_minutes() -> u64 {
+    DEFAULT_AFK_WARN_MINUTES
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Undying (T405): the default time an instance stays empty before it sleeps: the mobs'
+/// own quiet time before they sleep ([`DEFAULT_SLEEP_AFTER_MS`]), so a mob that lost its
+/// target is home first.
+pub const DEFAULT_INSTANCE_SLEEP_AFTER_MS: u64 = DEFAULT_SLEEP_AFTER_MS;
+
+const fn default_instance_sleep_after_ms() -> u64 {
+    DEFAULT_INSTANCE_SLEEP_AFTER_MS
+}
+
+/// Undying: the AFK kick: a player with no real input for `kick_ms` is removed, with the AFK
+/// warning `kick_ms - warn_ms` before ([`crate::world`] AFK module).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfkKick {
+    /// Idle time to the removal.
+    pub kick_ms: u64,
+    /// Idle time to the warning; `kick_ms` for none.
+    pub warn_ms: u64,
+    /// Game masters are never kicked.
+    pub exempt_game_masters: bool,
+}
+
+/// Undying (T259): section `[marks]`: the folder of the GM `!mark` files, one JSON-lines file
+/// per table (`<folder>/<table>.jsonl`). Left out: `!mark` answers that marks are off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MarksConfig {
+    /// The folder; made at the first mark. Relative to the sim's working folder.
+    pub folder: Option<PathBuf>,
 }
 
 /// `[admin]` (admin tools spec section 5).
@@ -401,6 +728,9 @@ pub struct AdminSection {
     /// a cell.
     #[serde(default = "default_max_gm_spawn")]
     pub max_gm_spawn: u32,
+    /// Undying: every player may use `!stats`; off, only staff may.
+    #[serde(default)]
+    pub stats_for_everyone: bool,
 }
 
 impl Default for AdminSection {
@@ -408,6 +738,7 @@ impl Default for AdminSection {
         Self {
             snapshot_interval_ms: 0,
             max_gm_spawn: DEFAULT_MAX_GM_SPAWN,
+            stats_for_everyone: false,
         }
     }
 }
@@ -474,6 +805,12 @@ impl SimConfig {
         if self.max_players == 0 {
             return invalid("max_players", "must be above 0");
         }
+        if self.layer == 0 {
+            return invalid("layer", "must be 1 or more");
+        }
+        if self.afk_kick_minutes > 0 && self.afk_warn_minutes >= self.afk_kick_minutes {
+            return invalid("afk_warn_minutes", "must be below afk_kick_minutes");
+        }
         if !(self.handoff_margin_m.is_finite() && self.handoff_margin_m >= 0.0) {
             return invalid("handoff_margin_m", "must be a finite number of at least 0");
         }
@@ -509,6 +846,8 @@ impl SimConfig {
             return invalid("forward_ttl_ms", "must be longer than handoff_timeout_ms");
         }
         self.combat.validate(self.interest_radius_m)?;
+        self.rates.validate()?;
+        self.duel.validate()?;
         self.trading_post.validate()?;
         if !self.mob_ai.is_valid() {
             return Err(SimConfigError::Invalid {
@@ -577,6 +916,12 @@ impl SimConfig {
             })?;
         Ok(WorldSettings {
             interest_radius_m: self.interest_radius_m,
+            // Undying (T259): one small leak per sim start keeps the settings `Copy`.
+            mark_folder: self
+                .marks
+                .folder
+                .clone()
+                .map(|folder| &*Box::leak(folder.into_boxed_path())),
             max_visible_players: self.max_visible_players,
             max_players: self.max_players,
             limits,
@@ -585,6 +930,7 @@ impl SimConfig {
             handoff_retry_ms: self.handoff_retry_ms,
             ghost_ttl_ms: self.ghost_ttl_ms,
             tick_threads: self.tick_threads(),
+            bundle_min_players: self.bundle_min_players,
             level: self.level_spec(instances)?,
             ocean_level_m,
             instance_role: self.role == SimRole::Instance,
@@ -592,9 +938,33 @@ impl SimConfig {
                 && self.level == nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
             instance_request_timeout_ms: self.instance_request_timeout_ms,
             max_gm_spawn: self.admin.max_gm_spawn,
-            closed_queues: ClosedQueues::of(&self.closed_queues),
+            closed_modes: ClosedModes::of(&self.closed_modes),
+            // Read once per sim start; the line lives as long as the sim.
+            closed_mode_message: Box::leak(self.closed_mode_message.clone().into_boxed_str()),
             start_beach: self.start_beach.beach(),
+            skip_kit: self.skip_kit,
             world_id: self.world_id,
+            duel: self.duel,
+            layer: self.layer,
+            layer_overflow: self.layer_overflow,
+            stats_for_everyone: self.admin.stats_for_everyone,
+            shared_storage: self.shared_storage,
+            afk_kick: self.afk_kick(),
+            instance_sleep_after_ms: self.instance_sleep_after_ms,
+            small_group_entry: self.small_group_entry,
+        })
+    }
+
+    /// Undying: the AFK kick; `None` when `afk_kick_minutes` is 0.
+    pub fn afk_kick(&self) -> Option<AfkKick> {
+        (self.afk_kick_minutes > 0).then(|| {
+            let kick_ms = self.afk_kick_minutes.saturating_mul(MS_PER_MINUTE);
+            AfkKick {
+                kick_ms,
+                warn_ms: kick_ms
+                    .saturating_sub(self.afk_warn_minutes.saturating_mul(MS_PER_MINUTE)),
+                exempt_game_masters: self.afk_exempt_game_masters,
+            }
         })
     }
 
@@ -659,13 +1029,21 @@ impl SimConfig {
             sleep_after_ms: combat.sleep_after_ms,
             attack_reach_m: combat.attack_reach_m,
             mob_respawn_ms: combat.mob_respawn_ms,
+            named_respawn_ms: combat.named_respawn_ms,
             armor_share: combat.armor_share,
             reach_margin_m: combat.reach_margin_m,
             min_attack_interval_ms: combat.min_attack_interval_ms,
+            attack_intervals: combat
+                .min_attack_interval_by_weapon
+                .iter()
+                .map(|(tag, ms)| (nw_content::player_attacks::stance_key(tag), *ms))
+                .collect(),
             min_respawn_ms: combat.min_respawn_ms,
             seed: combat.seed.unwrap_or_else(random_seed),
             asset_sub_id: combat.asset_sub_id,
             loot_drop_multiplier: combat.loot_drop_multiplier,
+            player_armor_factor: combat.player_armor_factor,
+            rates: self.rates,
         }
     }
 
@@ -730,6 +1108,15 @@ pub(crate) mod tests {
     /// The fixed dice seed of the tests.
     const TEST_SEED: u64 = 1;
 
+    /// Undying (T259): no mark folder unless the file names one; `[marks] folder` reads.
+    #[test]
+    fn the_committed_config_has_marks_off_and_a_folder_reads() {
+        assert_eq!(committed().marks, MarksConfig::default());
+        let marks: MarksConfig = serde_json::from_str(r#"{"folder": "local-data/marks"}"#).expect("marks");
+        assert_eq!(marks.folder, Some(PathBuf::from("local-data/marks")));
+        assert!(serde_json::from_str::<MarksConfig>(r#"{"dir": "x"}"#).is_err(), "unknown key");
+    }
+
     /// The content folder comes from `NW_CONTENT_DIR` now; the old key is refused.
     #[test]
     fn an_old_content_dir_key_is_refused() {
@@ -773,6 +1160,92 @@ pub(crate) mod tests {
         );
     }
 
+    /// Undying (T079): the committed rates keep the game data, and a negative rate is refused.
+    #[test]
+    fn the_committed_rates_are_normal_and_a_negative_rate_is_refused() {
+        let mut config = committed();
+        assert_eq!(config.rates, Rates::default());
+        assert_eq!((config.rates.gather_yield, config.rates.repair_cost), (1.0, 1.0));
+        config.rates.repair_cost = 0.0;
+        assert!(config.validate().is_ok(), "free repairs");
+        config.rates.gather_yield = -1.0;
+        assert!(config.validate().is_err());
+    }
+
+    /// Undying (T249): no duel area unless the file names one; a bad area is refused.
+    #[test]
+    fn the_committed_config_has_no_duel_area_and_a_bad_one_is_refused() {
+        let mut config = committed();
+        assert_eq!(config.duel, DuelConfig::default());
+        assert_eq!(config.duel.area_radius_m, None);
+        config.duel.area_radius_m = Some(30.0);
+        assert!(config.validate().is_ok());
+        config.duel.area_radius_m = Some(0.0);
+        assert!(config.validate().is_err());
+        config.duel.area_radius_m = Some(30.0);
+        config.duel.leave_grace_ms = 0;
+        assert!(config.validate().is_err());
+    }
+
+    /// Undying: the AFK kick is on at 30 minutes with a 2 minute warning; 0 turns it off, and a
+    /// warning as long as the kick is refused.
+    #[test]
+    fn the_afk_kick_is_thirty_minutes_and_zero_turns_it_off() {
+        let mut config = committed();
+        assert_eq!(
+            config.afk_kick(),
+            Some(AfkKick {
+                kick_ms: 1_800_000,
+                warn_ms: 1_680_000,
+                exempt_game_masters: true,
+            })
+        );
+        config.afk_warn_minutes = 30;
+        assert!(config.validate().is_err());
+        config.afk_kick_minutes = 0;
+        assert!(config.validate().is_ok());
+        assert_eq!(config.afk_kick(), None);
+    }
+
+    /// Undying (T405): an empty instance sleeps after 30 s unless the file says otherwise.
+    #[test]
+    fn an_empty_instance_sleeps_after_thirty_seconds() {
+        let config = committed();
+        assert_eq!(config.instance_sleep_after_ms, 30_000);
+        assert_eq!(config.instance_sleep_after_ms, DEFAULT_SLEEP_AFTER_MS);
+    }
+
+    /// Undying (T190): the committed config gives no perk attribute points, and an operator's
+    /// `[[gear_attribute_perks]]` entry loads.
+    #[test]
+    fn gear_attribute_perks_are_empty_by_default_and_load() {
+        assert!(committed().gear_attribute_perks.is_empty());
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let text = std::fs::read_to_string(&path).expect("committed config");
+        let with_path =
+            std::env::temp_dir().join(format!("sim-gear-perks-{}.toml", std::process::id()));
+        std::fs::write(
+            &with_path,
+            format!(
+                "{text}
+[[gear_attribute_perks]]
+perk = \"PerkID_Stat_ArmorSentry\"
+                 points = [2, 0, 0, 0, 0]
+"
+            ),
+        )
+        .expect("write the config with a perk");
+        let loaded = load_sim_config(&with_path);
+        std::fs::remove_file(&with_path).expect("remove the config with a perk");
+        assert_eq!(
+            loaded.expect("config with a perk").gear_attribute_perks,
+            [GearAttributePerk {
+                perk: "PerkID_Stat_ArmorSentry".to_owned(),
+                points: [2, 0, 0, 0, 0],
+            }]
+        );
+    }
+
     /// The committed config leaves the walk map on, and an operator can turn it off.
     #[test]
     fn the_committed_config_has_the_mob_walk_map_on() {
@@ -788,35 +1261,76 @@ pub(crate) mod tests {
         assert!(!loaded.expect("config with the map off").mob_walk_map);
     }
 
-    /// The committed config keeps every queued mode open (the catacombs run is complete from
-    /// its queue to its end and rewards); an entrance kind is never a closed queue.
-    #[test]
-    fn the_committed_config_keeps_every_queue_open() {
-        let closed = ClosedQueues::of(&committed().closed_queues);
-        for open in [
-            InstanceKind::Catacombs,
-            InstanceKind::Arena,
-            InstanceKind::OutpostRush,
-            InstanceKind::CaptureTheFlag,
-            InstanceKind::Expedition,
-        ] {
-            assert!(!closed.holds(open), "{open:?}");
-        }
-        // An operator can still close a queue: the committed config with the catacombs closed.
+    /// The committed config with its `closed_modes` line swapped for `line` (empty: left out).
+    fn committed_with_closed(line: &str, name: &str) -> Result<SimConfig, SimConfigError> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
         let text = std::fs::read_to_string(&path).expect("committed config");
+        let kept: String = text
+            .lines()
+            .filter(|row| !row.starts_with("closed_modes"))
+            .map(|row| format!("{row}\n"))
+            .collect();
         let closed_path =
-            std::env::temp_dir().join(format!("sim-closed-queues-{}.toml", std::process::id()));
-        std::fs::write(
-            &closed_path,
-            format!("closed_queues = [\"catacombs\"]\n{text}"),
-        )
-        .expect("write the closed config");
+            std::env::temp_dir().join(format!("sim-closed-{name}-{}.toml", std::process::id()));
+        std::fs::write(&closed_path, format!("{line}\n{kept}")).expect("write the config");
         let loaded = load_sim_config(&closed_path);
-        std::fs::remove_file(&closed_path).expect("remove the closed config");
-        let closed = ClosedQueues::of(&loaded.expect("closed config").closed_queues);
-        assert!(closed.holds(InstanceKind::Catacombs));
-        assert!(!closed.holds(InstanceKind::Arena));
+        std::fs::remove_file(&closed_path).expect("remove the config");
+        loaded
+    }
+
+    /// Undying: the committed config, and a config that leaves the key out, close all eight
+    /// groups; the owner's line is the default message.
+    #[test]
+    fn the_committed_config_closes_the_eight_modes() {
+        let committed = committed();
+        for config in [
+            committed.clone(),
+            committed_with_closed("", "absent").expect("absent"),
+        ] {
+            assert_eq!(config.closed_modes, ClosedMode::ALL);
+            assert_eq!(config.closed_mode_message, CLOSED_MODE_MESSAGE);
+            let closed = ClosedModes::of(&config.closed_modes);
+            assert!(ClosedMode::ALL.iter().all(|group| closed.closes(*group)));
+        }
+    }
+
+    /// Undying: each group opens on its own; the older key `closed_queues` still reads; an
+    /// empty list opens all; an unknown name is refused.
+    #[test]
+    fn each_mode_is_switched_on_its_own() {
+        const NAMES: [&str; 8] = [
+            "arena",
+            "outpost_rush",
+            "capture_the_flag",
+            "catacombs",
+            "raids",
+            "soul_trials",
+            "season_trials",
+            "elite_trials",
+        ];
+        for (index, group) in ClosedMode::ALL.iter().enumerate() {
+            let rest: Vec<String> = NAMES
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| *at != index)
+                .map(|(_, name)| format!("\"{name}\""))
+                .collect();
+            let line = format!("closed_modes = [{}]", rest.join(", "));
+            let config = committed_with_closed(&line, &format!("one{index}")).expect("one open");
+            let closed = ClosedModes::of(&config.closed_modes);
+            for other in ClosedMode::ALL {
+                assert_eq!(
+                    closed.closes(other),
+                    other != *group,
+                    "{other:?} open {group:?}"
+                );
+            }
+        }
+        let old = committed_with_closed("closed_queues = [\"catacombs\"]", "old").expect("old");
+        assert_eq!(old.closed_modes, [ClosedMode::Catacombs]);
+        let open = committed_with_closed("closed_modes = []", "open").expect("open");
+        assert_eq!(ClosedModes::of(&open.closed_modes), ClosedModes::default());
+        assert!(committed_with_closed("closed_modes = [\"dungeons\"]", "bad").is_err());
     }
 
     #[test]
@@ -844,6 +1358,26 @@ pub(crate) mod tests {
         assert_eq!(config.level, "newworld_vitaeeterna");
         assert_eq!(config.max_visible_players, COMMITTED_VISIBLE_PLAYERS);
         assert!(config.max_height_above_ground_m > LARGEST_CAPTURED_FALL_M);
+    }
+
+    /// Undying (skillb): the committed per-weapon attack intervals are the code's, each under
+    /// the 400 ms default, and a zero is refused.
+    #[test]
+    fn the_committed_weapon_intervals_are_the_defaults_and_a_zero_is_refused() {
+        let config = committed();
+        assert_eq!(
+            config.combat.min_attack_interval_by_weapon,
+            CombatConfig::default().min_attack_interval_by_weapon
+        );
+        assert!(
+            DEFAULT_ATTACK_INTERVALS
+                .iter()
+                .all(|(_, ms)| *ms < DEFAULT_MIN_ATTACK_INTERVAL_MS)
+        );
+        let mut zero = config.combat;
+        zero.min_attack_interval_by_weapon
+            .insert("1H_Melee,Sword".to_owned(), 0);
+        assert!(zero.validate(config.interest_radius_m).is_err());
     }
 
     #[test]
@@ -882,6 +1416,8 @@ pub(crate) mod tests {
     #[test]
     fn the_committed_config_has_no_snapshot() {
         assert_eq!(committed().admin.snapshot_interval_ms, 0);
+        // Undying (T083): no reason log unless an operator sets its folder.
+        assert_eq!(committed().ledger_dir, None);
     }
 
     #[test]
@@ -927,6 +1463,11 @@ pub(crate) mod tests {
         let mut config = committed();
         config.max_players = u32::MAX;
         assert!(config.validate().is_ok(), "ghosts of any count go in parts");
+        // Undying (T060): layers count from 1; the committed config is on the first.
+        assert_eq!(committed().layer, nw_bus::FIRST_LAYER);
+        let mut config = committed();
+        config.layer = 0;
+        assert!(config.validate().is_err());
         let mut config = committed();
         config.handoff_margin_m = -1.0;
         assert!(config.validate().is_err());
@@ -1013,10 +1554,11 @@ pub(crate) mod tests {
 
     #[test]
     fn bad_combat_values_are_refused() {
-        let cases: [CombatFault; 4] = [
+        let cases: [CombatFault; 5] = [
             ("combat.attack_reach_m", |c| c.attack_reach_m = 0.0),
             ("combat.times", |c| c.mob_respawn_ms = 0),
             ("combat.armor_share", |c| c.armor_share = 1.5),
+            ("combat.player_armor_factor", |c| c.player_armor_factor = 0.0),
             ("combat.wake_radius_m", |c| c.wake_radius_m = Some(f32::NAN)),
         ];
         for (key, fault) in cases {

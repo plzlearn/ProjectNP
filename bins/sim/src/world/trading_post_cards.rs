@@ -10,9 +10,12 @@
 //! placement obstruction (5) and two interact states (6 and 7); retail sends them in any order.
 //! On the same point retail spawns the trading post's building ([`BUILDING_ASSET`]).
 //!
-//! The trading post state holds the counts of the world's buy and sell orders. This server
-//! keeps no such counts in the sim, so it sends 0 and 0 (Unknown: what the client shows from
-//! them; the search answers carry the orders themselves).
+//! The trading post state holds the counts of the world's buy and sell orders. Undying (T068):
+//! the sim counts the world's open orders every few delivery rounds and sends them when they
+//! change ([`order_counts_member`]); a card starts with 0 and 0 until the first count. Inferred:
+//! the world's totals (retail cards of different settlements were not compared), big-endian as
+//! every other `u32` of the states; slot 1's per category, family, group and item counts are
+//! not sent.
 
 use nw_messages::buildables::{BuildableControllerState, PlacementObstructionState};
 use nw_messages::items::FIRST_VERSION;
@@ -57,7 +60,10 @@ const INTERACT_COMPONENTS: [u64; 2] = [6, 7];
 /// `MB::TradingPostComponentReplicatedState`.
 const TRADING_POST_CLASS: u64 = 3791;
 /// Its first slot with both children set, `totalBuyContracts` and `totalSellContracts` 0.
+#[cfg(test)]
 const NO_ORDER_COUNTS: [u8; 10] = [1, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+/// Undying (T068): the slot mask of the state's first slot and its children mask (both set).
+const ORDER_COUNTS_SLOT: [u8; 2] = [1, 3];
 /// The buildable state of a built structure (retail: 5 in every card).
 const BUILT_STATE: u8 = 5;
 /// Retail: `hasCompletionObstruction` 1 in 449 of 684 cards.
@@ -321,6 +327,28 @@ fn building_members(gde_ref: [u8; RAW_ID_LEN], place: &[u8]) -> Vec<BundleMember
         .unwrap_or_else(|_| vec![card])
 }
 
+/// Undying (T068): the trading post state with `buy` and `sell` open orders
+/// (`totalBuyContracts`, `totalSellContracts`).
+pub(super) fn order_counts_member((buy, sell): (u32, u32)) -> BundleMember {
+    let mut body = ORDER_COUNTS_SLOT.to_vec();
+    body.extend(buy.to_be_bytes());
+    body.extend(sell.to_be_bytes());
+    BundleMember {
+        component: TRADING_POST_COMPONENT,
+        state: MemberState::Recorded {
+            class: TRADING_POST_CLASS,
+            body,
+        },
+    }
+}
+
+/// Undying (T068): the slot keys of the trading posts (not their buildings) in `stations`.
+pub(super) fn post_numbers(stations: &super::crafting::Stations) -> Vec<u64> {
+    (0..TRADING_POSTS.len())
+        .filter_map(|index| stations.number_of(&gde_ref(index)))
+        .collect()
+}
+
 /// The id of trading post entity `index` (the trading posts, then their buildings): the same on
 /// every start, in the dynamic form.
 fn gde_ref(index: usize) -> [u8; RAW_ID_LEN] {
@@ -375,13 +403,7 @@ fn members(gde_ref: [u8; RAW_ID_LEN], at: WorldPosition, post: &Place) -> Vec<Bu
             OWNERSHIP_COMPONENT,
             MemberState::Ownership(unowned(PERMISSION_RULE, "")),
         ),
-        member(
-            TRADING_POST_COMPONENT,
-            MemberState::Recorded {
-                class: TRADING_POST_CLASS,
-                body: NO_ORDER_COUNTS.to_vec(),
-            },
-        ),
+        order_counts_member((0, 0)),
         member(
             OBSTRUCTION_COMPONENT,
             MemberState::PlacementObstruction(PlacementObstructionState {
@@ -443,6 +465,54 @@ mod tests {
         assert_eq!(hex[7], "07b22d010200000000");
     }
 
+    /// The Windsward trading post.
+    const WINDSWARD: (f32, f32) = (9321.5205, 2708.3425);
+
+    /// The Windsward group against the 242 retail groups of that post (546 open-world ledgers):
+    /// every member is a retail one, so the group is not why a client shows no prompt (the
+    /// prompt waits for the player's `S_hearthhome`, [`crate::world::level_flow`]). The card's
+    /// id and the order counts are this server's own.
+    #[test]
+    fn the_windsward_trading_post_group_is_the_retail_one() {
+        let hex = group_at(WINDSWARD);
+        for member in &hex {
+            eprintln!("    {member}");
+        }
+        assert_eq!(hex.len(), 8);
+        assert!(hex[0].starts_with("000a0103d0b36bdd2d6d55018bba77d97f35b3ee00000002"));
+        // Retail: the list version differs by world (146 of 242 groups have 2).
+        assert!(hex[1].starts_with("01ba180107050000"), "{}", hex[1]);
+        assert!(hex[1].ends_with("00"), "{}", hex[1]);
+        assert_eq!(hex[2], "020d01034611a6154529457b1642033b39");
+        assert_eq!(
+            hex[3],
+            "03913201ff000000000000000000000000000000000000003f8000003f8000003f8000003f8000\
+             0000003f8000003f8000003f8000003f800000000002010000000000000000000f00000000"
+        );
+        assert_eq!(hex[4], "048f3b01030000000000000000");
+        assert_eq!(hex[5], "058b22010101", "224 of 242 retail groups");
+        assert_eq!(hex[6], "06b22d010200000000", "202 of 242");
+        assert_eq!(hex[7], "07b22d010200000000", "63 of 242");
+        let building = group_of(WINDSWARD, BUILDING_ASSET);
+        assert_eq!(building.len(), 2);
+        assert_eq!(
+            building[1], "010d01034611a6154529457b1643039bb3",
+            "265 of 265"
+        );
+    }
+
+    /// Undying (T068): the counts go into the first slot, buy then sell; none is the retail
+    /// body of no orders.
+    #[test]
+    fn the_order_counts_fill_the_trading_post_state() {
+        let body = |counts| match order_counts_member(counts).state {
+            MemberState::Recorded { body, .. } => body,
+            _ => Vec::new(),
+        };
+        assert_eq!(body((0, 0)), NO_ORDER_COUNTS);
+        assert_eq!(body((3, 70_000)), [1, 3, 0, 0, 0, 3, 0, 1, 0x11, 0x70]);
+    }
+
     #[test]
     fn a_rotation_with_a_negative_w_is_the_retail_one() {
         assert_eq!(
@@ -463,6 +533,51 @@ mod tests {
     #[test]
     fn every_building_place_reads() {
         assert!(stations().iter().all(|station| station.members.len() >= 2));
+    }
+
+    /// Every trading post this sim spawns (the 13 settlement cards and the outposts' town
+    /// props) stands within reach of a settlement or outpost capital of the real level, so a
+    /// use of it opens (owner 2026-12-04: the Windsward post, 29 m from its capital).
+    #[test]
+    fn every_spawned_trading_post_is_within_reach_of_a_settlement() {
+        use crate::trading_post::{SETTLEMENT_REACH_M, Settlements};
+        use nw_content::town_props::TownProps;
+        let layout = nw_content::layout::repo_layout();
+        let level =
+            nw_world::WorldFile::load(&layout, "newworld_vitaeeterna").expect("world file");
+        let props = TownProps::load(&layout, nw_content::layout::TOWN_PROPS).expect("props");
+        let settlements = Settlements::from_capitals(&level.capitals);
+        let card = hex::encode(TRADING_POST_ASSET.id);
+        let mut posts: Vec<(String, Position)> = stations()
+            .into_iter()
+            .filter(|station| hex_of(&station.members[0]).contains(&card))
+            .map(|station| ("settlement card".to_owned(), station.position))
+            .collect();
+        assert_eq!(posts.len(), TRADING_POSTS.len());
+        for (index, prop) in props.iter().enumerate() {
+            let Some(slice) = prop.slice.as_deref().filter(|s| s.contains("tradingpost")) else {
+                continue;
+            };
+            let station = crate::world::town_props::spawned_station(
+                dynamic_ref(TRADING_POST_NAMESPACE, index),
+                prop.asset,
+                prop.members.iter().map(Vec::as_slice),
+                String::new(),
+                Vec::new(),
+            )
+            .expect("a placed prop");
+            posts.push((slice.to_owned(), station.position));
+        }
+        for (kind, at) in &posts {
+            let nearest = settlements.nearest_within(at.x, at.y, f32::MAX);
+            eprintln!("post {kind} at {:.1} {:.1}: {nearest:x?}", at.x, at.y);
+            assert!(
+                settlements.nearest(at.x, at.y).is_some(),
+                "{kind} at {:.1} {:.1} is over {SETTLEMENT_REACH_M} m from every capital",
+                at.x,
+                at.y
+            );
+        }
     }
 
     #[test]

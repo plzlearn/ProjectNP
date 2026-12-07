@@ -361,9 +361,22 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let bonus = player
+        let mut bonus = player
             .status_effects
             .gain_scale(&content.status_effects, id, kind);
+        // Undying (T125): the effects that raise the progression of the event's type
+        // (`GameEventTypeTradeskillExpMod`, the riding objective buffs); Inferred: added to the
+        // other shares, on progression gains only.
+        if kind == GainKind::Progression
+            && let Some(event_type) = content
+                .event_grants
+                .get(event)
+                .and_then(|grant| grant.event_type.as_deref())
+        {
+            bonus += player
+                .status_effects
+                .event_type_share(&content.status_effects, event_type);
+        }
         let gain = event_gain(
             per_firing,
             times,

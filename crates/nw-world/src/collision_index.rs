@@ -82,6 +82,18 @@ impl Bounds {
         max: [f32::NEG_INFINITY; AXES],
     };
 
+    /// Undying (T389): its lowest corner (every axis at its least).
+    #[must_use]
+    pub const fn min(&self) -> Vec3 {
+        self.min
+    }
+
+    /// Undying (T389): its highest corner.
+    #[must_use]
+    pub const fn max(&self) -> Vec3 {
+        self.max
+    }
+
     /// Whether `point` is in the box (its faces count as in).
     #[must_use]
     pub fn holds(&self, point: Vec3) -> bool {
@@ -194,6 +206,9 @@ struct PlacedBody {
     body: Body,
     bounds: Bounds,
     entity: Option<u64>,
+    /// Undying (T389): the inverse of the body's place, worked out once: every query of the
+    /// body takes its line into the body's space.
+    inverse: Affine,
 }
 
 /// The grid of the bodies' ground-plane bounds.
@@ -205,6 +220,9 @@ struct Grid {
     /// For each cell, where its bodies start in `items` (one more entry than cells).
     starts: Vec<u32>,
     items: Vec<u32>,
+    /// Undying (t-08): the bounds of each item's body, beside it: a query's bounds tests read
+    /// these in a row instead of each body's whole record.
+    bounds: Vec<Bounds>,
 }
 
 impl Grid {
@@ -246,6 +264,20 @@ impl Grid {
         let cell = row * self.columns + column;
         let (start, end) = (self.starts[cell] as usize, self.starts[cell + 1] as usize);
         &self.items[start..end]
+    }
+
+    /// Undying (t-08): [`Self::bodies_in`] with each body's bounds.
+    fn bodies_with_bounds(
+        &self,
+        column: usize,
+        row: usize,
+    ) -> impl Iterator<Item = (u32, &Bounds)> + '_ {
+        let cell = row * self.columns + column;
+        let (start, end) = (self.starts[cell] as usize, self.starts[cell + 1] as usize);
+        self.items[start..end]
+            .iter()
+            .copied()
+            .zip(&self.bounds[start..end])
     }
 }
 
@@ -309,20 +341,15 @@ impl CollisionIndex {
         let Some((column, row)) = self.grid.cell_of(point[0], point[1]) else {
             return false;
         };
-        self.grid.bodies_in(column, row).iter().any(|&index| {
-            let placed = &self.bodies[index as usize];
-            let bounds = &placed.bounds;
+        self.grid.bodies_with_bounds(column, row).any(|(index, bounds)| {
             (0..AXES).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis]))
-                && self.body_contains(placed, point)
+                && self.body_contains(&self.bodies[index as usize], point)
         })
     }
 
     /// Whether `point` is inside the solid of `placed`.
     fn body_contains(&self, placed: &PlacedBody, point: Vec3) -> bool {
-        let Some(inverse) = invert(&placed.body.place) else {
-            return false;
-        };
-        let local = transform_point(&inverse, point);
+        let local = transform_point(&placed.inverse, point);
         let index = placed.body.geometry as usize;
         match self.shapes.geometries.get(index) {
             Some(Geometry::Mesh { points, triangles }) => {
@@ -366,8 +393,8 @@ impl CollisionIndex {
     /// The index of `bodies` (each with its level entity) over `shapes`.
     fn over(shapes: Arc<Shapes>, bodies: impl Iterator<Item = (Body, Option<u64>)>) -> Self {
         let bodies: Vec<PlacedBody> = bodies
-            .filter(|(body, _)| invert(&body.place).is_some())
             .filter_map(|(body, entity)| {
+                let inverse = invert(&body.place)?;
                 let bounds = shapes
                     .local_bounds
                     .get(body.geometry as usize)?
@@ -376,6 +403,7 @@ impl CollisionIndex {
                     body,
                     bounds,
                     entity,
+                    inverse,
                 })
             })
             .collect();
@@ -427,6 +455,7 @@ impl CollisionIndex {
             + size_of_val(self.bodies.as_slice())
             + size_of_val(self.grid.starts.as_slice())
             + size_of_val(self.grid.items.as_slice())
+            + size_of_val(self.grid.bounds.as_slice())
     }
 
     /// The bodies whose ground-plane bounds meet the box from `min` to `max` (x, y), as
@@ -515,9 +544,7 @@ impl CollisionIndex {
         let top = z + FLOOR_SEARCH_ABOVE_M;
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
         let mut best: Option<f32> = None;
-        for &index in self.grid.bodies_in(column, row) {
-            let placed = &self.bodies[index as usize];
-            let bounds = &placed.bounds;
+        for (index, bounds) in self.grid.bodies_with_bounds(column, row) {
             if x < bounds.min[0]
                 || x > bounds.max[0]
                 || y < bounds.min[1]
@@ -527,17 +554,24 @@ impl CollisionIndex {
             {
                 continue;
             }
+            let placed = &self.bodies[index as usize];
             let length = top - bounds.min[UP];
             let reach = best.map_or(length, |floor| top - floor);
             let origin = [x, y, top];
             let down = [0.0, 0.0, -1.0];
-            let hits =
-                self.hits_in_body(placed, origin, down, reach, Faces::Entering, Some(min_up));
-            for (t, normal) in hits {
-                if normal[UP] >= min_up && best.is_none_or(|floor| top - t > floor) {
-                    best = Some(top - t);
-                }
-            }
+            self.hits_in_body(
+                placed,
+                origin,
+                down,
+                reach,
+                Faces::Entering,
+                Some(min_up),
+                &mut |t, normal| {
+                    if normal[UP] >= min_up && best.is_none_or(|floor| top - t > floor) {
+                        best = Some(top - t);
+                    }
+                },
+            );
         }
         best
     }
@@ -576,27 +610,27 @@ impl CollisionIndex {
         let mut best: Option<(f32, Vec3, Option<u64>)> = None;
         for row in first_row..=last_row {
             for column in first_column..=last_column {
-                for &index in self.grid.bodies_in(column, row) {
-                    let placed = &self.bodies[index as usize];
+                for (index, bounds) in self.grid.bodies_with_bounds(column, row) {
                     let reach = best.map_or(length, |(t, _, _)| t);
-                    if placed.bounds.clip(from, unit, reach).is_none() {
+                    if bounds.clip(from, unit, reach).is_none() {
                         continue;
                     }
                     // A body of several cells is taken once, in the first of its cells that the
                     // line's cells reach: the cell where a set of the bodies seen would first
                     // take it.
                     if !one_cell {
-                        let (body_column, body_row) = self.grid.first_cell(&placed.bounds);
+                        let (body_column, body_row) = self.grid.first_cell(bounds);
                         if column != body_column.max(first_column) || row != body_row.max(first_row)
                         {
                             continue;
                         }
                     }
-                    for (t, normal) in self.hits_in_body(placed, from, unit, reach, faces, None) {
+                    let placed = &self.bodies[index as usize];
+                    self.hits_in_body(placed, from, unit, reach, faces, None, &mut |t, normal| {
                         if best.is_none_or(|(known, _, _)| t < known) {
                             best = Some((t, normal, placed.entity));
                         }
-                    }
+                    });
                 }
             }
         }
@@ -611,7 +645,12 @@ impl CollisionIndex {
     /// The surfaces of one body on the line `origin + t * direction` (`direction` of unit
     /// length), `t` in `[0, reach]`: each `t` with the world's outward unit normal. The search of
     /// a mesh stops past the nearest hit that faces up at least `stop_up` (any hit without one):
-    /// the callers take the nearest such hit only.
+    /// the callers take the nearest such hit only. Undying (T389): each hit goes to `found` in
+    /// the order found (a list of them was a heap allocation per body of every query).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the line, its limits and where its hits go, read in one walk"
+    )]
     fn hits_in_body(
         &self,
         placed: &PlacedBody,
@@ -620,25 +659,23 @@ impl CollisionIndex {
         reach: f32,
         faces: Faces,
         stop_up: Option<f32>,
-    ) -> Vec<(f32, Vec3)> {
-        let Some(inverse) = invert(&placed.body.place) else {
-            return Vec::new();
-        };
-        let local_origin = transform_point(&inverse, origin);
-        let local_direction = transform_vector(&inverse, direction);
+        found: &mut impl FnMut(f32, Vec3),
+    ) {
+        let inverse = &placed.inverse;
+        let local_origin = transform_point(inverse, origin);
+        let local_direction = transform_vector(inverse, direction);
         let index = placed.body.geometry as usize;
         let (Some(geometry), Some(tree)) = (
             self.shapes.geometries.get(index),
             self.shapes.trees.get(index),
         ) else {
-            return Vec::new();
+            return;
         };
-        let mut hits = Vec::new();
         let limit = Cell::new(reach);
         let mut take = |hit: LocalHit| {
             if (0.0..=limit.get()).contains(&hit.t) {
-                let normal = world_normal(&inverse, hit.normal);
-                hits.push((hit.t, normal));
+                let normal = world_normal(inverse, hit.normal);
+                found(hit.t, normal);
                 if stop_up.is_none_or(|min_up| normal[UP] >= min_up) {
                     limit.set(hit.t);
                 }
@@ -743,7 +780,6 @@ impl CollisionIndex {
                 convex_hits(planes, local_origin, local_direction, faces, &mut take);
             }
         }
-        hits
     }
 }
 
@@ -767,6 +803,46 @@ fn counts(faces: Faces, normal: Vec3, direction: Vec3) -> bool {
     faces == Faces::Both || dot(normal, direction) < 0.0
 }
 
+/// Undying (T389): the nodes a walk of a mesh's tree has still to look at, without a heap
+/// allocation per walk: a walk of a median-split tree holds at most its depth plus one (about
+/// twenty for the largest meshes); a deeper one goes on in `more`.
+struct NodeStack {
+    held: [usize; NodeStack::HELD],
+    count: usize,
+    more: Vec<usize>,
+}
+
+impl NodeStack {
+    const HELD: usize = 64;
+
+    fn push(&mut self, node: usize) {
+        if let Some(slot) = self.held.get_mut(self.count) {
+            *slot = node;
+            self.count += 1;
+        } else {
+            self.more.push(node);
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        if let Some(node) = self.more.pop() {
+            return Some(node);
+        }
+        self.count = self.count.checked_sub(1)?;
+        self.held.get(self.count).copied()
+    }
+}
+
+impl Default for NodeStack {
+    fn default() -> Self {
+        Self {
+            held: [0; Self::HELD],
+            count: 0,
+            more: Vec::new(),
+        }
+    }
+}
+
 /// The triangles of a mesh on the line, out to `reach`; `take` may shorten it.
 #[allow(
     clippy::too_many_arguments,
@@ -782,7 +858,8 @@ fn mesh_hits(
     faces: Faces,
     take: &mut impl FnMut(LocalHit),
 ) {
-    let mut stack = vec![0_usize];
+    let mut stack = NodeStack::default();
+    stack.push(0);
     while let Some(index) = stack.pop() {
         let Some(node) = tree.nodes.get(index) else {
             continue;
@@ -1456,6 +1533,7 @@ fn build_grid(bodies: &[PlacedBody]) -> Grid {
         rows: cells(all.min[1], all.max[1]),
         starts: Vec::new(),
         items: Vec::new(),
+        bounds: Vec::new(),
     };
     let cell_count = grid.columns * grid.rows;
     let ranges: Vec<((usize, usize), (usize, usize))> = bodies
@@ -1499,6 +1577,10 @@ fn build_grid(bodies: &[PlacedBody]) -> Grid {
             }
         }
     }
+    grid.bounds = items
+        .iter()
+        .map(|&index| bodies[index as usize].bounds)
+        .collect();
     grid.starts = counts;
     grid.items = items;
     grid
@@ -2079,5 +2161,33 @@ mod tests {
         );
         assert!(floors > 0, "the beach has structures");
         assert!(step_us < MAX_WALK_STEP_US, "{step_us:.3} us a step");
+    }
+
+    /// Undying (t-08): the grid keeps each item's body bounds beside it, equal to the body's.
+    #[test]
+    fn the_grid_keeps_each_body_s_bounds_beside_its_items() {
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = 40.0;
+        let index = CollisionIndex::new(LevelCollision {
+            level: "t08".to_owned(),
+            geometries: vec![Geometry::Box {
+                half_extents: [30.0, 2.0, 1.0],
+            }],
+            bodies: vec![
+                Body {
+                    geometry: 0,
+                    place: IDENTITY_AFFINE,
+                },
+                Body { geometry: 0, place },
+            ],
+            ..LevelCollision::default()
+        });
+        assert_eq!(index.grid.items.len(), index.grid.bounds.len());
+        for (item, bounds) in index.grid.items.iter().zip(&index.grid.bounds) {
+            assert_eq!(*bounds, index.bodies[*item as usize].bounds);
+        }
+        assert!((index.floor_at(45.0, 0.0, 1.0).expect("on the box") - 1.0).abs() < 1e-5);
+        assert!(index.contains([65.0, 0.0, 0.0]));
+        assert!(index.raycast([-40.0, 0.0, 0.0], [80.0, 0.0, 0.0]).is_some());
     }
 }

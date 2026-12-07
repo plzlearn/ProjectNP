@@ -78,6 +78,7 @@ use super::crafting::{
     TERRITORY_REFS_SET, committed,
 };
 use super::gear::ItemReason;
+use super::camp_raid::PVP_CAMP_HEALTH_FLAGS;
 use super::travel::BIND_CAMP_EVENT;
 use super::{Player, SimWorld, gather_answer, send_now};
 
@@ -183,6 +184,9 @@ pub(super) struct CampSpawn<'a> {
     pub(super) server_ms: u64,
     /// Whether it stands built (a camp that comes back with its owner) or was just placed.
     pub(super) built: bool,
+    /// The health of a PvP camp that comes back built: its blueprint's `HP`; 0 for a placed
+    /// camp (the placement's vitals, [`CAMP_HEALTH`]).
+    pub(super) health: f32,
 }
 
 impl CampSpawn<'_> {
@@ -297,15 +301,21 @@ pub(super) fn camp_members(
         ));
     }
     if let Some(vitals) = &slice.vitals {
+        // A camp that comes back has its whole health in its card (camp raid module doc).
+        let (health, health_change_flags, health_max) = if spawn.health > 0.0 {
+            (spawn.health, PVP_CAMP_HEALTH_FLAGS, spawn.health)
+        } else {
+            (CAMP_HEALTH, CAMP_HEALTH_CHANGE_FLAGS, CAMP_HEALTH_MAX)
+        };
         members.push(member(
             vitals.component,
             MemberState::Vitals(VitalsState {
                 slot_0: Some(VitalsSlot0 {
-                    health_amount: Some(CAMP_HEALTH),
+                    health_amount: Some(health),
                     stamina_amount: Some(CAMP_HEALTH),
                     vitals_data: Some(VitalsData::alive_since(spawn.server_ms)),
-                    health_change_flags: Some(CAMP_HEALTH_CHANGE_FLAGS),
-                    health_max: Some(CAMP_HEALTH_MAX),
+                    health_change_flags: Some(health_change_flags),
+                    health_max: Some(health_max),
                     health_tick_rate: Some(CAMP_TICK_RATE),
                     stamina_max: Some(CAMP_HEALTH_MAX),
                     stamina_tick_rate: Some(CAMP_TICK_RATE),
@@ -391,6 +401,14 @@ impl SimWorld {
         let generation = self.me.generation;
         let server_ms = self.server_ms;
         let costs = self.content.structure_costs.of(&placement.blueprint);
+        let health = if built && slice.vitals.is_some() {
+            self.content
+                .camps
+                .blueprint(&placement.blueprint)
+                .map_or(0.0, |blueprint| blueprint.hp as f32)
+        } else {
+            0.0
+        };
         let mut camp = None;
         self.stations.place_camp(|number| {
             let spawn = CampSpawn {
@@ -404,6 +422,7 @@ impl SimWorld {
                 owner_pvp: player.pvp_flagged,
                 server_ms,
                 built,
+                health,
             };
             camp = Some(CampEntity {
                 number,
@@ -926,12 +945,29 @@ impl SimWorld {
             });
         }
         self.change_camp_members(camp, changes);
+        self.camp_health_whole(camp);
         tracing::info!(player = number, "camp built");
         self.fire_game_event(number, BIND_CAMP_EVENT, now_ms);
+        self.send_notification(
+            entity,
+            super::notifications::PLACE_CAMP,
+            Some(super::notifications::PLACE_CAMP_MAX_SHOWN),
+        );
+    }
+
+    /// The lowercase blueprint id of the camp `camp`: the blueprint its card names.
+    pub(super) fn camp_blueprint_of(&self, camp: &CampEntity) -> Option<String> {
+        let slice = self.camp_slice_of(camp)?;
+        self.content
+            .camp_slices
+            .by_blueprint
+            .iter()
+            .find(|(_, other)| other.asset == slice.asset && other.asset_sub_id == slice.asset_sub_id)
+            .map(|(id, _)| id.clone())
     }
 
     /// The slice of the camp `camp`: the blueprint its card names.
-    fn camp_slice_of(&self, camp: &CampEntity) -> Option<CampSlice> {
+    pub(super) fn camp_slice_of(&self, camp: &CampEntity) -> Option<CampSlice> {
         let members = self.stations.members(camp.number)?;
         let asset = members.iter().find_map(|member| match &member.state {
             MemberState::GdeMetadata(card) => card.asset,
@@ -1157,6 +1193,7 @@ pub(super) mod tests {
             owner_pvp: true,
             server_ms: RETAIL_SERVER_MS,
             built: true,
+            health: 0.0,
         };
         let members = camp_members(&pvp_slice(), &spawn, RETAIL_LIST_VERSION);
         let retail = retail_members();
@@ -1251,6 +1288,7 @@ pub(super) mod tests {
             owner_pvp: false,
             server_ms: 0,
             built: true,
+            health: 0.0,
         };
         let at = spawn.world_point(pvp_slice().spawn_point);
         let retail = RETAIL_SPAWN_POINT.map(f32::from_bits);
@@ -1386,6 +1424,7 @@ mod retail_tests {
             owner_pvp: true,
             server_ms: 0,
             built: true,
+            health: 0.0,
         };
         let at = spawn.world_point(slice.spawn_point);
         for (ours, theirs) in [at.x, at.y, at.z]

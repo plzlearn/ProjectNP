@@ -11,17 +11,22 @@ pub mod config;
 pub mod discord;
 pub mod error;
 pub mod experience;
+pub mod expeditions;
 pub mod fast_travel;
 pub mod game;
+pub mod gateways;
 pub mod host;
 pub mod keys;
 pub mod launcher;
+pub mod layer_counts;
+pub mod layer_memory;
 pub mod look;
 #[cfg(test)]
 mod memory;
 pub mod motd_pull;
 pub mod names;
 pub mod password;
+pub mod pii;
 pub mod pg;
 pub mod privacy;
 pub mod queue;
@@ -40,6 +45,7 @@ mod test_http;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 pub mod time;
+pub mod totp;
 pub mod valkey;
 pub mod voice;
 

@@ -265,6 +265,9 @@ pub struct InstanceMode {
     pub rotation: Vec<InstanceMap>,
     /// `MapRotationTimeSpanInSeconds` of an arena.
     pub rotation_span_seconds: Option<u64>,
+    /// `DifficultyProgressionId`: the categorical progression whose rank is the highest mutation
+    /// difficulty a player may enter (`DungeonShatterMtn00DifficultyExp23`).
+    pub difficulty_progression: Option<String>,
 }
 
 impl InstanceMode {
@@ -322,6 +325,12 @@ pub struct InstanceCatalog {
     /// The `ItemClass` entries (lower case) of each item (lower-case id) that has a class an
     /// instance names (`ItemClassesToRemoveOnExit`, `RequiredConsumableItemClasses`).
     item_classes: HashMap<String, Vec<String>>,
+    /// CRCs of the season trials (`IsSeasonTrial`).
+    season_trials: BTreeSet<u32>,
+    /// CRCs of the raids (`IsPUGRaidTrial`).
+    raids: BTreeSet<u32>,
+    /// The queue activity id of each game mode's normal run, by CRC ([`activity_ids`]).
+    activities: HashMap<u32, u8>,
 }
 
 impl InstanceCatalog {
@@ -378,10 +387,54 @@ impl InstanceCatalog {
                 (!classes.is_empty()).then(|| (row.item_id.to_lowercase(), classes))
             })
             .collect();
+        let marked = |flag: fn(&GameModeData) -> Option<bool>| -> BTreeSet<u32> {
+            rows.iter()
+                .copied()
+                .filter(|&row| flag(row).unwrap_or_default())
+                .map(|row| lowercase_crc32(&row.game_mode_id))
+                .filter(|crc| modes.contains_key(crc))
+                .collect()
+        };
+        let season_trials = marked(|row| row.is_season_trial);
+        let raids = marked(|row| row.is_pug_raid_trial);
+        let difficulties = tables
+            .mutation_difficulty_static_data
+            .iter()
+            .map(|table| table.rows.len())
+            .sum::<usize>();
+        let activities = activity_ids(
+            rows.iter()
+                .map(|row| (row.game_mode_id.as_str(), row.is_mutable.unwrap_or_default())),
+            difficulties,
+        )
+        .into_iter()
+        .map(|(id, activity)| (lowercase_crc32(id), activity))
+        .collect();
         Self {
             item_classes,
+            season_trials,
+            raids,
+            activities,
             ..Self::build(modes.into_values())
         }
+    }
+
+    /// This catalog with mode `crc` at queue activity `activity` (tests).
+    #[must_use]
+    pub fn with_activity(mut self, crc: u32, activity: u8) -> Self {
+        self.activities.insert(crc, activity);
+        self
+    }
+
+    /// The mode of queue activity id `activity` and the mutation difficulty it names (0 for a
+    /// normal run, else 1 to the difficulties of a mutable mode).
+    pub fn by_activity(&self, activity: u8) -> Option<(&InstanceMode, u8)> {
+        self.activities.iter().find_map(|(crc, base)| {
+            let mode = self.modes.get(crc)?;
+            let difficulty = activity.checked_sub(*base)?;
+            let widest = if mode.mutable { MUTATION_ACTIVITIES } else { 0 };
+            (difficulty <= widest).then_some((mode, difficulty))
+        })
     }
 
     /// The catalog of `modes`, with no item classes.
@@ -389,6 +442,9 @@ impl InstanceCatalog {
         Self {
             modes: modes.into_iter().map(|mode| (mode.crc, mode)).collect(),
             item_classes: HashMap::new(),
+            season_trials: BTreeSet::new(),
+            raids: BTreeSet::new(),
+            activities: HashMap::new(),
         }
     }
 
@@ -402,6 +458,25 @@ impl InstanceCatalog {
             classes.iter().map(|class| class.to_lowercase()).collect(),
         );
         self
+    }
+
+    /// This catalog with the modes `season_trials` marked as season trials and `raids` as
+    /// raids, as [`Self::from_tables`] marks them from `GameModeData` (a catalog of modes alone).
+    #[must_use]
+    pub fn with_trial_marks(mut self, season_trials: &[u32], raids: &[u32]) -> Self {
+        self.season_trials.extend(season_trials);
+        self.raids.extend(raids);
+        self
+    }
+
+    /// Whether mode `crc` is a season trial (`IsSeasonTrial`).
+    pub fn is_season_trial(&self, crc: u32) -> bool {
+        self.season_trials.contains(&crc)
+    }
+
+    /// Whether mode `crc` is a raid (`IsPUGRaidTrial`).
+    pub fn is_raid(&self, crc: u32) -> bool {
+        self.raids.contains(&crc)
     }
 
     /// Whether item `item_id` has one of `classes` (`ItemClass` entries, any case).
@@ -488,6 +563,45 @@ pub fn game_mode_indexes<'a>(ids: impl IntoIterator<Item = &'a str>) -> HashMap<
         .enumerate()
         .map(|(place, (_, _, id))| (id, u8::try_from(place).unwrap_or(NO_INDEX)))
         .collect()
+}
+
+/// The most mutation difficulties a mutable mode's activity ids cover (the retail
+/// `MutationDifficultyStaticData` rows).
+const MUTATION_ACTIVITIES: u8 = 3;
+
+/// The queue activity id (the high byte of a 6254 activity, the ids of a 6295) of the normal run
+/// of each game mode of `rows` (`GameModeID` and `IsMutable`, datasheet order): the modes in the
+/// order of [`game_mode_indexes`], each taking one id, a mutable one one more per mutation
+/// difficulty (`difficulties`; its M1 to M3 runs). Observed: every id of the retail random
+/// expedition 6295 (`ledger-626852fecd022451` 261.898 s: 12 expeditions), Amrine 0x43
+/// (`amrine_group_run_truegrave_hiveshadow_graphx` 230.147 s, 6254 `01 4316 0001 01` at its
+/// entrance), the catacombs 0x0c, capture the flag 0x30, Outpost Rush 0x31 and the arena 0x33 fit
+/// this count of the 53 retail rows.
+pub fn activity_ids<'a>(
+    rows: impl IntoIterator<Item = (&'a str, bool)>,
+    difficulties: usize,
+) -> HashMap<&'a str, u8> {
+    let rows: Vec<(&str, bool)> = rows.into_iter().collect();
+    let places = game_mode_indexes(rows.iter().map(|(id, _)| *id));
+    let mut order: Vec<(u8, &str, bool)> = rows
+        .iter()
+        .filter_map(|(id, mutable)| Some((*places.get(id)?, *id, *mutable)))
+        .collect();
+    order.sort_unstable();
+    let extra = u8::try_from(difficulties)
+        .unwrap_or(u8::MAX)
+        .min(MUTATION_ACTIVITIES);
+    let mut next: u8 = 0;
+    let mut ids = HashMap::new();
+    for (_, id, mutable) in order {
+        ids.insert(id, next);
+        let width = 1 + if mutable { extra } else { 0 };
+        let Some(after) = next.checked_add(width) else {
+            break;
+        };
+        next = after;
+    }
+    ids
 }
 
 /// The instance mode of `row` with its map rows `maps` (datasheet order; at least one): an
@@ -583,6 +697,7 @@ fn instance_mode(
         rotation_span_seconds: row
             .map_rotation_time_span_in_seconds
             .and_then(|seconds| u64::try_from(seconds).ok()),
+        difficulty_progression: row.difficulty_progression_id.clone(),
     })
 }
 
@@ -712,6 +827,77 @@ mod tests {
             "645.0,663.0,153.0,0",
         );
         (row, map)
+    }
+
+    /// The 53 retail `javelindata_gamemodes` rows (build 25810808): id and `IsMutable`.
+    const RETAIL_ROWS: [(&str, bool); 53] = [
+        ("TestMode1", false), ("TestMode2", false), ("BattleRoyale", false),
+        ("CaptureTheFlag", false), ("Duel", false), ("OutpostRush", false),
+        ("OutpostRush_NoPerks", false), ("Arena3v3", false), ("Dungeon", false),
+        ("Mutation", false), ("DungeonAmrine", false), ("DungeonShatteredObelisk", true),
+        ("DungeonRestlessShores01", true), ("DungeonEbonscale00", true),
+        ("DungeonEdengrove00", true), ("DungeonReekwater00", true),
+        ("DungeonCutlassKeys00", true), ("DungeonGreatCleave01", true),
+        ("DungeonShatterMtn00", true), ("DungeonBrimstoneSands00", true),
+        ("DungeonFirstLight01", true), ("DungeonGreatCleave00", true),
+        ("DungeonDunwood02", false), ("TrialBrimstoneSandworm", false),
+        ("RaidCutlassKeys00", false), ("RaidMonarchsBluffs00", false), ("TrialSeason01", false),
+        ("TrialSeason04", false), ("QuestAdiana", false), ("QuestApophis", false),
+        ("QuestCaerDun", false), ("QuestEmpressZhou", false), ("QuestIsabella", false),
+        ("QuestMammoth", false), ("QuestMedusa", false), ("QuestMotherwell", false),
+        ("QuestMedea", false), ("QuestNihilo", false), ("QuestYonas", false),
+        ("TrialSeason02Q13", false), ("TrialSeason02Q12", false), ("TrialSeason04Q02", false),
+        ("TrialSeason04Q06", false), ("TrialSeason04Q05", false), ("QuestHeartforge", false),
+        ("QuestLiang", false), ("QuestGawain", false), ("Catacombs", false),
+        ("QuestDracula", false), ("QuestWolf", false), ("QuestMorgaine", false),
+        ("QuestVarlaam", false), ("QuestSeraphim", false),
+    ];
+
+    #[test]
+    fn the_retail_rows_give_every_captured_activity_id() {
+        let ids = activity_ids(RETAIL_ROWS, 3);
+        // The random expedition 6295 of `ledger-626852fecd022451` names these 12.
+        let mut expeditions: Vec<u8> = RETAIL_ROWS
+            .iter()
+            .filter(|(id, _)| {
+                id.starts_with("Dungeon") && *id != "Dungeon" && *id != "DungeonDunwood02"
+            })
+            .map(|(id, _)| ids[id])
+            .collect();
+        expeditions.sort_unstable();
+        let mut captured = [
+            0x0d, 0x15, 0x29, 0x03, 0x07, 0x23, 0x34, 0x1a, 0x11, 0x49, 0x51, 0x43,
+        ];
+        captured.sort_unstable();
+        assert_eq!(expeditions, captured);
+        assert_eq!(ids["DungeonAmrine"], 0x43);
+        assert_eq!(ids["Catacombs"], 0x0c);
+        assert_eq!(ids["CaptureTheFlag"], 0x30);
+        assert_eq!(ids["OutpostRush"], 0x31);
+        assert_eq!(ids["Arena3v3"], 0x33);
+    }
+
+    #[test]
+    fn an_activity_names_its_mode_and_difficulty() {
+        let (amrine, map) = amrine();
+        let mut starstone = amrine.clone();
+        starstone.game_mode_id = "DungeonShatteredObelisk".to_owned();
+        starstone.is_mutable = Some(true);
+        let mut star_map = map.clone();
+        star_map.game_mode_id = starstone.game_mode_id.clone();
+        let catalog =
+            InstanceCatalog::from_tables(&tables(vec![amrine, starstone], vec![map, star_map]))
+                .with_activity(lowercase_crc32("dungeonamrine"), 0x43)
+                .with_activity(lowercase_crc32("dungeonshatteredobelisk"), 0x51);
+        let found = |activity| {
+            catalog
+                .by_activity(activity)
+                .map(|(mode, difficulty)| (mode.id.clone(), difficulty))
+        };
+        assert_eq!(found(0x43), Some(("DungeonAmrine".to_owned(), 0)));
+        assert_eq!(found(0x44), None, "Amrine has no mutated run");
+        assert_eq!(found(0x53), Some(("DungeonShatteredObelisk".to_owned(), 2)));
+        assert_eq!(found(0x55), None);
     }
 
     #[test]
@@ -1050,6 +1236,45 @@ mod tests {
         assert_eq!(mode.kind, InstanceKind::RaidTrial);
         assert_eq!(mode.counter, EntryCounter::GroupTrial);
         assert_eq!(mode.map.teleports.len(), 2);
+    }
+
+    /// Undying: the season trials (`IsSeasonTrial`) and raids (`IsPUGRaidTrial`) are marked; a
+    /// plain group trial (the Sandworm elite trial) is neither.
+    #[test]
+    fn season_trials_and_raids_are_marked_by_their_rows() {
+        let trial = |id: &str, season: bool, raid: bool| {
+            let mut row = mode_row(id);
+            row.is_dungeon = Some(true);
+            row.is_raid_trial = Some(true);
+            row.is_season_trial = Some(season);
+            row.is_pug_raid_trial = Some(raid);
+            row.team_capacity = Some(10);
+            let map = map_row(
+                id,
+                &format!("coatlicue\\NW_{id}"),
+                "0.0,0.0,100.0,100.0",
+                "1.0,1.0,1.0,0",
+            );
+            (row, map)
+        };
+        let rows = [
+            trial("TrialSeason04", true, false),
+            trial("RaidCutlassKeys00", false, true),
+            trial("TrialBrimstoneSandworm", false, false),
+        ];
+        let catalog = InstanceCatalog::from_tables(&tables(
+            rows.iter().map(|(row, _)| row.clone()).collect(),
+            rows.iter().map(|(_, map)| map.clone()).collect(),
+        ));
+        let crc = |id: &str| catalog.by_id(id).expect(id).crc;
+        assert!(catalog.is_season_trial(crc("TrialSeason04")));
+        assert!(!catalog.is_raid(crc("TrialSeason04")));
+        assert!(catalog.is_raid(crc("RaidCutlassKeys00")));
+        assert!(!catalog.is_season_trial(crc("RaidCutlassKeys00")));
+        let sandworm = crc("TrialBrimstoneSandworm");
+        assert!(!catalog.is_raid(sandworm) && !catalog.is_season_trial(sandworm));
+        let marked = InstanceCatalog::default().with_trial_marks(&[1], &[2]);
+        assert!(marked.is_season_trial(1) && marked.is_raid(2) && !marked.is_raid(1));
     }
 
     /// The `GameModeID` column of `javelindata_gamemodes` (build 25810808), in datasheet order.

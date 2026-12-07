@@ -6,6 +6,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -54,17 +55,27 @@ pub(crate) async fn save_character_recipe_cooldowns(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for cooldown in cooldowns {
-        sqlx::query(
-            "INSERT INTO character_recipe_cooldown (character_id, recipe_id, count, ends_ns) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(character_id)
-        .bind(&cooldown.recipe_id)
-        .bind(i64::from(cooldown.count))
-        .bind(to_column(cooldown.ends_ns, "recipe cooldown end")?)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let rows = cooldowns
+        .iter()
+        .map(|cooldown| {
+            Ok((
+                &cooldown.recipe_id,
+                i64::from(cooldown.count),
+                to_column(cooldown.ends_ns, "recipe cooldown end")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_recipe_cooldown (character_id, recipe_id, count, ends_ns) ",
+        &rows,
+        |row, (recipe_id, count, ends_ns)| {
+            row.push_bind(character_id)
+                .push_bind(*recipe_id)
+                .push_bind(*count)
+                .push_bind(*ends_ns);
+        },
+    )
+    .await?;
     Ok(())
 }

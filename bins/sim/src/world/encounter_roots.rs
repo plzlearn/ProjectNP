@@ -681,6 +681,14 @@ impl EncounterRoots {
         self.roots.len()
     }
 
+    /// Undying (loop3): whether encounter `encounter` has a root: [`Self::set`] and
+    /// [`Self::set_objective`] change nothing for one without.
+    pub(super) fn has(&self, encounter: usize) -> bool {
+        self.by_encounter
+            .get(&encounter)
+            .is_some_and(|index| *index < self.roots.len())
+    }
+
     /// Encounter `encounter` is `manager` and its stages `stages`, and this sim owns it
     /// (`owned`); a change goes to the players who see its root.
     pub(super) fn set(&mut self, encounter: usize, owned: bool, manager: u32, stages: &[u32]) {

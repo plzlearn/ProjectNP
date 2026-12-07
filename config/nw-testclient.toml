@@ -97,6 +97,18 @@ metrics_urls = ["http://127.0.0.1:9102/metrics"]
 client_build_config = "config/client-build.toml"
 # The open-world level.
 level = "newworld_vitaeeterna"
+# Undying (T353): spread = true sends bot n to start n (counting round starts_m) with the GM
+# command !tp before it walks (its account needs the game master rank; a bot whose !tp brings it
+# nowhere in 15 s walks where it stands). Left out: off.
+# spread = true
+# Undying (T359): god = true makes each bot send the GM command !god on once it is in the world
+# and again after each respawn, so mobs do not kill it (its account needs the game master rank).
+# A dead bot asks to respawn either way. Left out: off.
+god = false
+# Undying (T389): way_search = false makes the swarm and hunt bots walk without the way search
+# around solids: they walk straight and take detours when they stall. The search was 93 % of the
+# bot client's CPU in a pile run (perf lab 2026-12-03). Left out: on.
+# way_search = false
 
 # hunt: bots walk to the nearest mob they see, stop in reach and attack it. A bot that dies asks
 # to respawn. The sockets, the walking speed and the ground come from [swarm].
@@ -132,6 +144,11 @@ duration_seconds = 120
 max_bundle_gap_ms = 250
 # The metrics page of every sim.
 metrics_urls = ["http://127.0.0.1:9102/metrics"]
+# Undying (T353): a load test may lift the 30 bots per start: max_bots_per_start = 0 is no limit.
+# Left out: 30.
+# max_bots_per_start = 0
+# Undying (T353): spread = true sends bot n to start n with !tp before it hunts (as in [swarm]).
+# spread = true
 
 # gather: bots pick an archetype (and its starter kit), walk to the gathering nodes near the
 # place they appear, and gather each node until it is used up. They use only the nodes of the

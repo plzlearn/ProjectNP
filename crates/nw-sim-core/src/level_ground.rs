@@ -55,6 +55,39 @@ pub fn player_level_ground(
     ))
 }
 
+/// Undying (walk map file): the ground the mobs of `level` of `layout` walk on, built as the sim
+/// builds it (`sim::run::load_level`): its terrain, the level collision's bodies of the mobs'
+/// `AI` filter (the level's own when it has no body of one filter only), the navigation marks
+/// over the whole level collision, its water and its roads when it has them. The walk map file
+/// is judged on it (`content-tool walk-map`).
+///
+/// # Errors
+///
+/// Returns [`ContainerError`] when the world file or the collision file is missing or not valid.
+pub fn mob_level_ground(
+    layout: &ContentLayout,
+    level: &str,
+) -> Result<LevelGround<Arc<WorldFile>>, ContainerError> {
+    use nw_world::collision::QueryFilter;
+    let world = Arc::new(WorldFile::load(layout, level)?);
+    let level_collision = LevelCollision::load(layout, level)?;
+    let mob_bodies = (level_collision.ai_bodies.len() + level_collision.player_only.len() > 0)
+        .then(|| level_collision.bodies_for(QueryFilter::Ai));
+    let nav_marks = level_collision.nav_marks.clone();
+    let collision = Arc::new(CollisionIndex::new(LevelCollision {
+        deferred: Vec::new(),
+        ..level_collision
+    }));
+    let mob_collision = match mob_bodies {
+        Some(bodies) => Arc::new(collision.with_bodies(bodies)),
+        None => Arc::clone(&collision),
+    };
+    let marks = Arc::new(NavMarkIndex::of(&collision, &nav_marks));
+    let water = WaterMap::load(layout, level).ok().map(Arc::new);
+    let roads = RoadMap::load(layout, level).ok().map(Arc::new);
+    Ok(LevelGround::of_player(world, mob_collision, water, roads).with_marks(marks))
+}
+
 /// The terrain of `terrain` and the structures of `collision`.
 #[derive(Debug, Clone)]
 pub struct LevelGround<T> {

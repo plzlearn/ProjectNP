@@ -41,6 +41,26 @@ impl CombatTimer {
         self.concluded_ms.is_some()
     }
 
+    /// Undying: what a sim border crossing carries of it at `now_ms`; `None` out of combat.
+    pub(super) fn carried(&self, now_ms: u64) -> Option<nw_bus::CarriedCombat> {
+        self.concluded_ms.map(|concluded| nw_bus::CarriedCombat {
+            concluded_in_ms: concluded.saturating_sub(now_ms),
+            last_hit_ago_ms: now_ms.saturating_sub(self.last_hit_ms),
+        })
+    }
+
+    /// Undying: the combat a crossing carried, going on at `now_ms`: its client has its flag
+    /// and time points, and gets the end of it from this sim. A new timer never ended it, and
+    /// the client kept its in-combat flag.
+    pub(super) fn continued(carried: Option<nw_bus::CarriedCombat>, now_ms: u64) -> Self {
+        carried.map_or_else(Self::default, |carried| Self {
+            concluded_ms: Some(now_ms.saturating_add(carried.concluded_in_ms)),
+            last_hit_ms: now_ms.saturating_sub(carried.last_hit_ago_ms),
+            hit_changed: false,
+            flag_changed: false,
+        })
+    }
+
     /// The player hit a mob at `now_ms`; `killed` when the hit killed it.
     pub(super) fn hit(&mut self, now_ms: u64, killed: bool) {
         let after_ms = if killed {
@@ -211,5 +231,36 @@ mod tests {
             Some(server_ns(HIT_MS + CONCLUDED_AFTER_HIT_MS)),
             "retail 97575"
         );
+    }
+
+    /// Undying: a crossing keeps the combat on the next sim's clock: nothing is sent at the
+    /// crossing, and the flag goes off at the same time after the hit.
+    #[test]
+    fn a_crossing_keeps_the_combat_until_its_end() {
+        const OTHER_CLOCK: u64 = 5_000;
+        let mut old = CombatTimer::default();
+        old.hit(HIT_MS, false);
+        take(&mut old, HIT_MS);
+        let crossed_at = HIT_MS + 4_000;
+        let mut new = CombatTimer::continued(old.carried(crossed_at), OTHER_CLOCK);
+        assert!(new.in_combat());
+        assert_eq!(take(&mut new, OTHER_CLOCK), None, "the client has it");
+        let end = OTHER_CLOCK + CONCLUDED_AFTER_HIT_MS - 4_000;
+        new.tick(end - 1);
+        assert!(new.in_combat());
+        new.tick(end);
+        assert_eq!(
+            take(&mut new, end),
+            Some(CombatStatusState {
+                in_combat: Some(false),
+                ..CombatStatusState::default()
+            }),
+            "the next sim ends it"
+        );
+        // A mob hit on the next sim changes nothing in combat, as before the crossing.
+        let mut again = CombatTimer::continued(old.carried(crossed_at), OTHER_CLOCK);
+        again.hit_taken(OTHER_CLOCK + 1);
+        assert_eq!(take(&mut again, OTHER_CLOCK + 1), None);
+        assert!(CombatTimer::default().carried(HIT_MS).is_none());
     }
 }

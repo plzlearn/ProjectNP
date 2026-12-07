@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let text = String::from_utf8(bytes.to_vec()).expect("text");
         assert!(
-            text.contains("<AccessKeyId>blighted</AccessKeyId>"),
+            text.contains("<AccessKeyId>undying</AccessKeyId>"),
             "{text}"
         );
         assert!(

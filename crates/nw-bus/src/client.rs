@@ -77,8 +77,18 @@ impl Bus {
     ///
     /// Returns [`BusError::Connect`] when NATS cannot be reached.
     pub async fn connect(url: &str) -> Result<Self, BusError> {
+        // Undying (T384): async-nats ignores a login written in the address,
+        // so it is taken out here and sent as the connection login.
+        let (address, login) = split_login(url);
+        let options = match login {
+            Some((user, Some(password))) => {
+                async_nats::ConnectOptions::new().user_and_password(user, password)
+            }
+            Some((token, None)) => async_nats::ConnectOptions::new().token(token),
+            None => async_nats::ConnectOptions::new(),
+        };
         Ok(Self {
-            client: async_nats::connect(url).await?,
+            client: options.connect(address).await?,
         })
     }
 
@@ -178,6 +188,67 @@ impl<T: DeserializeOwned> Subscription<T> {
             message: decoded,
             reply: message.reply,
         }))
+    }
+}
+
+/// Undying (T384): splits `nats://user:password@host:4222` into the plain
+/// address and the login. `nats://token@host` gives a token login.
+fn split_login(url: &str) -> (String, Option<(String, Option<String>)>) {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, url),
+    };
+    let Some((login, host)) = rest.rsplit_once('@') else {
+        return (url.to_owned(), None);
+    };
+    let address = match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host.to_owned(),
+    };
+    let login = match login.split_once(':') {
+        Some((user, password)) => (user.to_owned(), Some(password.to_owned())),
+        None => (login.to_owned(), None),
+    };
+    (address, Some(login))
+}
+
+// Undying (T384)
+#[cfg(test)]
+mod login_tests {
+    use super::split_login;
+
+    #[test]
+    fn an_address_without_a_login_is_unchanged() {
+        assert_eq!(
+            split_login("nats://10.77.0.1:4222"),
+            ("nats://10.77.0.1:4222".to_owned(), None)
+        );
+        assert_eq!(
+            split_login("127.0.0.1:4222"),
+            ("127.0.0.1:4222".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn a_user_and_password_are_taken_out_of_the_address() {
+        assert_eq!(
+            split_login("nats://game:s3:cr@et@10.77.0.1:4222"),
+            (
+                "nats://10.77.0.1:4222".to_owned(),
+                Some(("game".to_owned(), Some("s3:cr@et".to_owned())))
+            )
+        );
+    }
+
+    #[test]
+    fn a_lone_word_before_the_host_is_a_token() {
+        assert_eq!(
+            split_login("nats://tok@core.undying:4222"),
+            (
+                "nats://core.undying:4222".to_owned(),
+                Some(("tok".to_owned(), None))
+            )
+        );
     }
 }
 

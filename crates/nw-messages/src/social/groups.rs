@@ -416,7 +416,8 @@ pub enum GroupPush {
         /// The player it is about.
         character: CharacterRef,
     },
-    /// 2407: a group ping of another member, sent on as it came.
+    /// 2407 as a push: retail never sends it to a client (583 calls in 99 ledgers); a ping shows
+    /// in the group entity (`group_data` module text). Kept for old tests and tools.
     Ping {
         /// The ping bytes.
         data: [u8; PING_DATA_LEN],

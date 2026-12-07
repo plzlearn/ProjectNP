@@ -10,7 +10,7 @@ use super::PackError;
 use super::owner::{neutral_identity, rewrite_identities};
 
 /// The text every `source` note becomes.
-pub const NEUTRAL_SOURCE: &str = "Blighted Emu realm data pack";
+pub const NEUTRAL_SOURCE: &str = "Project Undying realm data pack";
 
 /// The key of a capture file name.
 const LEDGER_KEY: &str = "ledger";

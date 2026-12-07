@@ -274,6 +274,57 @@ pub fn encode_type_id(type_id: &TypeId) -> Result<Vec<u8>, TypeIndexError> {
     }
 }
 
+/// Undying (T389): [`encode_type_id`] written at the end of `out`, the same bytes without a list
+/// of their own (one for every member of every bundle); `out` is left as it was on an error.
+///
+/// # Errors
+///
+/// As [`encode_type_id`].
+pub fn encode_type_id_into(type_id: &TypeId, out: &mut Vec<u8>) -> Result<(), TypeIndexError> {
+    match type_id {
+        TypeId::InlineUuid(uuid) => {
+            encode_type_index_prefix_into(INLINE_UUID_INDEX, out)?;
+            out.extend(uuid);
+            Ok(())
+        }
+        TypeId::FileSlot(index) if *index == INLINE_UUID_INDEX => {
+            Err(TypeIndexError::IndexZeroIsInlineUuid)
+        }
+        TypeId::FileSlot(index) => encode_type_index_prefix_into(*index, out),
+    }
+}
+
+/// Undying (T389): [`encode_type_index_prefix`] written at the end of `out`, the same bytes
+/// without a list of their own; `out` is left as it was on an error.
+///
+/// # Errors
+///
+/// As [`encode_type_index_prefix`].
+pub fn encode_type_index_prefix_into(index: u64, out: &mut Vec<u8>) -> Result<(), TypeIndexError> {
+    if index <= u64::from(ONE_BYTE_MAX) {
+        // The index is at most ONE_BYTE_MAX here, so it fits in one byte.
+        out.push(index as u8);
+        return Ok(());
+    }
+    let form = MULTI_BYTE_FORMS
+        .iter()
+        .find(|form| index <= form.max_value)
+        .ok_or(TypeIndexError::IndexOutOfRange {
+            index,
+            max: FIVE_BYTE_MAX,
+        })?;
+    // The mask keeps fewer than 8 bits.
+    let low = (index & u64::from(low_mask(form.shift))) as u8;
+    out.push(form.first | low);
+    let mut rest = index >> form.shift;
+    for _ in 0..form.extra_len {
+        // BYTE_MASK keeps 8 bits.
+        out.push((rest & BYTE_MASK) as u8);
+        rest >>= EXTRA_BYTE_BITS;
+    }
+    Ok(())
+}
+
 fn form_for_first_byte(first: u8) -> &'static PrefixForm {
     if first >= FIVE_BYTE_FIRST {
         &FIVE_BYTE_FORM
@@ -323,6 +374,50 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// Undying (T389): the encoders that write at the end of a list give the bytes of the ones
+    /// that make a list, after what the list held, and leave it as it was on an error.
+    #[test]
+    fn the_encoders_into_a_list_write_the_same_bytes() {
+        const HELD: [u8; 2] = [0xaa, 0x55];
+        let edges = [ONE_BYTE_MAX.into(), FIVE_BYTE_MAX, FIVE_BYTE_MAX + 1, u64::MAX];
+        let values = (0..70_000_u64)
+            .chain((0..40).map(|shift| 1_u64 << shift))
+            .chain((0..40).map(|shift| (1_u64 << shift) - 1))
+            .chain(MULTI_BYTE_FORMS.iter().flat_map(|form| {
+                [form.max_value.saturating_sub(1), form.max_value, form.max_value + 1]
+            }))
+            .chain(edges);
+        for value in values {
+            let mut out = HELD.to_vec();
+            let written = encode_type_index_prefix_into(value, &mut out);
+            match encode_type_index_prefix(value) {
+                Ok(bytes) => {
+                    assert_eq!(written, Ok(()), "{value}");
+                    assert_eq!(out[..HELD.len()], HELD);
+                    assert_eq!(out[HELD.len()..], bytes[..], "{value}");
+                }
+                Err(error) => {
+                    assert_eq!(written, Err(error), "{value}");
+                    assert_eq!(out, HELD);
+                }
+            }
+            for type_id in [TypeId::FileSlot(value), TypeId::InlineUuid([value.to_le_bytes()[0]; INLINE_UUID_LEN])] {
+                let mut out = HELD.to_vec();
+                let written = encode_type_id_into(&type_id, &mut out);
+                match encode_type_id(&type_id) {
+                    Ok(bytes) => {
+                        assert_eq!(written, Ok(()), "{type_id:?}");
+                        assert_eq!(out[HELD.len()..], bytes[..], "{type_id:?}");
+                    }
+                    Err(error) => {
+                        assert_eq!(written, Err(error), "{type_id:?}");
+                        assert_eq!(out, HELD);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn ping_is_the_slot_the_captures_show() {

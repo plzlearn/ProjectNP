@@ -30,6 +30,14 @@
 //! a server placement a long move counts as a move that is too fast, not as a teleport.
 //!
 //! The score lives on this sim only: a handoff starts the player again at zero.
+//!
+//! Undying (T270): honest play must not flag. A GM chat line of a player without the rank
+//! (`!help`, typed by players and bots) is chat, counted like any refusal, never a flag at once.
+//! The refusals that lag makes (moves too fast, attacks too fast or out of reach) add one point
+//! a second together, not one each ([`Suspect::lag_prone`]), and none while the server itself ran
+//! late ([`SERVER_STALL_MS`], [`STALL_GRACE_MS`]): its queued messages come in one burst. A login
+//! and an arrival from another level are server placements. No flag kicks, bans or freezes:
+//! there is no option for that, the flag is an audit row and a warn line only.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -63,6 +71,12 @@ const TELEPORT_BUDGETS: f32 = 5.0;
 const TELEPORT_SPEED_FACTOR: f32 = 4.0;
 /// For this long after a server placement a long move is no teleport.
 pub(super) const PLACEMENT_GRACE_MS: u64 = 5_000;
+/// Undying (T270): a gap between two ticks, or a message this long after the last tick, means
+/// the server ran late (live logs 2026-12-02: `ticks ran late missed=7` to `missed=23`, 0.2 to
+/// 0.8 s; one `!questplan` held a tick for 2 s).
+pub(super) const SERVER_STALL_MS: u64 = 250;
+/// Undying (T270): for this long after the server ran late, lag-prone refusals add nothing.
+pub(super) const STALL_GRACE_MS: u64 = 3_000;
 /// The highest modifier sum `M` (besides a crit's) that a hit's ceiling allows. Observed (package
 /// 1 combat finding, 1,276 retail hits): the parts of `M` are the equip load (+0.15 at most),
 /// +0.01 per base damage perk item and the attribute thresholds (+0.03 to +0.05 each), and hits
@@ -184,9 +198,19 @@ impl Suspect {
         }
     }
 
+    /// Undying (T270): whether lag alone makes this refusal (late moves and attacks in one
+    /// burst, a target the server sees elsewhere): such refusals share one count a second.
+    const fn lag_prone(self) -> bool {
+        matches!(
+            self,
+            Self::Move(MoveRefusal::TooFast) | Self::AttackTooFast | Self::AttackOutOfReach
+        )
+    }
+
     /// The score it adds; 0 for a refusal that the level data or the network can cause.
     const fn points(self) -> f32 {
         match self {
+            // Undying (T270): a GM chat line without the rank stays chat; it counts, no flag.
             Self::Move(MoveRefusal::TooFast | MoveRefusal::NotFinite)
             | Self::AttackTooFast
             | Self::AttackOutOfReach
@@ -194,14 +218,14 @@ impl Suspect {
             | Self::FarStorage => REFUSAL_POINTS,
             Self::Move(
                 MoveRefusal::OffGround | MoveRefusal::OutOfBounds | MoveRefusal::TimeWentBack,
-            ) => 0.0,
+            )
+            | Self::GmChat => 0.0,
             Self::Teleport
             | Self::DamageCeiling
             | Self::DamageRate
             | Self::GoldRate
             | Self::HandoffUse
             | Self::UnknownStorage
-            | Self::GmChat
             | Self::GmCall => FLAG_LEVEL,
         }
     }
@@ -295,6 +319,68 @@ fn sum_change(sums: &mut (u64, u64), delta: i64) {
         sums.0 = sums.0.saturating_add(count);
     } else {
         sums.1 = sums.1.saturating_add(count);
+    }
+}
+
+/// Adds the coin changes `changes` and the item changes `items` of `player` to the sums of
+/// `anti_cheat` and, Undying (T083), to its reason log lines read at `at_unix_ms`.
+fn record_changes(
+    anti_cheat: &mut AntiCheat,
+    at_unix_ms: u64,
+    player: &Player,
+    changes: &[CoinChange],
+    items: &[ItemChange],
+) {
+    let character = player.character;
+    let line = |kind: &'static str, reason: &'static str, item, delta, coins_after| {
+        crate::reason_log::LedgerLine {
+            at_unix_ms,
+            character,
+            account: player.account,
+            name: player.name.clone(),
+            kind,
+            reason,
+            item,
+            delta,
+            coins_after,
+        }
+    };
+    // The coins after each change, from the coins after the last one.
+    let mut after = player.coins;
+    let mut coin_lines = Vec::with_capacity(changes.len());
+    for change in changes.iter().rev() {
+        let key = (
+            character,
+            ChangeKind::Coins.column(),
+            change.reason.name(),
+            None,
+        );
+        sum_change(anti_cheat.unwritten.entry(key).or_default(), change.delta);
+        coin_lines.push(line(
+            ChangeKind::Coins.column(),
+            change.reason.name(),
+            None,
+            change.delta,
+            Some(after),
+        ));
+        after = after.saturating_add_signed(change.delta.saturating_neg());
+    }
+    anti_cheat.ledger.extend(coin_lines.into_iter().rev());
+    for change in items {
+        let key = (
+            character,
+            ChangeKind::Items.column(),
+            change.reason.name(),
+            Some(change.item_id.clone()),
+        );
+        sum_change(anti_cheat.unwritten.entry(key).or_default(), change.delta);
+        anti_cheat.ledger.push(line(
+            ChangeKind::Items.column(),
+            change.reason.name(),
+            Some(change.item_id.clone()),
+            change.delta,
+            None,
+        ));
     }
 }
 
@@ -417,6 +503,8 @@ struct Score {
     flagged_ms: Option<u64>,
     /// When the server last placed the player.
     placed_ms: Option<u64>,
+    /// Undying (T270): when a lag-prone refusal last added points.
+    lag_scored_ms: Option<u64>,
 }
 
 impl Score {
@@ -448,7 +536,21 @@ impl Score {
         }
         self.counted_ms.insert(key, now_ms);
         *self.counts.entry(key).or_default() += 1;
-        self.points = self.points_at(now_ms) + suspect.points();
+        // Undying (T270): the lag-prone refusals of one second add one point together.
+        let points = if suspect.lag_prone() {
+            if self
+                .lag_scored_ms
+                .is_some_and(|scored| now_ms.saturating_sub(scored) < COUNT_GAP_MS)
+            {
+                0.0
+            } else {
+                self.lag_scored_ms = Some(now_ms);
+                suspect.points()
+            }
+        } else {
+            suspect.points()
+        };
+        self.points = self.points_at(now_ms) + points;
         self.updated_ms = now_ms;
         let row_due = self
             .flagged_ms
@@ -497,6 +599,8 @@ pub(super) struct AntiCheat {
     /// The coin and item changes since the last write, summed by character, kind, reason and
     /// item: what [`SimWorld::take_economy_changes`] gives (world migration 0054).
     unwritten: BTreeMap<ChangeKey, (u64, u64)>,
+    /// Undying (T083): each change since the last [`SimWorld::take_ledger_lines`], in order.
+    ledger: Vec<crate::reason_log::LedgerLine>,
     /// When the changes were last written (sim ms).
     written_ms: Option<u64>,
     /// When the wallets were last looked at (sim ms).
@@ -505,6 +609,38 @@ pub(super) struct AntiCheat {
     damage: HashMap<(Uuid, u64), DamageWindow>,
     /// The last counted refusals of each player, for the proof of a report of it.
     pub(super) recent: super::report_proof::RecentRefusals,
+    /// Undying (T270): the sim time of the last tick; `None` before the first.
+    last_tick_ms: Option<u64>,
+    /// Undying (T270): when the server last ran late ([`SERVER_STALL_MS`]).
+    stalled_ms: Option<u64>,
+}
+
+impl AntiCheat {
+    /// Undying (T270): notes a tick at `now_ms`; a gap of more than [`SERVER_STALL_MS`] since the
+    /// last one means the server ran late.
+    pub(super) fn tick(&mut self, now_ms: u64) {
+        if self
+            .last_tick_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) > SERVER_STALL_MS)
+        {
+            self.stalled_ms = Some(now_ms);
+        }
+        self.last_tick_ms = Some(now_ms);
+    }
+
+    /// Undying (T270): whether the server ran late in the [`STALL_GRACE_MS`] before `now_ms`, or
+    /// is late now (a message more than [`SERVER_STALL_MS`] after the last tick). Without ticks
+    /// (unit tests that drive calls only) it never is.
+    fn server_ran_late(&mut self, now_ms: u64) -> bool {
+        if self
+            .last_tick_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) > SERVER_STALL_MS)
+        {
+            self.stalled_ms = Some(now_ms);
+        }
+        self.stalled_ms
+            .is_some_and(|stalled| now_ms.saturating_sub(stalled) < STALL_GRACE_MS)
+    }
 }
 
 impl SimWorld {
@@ -519,6 +655,10 @@ impl SimWorld {
     ) {
         self.anti_cheat.now_ms = self.anti_cheat.now_ms.max(now_ms);
         if suspect.points() <= 0.0 {
+            return;
+        }
+        // Undying (T270): what the server queued while it ran late comes in one burst.
+        if suspect.lag_prone() && self.anti_cheat.server_ran_late(now_ms) {
             return;
         }
         self.note_report_refusal(entity, suspect.source(), suspect.reason());
@@ -642,6 +782,7 @@ impl SimWorld {
             return;
         }
         self.anti_cheat.wallets_seen_ms = Some(now_ms);
+        let at_unix_ms = self.unix_ms();
         let mut query = self.world.query::<(Entity, &mut Player)>();
         let wallets: Vec<(Entity, Uuid, u64, Vec<CoinChange>)> = query
             .iter_mut(&mut self.world)
@@ -658,25 +799,7 @@ impl SimWorld {
                     .entry(character)
                     .or_default()
                     .add(&items, now_ms);
-                let unwritten = &mut self.anti_cheat.unwritten;
-                for change in &changes {
-                    let key = (
-                        character,
-                        ChangeKind::Coins.column(),
-                        change.reason.name(),
-                        None,
-                    );
-                    sum_change(unwritten.entry(key).or_default(), change.delta);
-                }
-                for change in &items {
-                    let key = (
-                        character,
-                        ChangeKind::Items.column(),
-                        change.reason.name(),
-                        Some(change.item_id.clone()),
-                    );
-                    sum_change(unwritten.entry(key).or_default(), change.delta);
-                }
+                record_changes(&mut self.anti_cheat, at_unix_ms, &player, &changes, &items);
                 (entity, character, player.coins, changes)
             })
             .collect();
@@ -739,16 +862,27 @@ impl SimWorld {
         entity: Entity,
         command: &str,
         target: &str,
-        detail: serde_json::Value,
+        mut detail: serde_json::Value,
         result: &str,
     ) {
-        let Some((character, account)) = self
+        let Some((character, account, name)) = self
             .world
             .get::<Player>(entity)
-            .map(|player| (player.character, player.account))
+            .map(|player| (player.character, player.account, player.name.clone()))
         else {
             return;
         };
+        // Undying: the row also names the game master and where it stood (T274).
+        if let Some(fields) = detail.as_object_mut() {
+            fields.insert("name".to_owned(), name.into());
+            if let Some(at) = self
+                .world
+                .get::<super::Body>(entity)
+                .map(|body| body.motion.position())
+            {
+                fields.insert("at".to_owned(), serde_json::json!([at.x, at.y, at.z]));
+            }
+        }
         self.queue_audit(
             WorldAuditKind::GmCommand,
             character,
@@ -830,6 +964,28 @@ impl SimWorld {
         self.anti_cheat.recent.forget_old(now_unix_ms);
         std::mem::take(&mut self.anti_cheat.rows)
     }
+
+    /// Undying (T083): the coin and item changes since the last call, one line each, for the
+    /// reason log ([`crate::reason_log`]).
+    pub fn take_ledger_lines(&mut self) -> Vec<crate::reason_log::LedgerLine> {
+        std::mem::take(&mut self.anti_cheat.ledger)
+    }
+
+    /// Undying (T083): the changes of player `entity`, which leaves this sim, not read yet go
+    /// into the sums and the reason log now; before, those of its last second were lost.
+    pub(super) fn record_leaving_changes(&mut self, entity: Entity) {
+        let at_unix_ms = self.unix_ms();
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let changes = player.take_coin_changes();
+        let items = player
+            .gear
+            .as_mut()
+            .map(Gear::take_item_changes)
+            .unwrap_or_default();
+        record_changes(&mut self.anti_cheat, at_unix_ms, &player, &changes, &items);
+    }
 }
 
 #[cfg(test)]
@@ -890,7 +1046,7 @@ mod tests {
     fn the_score_decays_by_its_rate_and_never_below_zero() {
         let mut score = Score::default();
         assert!(score.note(TOO_FAST, START_MS).is_none());
-        assert!(score.note(Suspect::AttackTooFast, START_MS).is_none());
+        assert!(score.note(Suspect::FarRespawn, START_MS).is_none());
         assert!((score.points_at(START_MS) - 2.0 * REFUSAL_POINTS).abs() < f32::EPSILON);
         let five_seconds = START_MS + 5_000;
         let expected = 2.0 * REFUSAL_POINTS - 5.0 * DECAY_PER_SECOND;
@@ -1042,18 +1198,20 @@ mod tests {
     fn a_teleport_flags_at_once() {
         let (mut world, entity, _, _) = joined();
         let at = place(&world, entity);
+        // Undying (T270): past the grace of the login's placement.
+        let after = NOW + PLACEMENT_GRACE_MS;
         assert!(
             world
-                .move_to(&connection(PLAYER), east_of(at, 1.0), NOW + MOVE_GAP_MS)
+                .move_to(&connection(PLAYER), east_of(at, 1.0), after + MOVE_GAP_MS)
                 .is_ok()
         );
         let far = east_of(at, TELEPORT_M);
         assert!(
             world
-                .move_to(&connection(PLAYER), far, NOW + 2 * MOVE_GAP_MS)
+                .move_to(&connection(PLAYER), far, after + 2 * MOVE_GAP_MS)
                 .is_err()
         );
-        let rows = world.take_audit_rows(NOW + 2 * MOVE_GAP_MS);
+        let rows = world.take_audit_rows(after + 2 * MOVE_GAP_MS);
         assert_eq!(
             read(&rows),
             [(WorldAuditKind::Suspect, "move", TELEPORT, FLAGGED)]
@@ -1296,6 +1454,45 @@ mod tests {
         );
     }
 
+    /// Undying (T083): each change is one reason log line with its balance, and the changes of
+    /// a player's last second are kept when it leaves.
+    #[test]
+    fn each_change_is_a_reason_log_line_and_a_leave_keeps_the_last_ones() {
+        const LOOT_COINS: u64 = 300;
+        const SPENT: u64 = 100;
+        let (mut world, entity, character, account) = joined();
+        let before = world.world.get::<Player>(entity).expect("player").coins;
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .set_coins(LOOT_COINS, CoinReason::Loot);
+        world.take_audit_rows(NOW);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .set_coins(LOOT_COINS - SPENT, CoinReason::Repair);
+        // It leaves before the next look at the wallets.
+        world.leave(&connection(PLAYER)).expect("left");
+        let lines: Vec<(&str, i64, Option<u64>)> = world
+            .take_ledger_lines()
+            .into_iter()
+            .inspect(|line| assert_eq!((line.character, line.account), (character, account)))
+            .map(|line| (line.reason, line.delta, line.coins_after))
+            .collect();
+        let looted = i64::try_from(LOOT_COINS).expect("coins")
+            - i64::try_from(before).expect("coins");
+        assert_eq!(
+            lines,
+            [
+                ("loot", looted, Some(LOOT_COINS)),
+                ("repair", -100, Some(LOOT_COINS - SPENT)),
+            ]
+        );
+        assert!(world.take_ledger_lines().is_empty(), "taken once");
+    }
+
     #[test]
     fn a_wallet_hour_starts_again_and_a_fall_is_no_rise() {
         let mut watch = WalletWatch::new(1_000, START_MS);
@@ -1319,15 +1516,173 @@ mod tests {
     }
 
     #[test]
-    fn a_gm_command_without_the_rank_flags_at_once() {
+    fn a_gm_call_without_the_rank_flags_at_once() {
         let mut score = Score::default();
-        let flag = score.note(Suspect::GmChat, START_MS).expect("flag");
-        assert_eq!(flag.counts[&(Suspect::GmChat.key())], 1);
+        let flag = score.note(Suspect::GmCall, START_MS).expect("flag");
+        assert_eq!(flag.counts[&(Suspect::GmCall.key())], 1);
         assert!(
             score
                 .note(Suspect::GmCall, START_MS + COUNT_GAP_MS)
                 .is_none(),
             "rate-limited"
+        );
+    }
+
+    /// Undying (T270): the bots' `!help` (and a player's) of 2026-12-02 flagged at once.
+    #[test]
+    fn a_players_gm_chat_lines_are_no_flag() {
+        let mut score = Score::default();
+        // A line every five seconds for ten minutes: an eager player.
+        let flags = note_for(&mut score, Suspect::GmChat, START_MS, 600_000, 5_000);
+        assert!(flags.is_empty(), "chat lines that look like commands");
+    }
+
+    /// Undying (T270): one lag spike refuses moves, attacks and reaches in the same seconds.
+    #[test]
+    fn a_bad_connection_in_a_long_fight_stays_under_the_flag_level() {
+        let mut score = Score::default();
+        let mut flags = Vec::new();
+        for spike in 0..SPIKES_PER_HOUR {
+            let from = START_MS + spike * SPIKE_EVERY_MS;
+            for suspect in [TOO_FAST, Suspect::AttackTooFast, Suspect::AttackOutOfReach] {
+                flags.extend(note_for(&mut score, suspect, from, SPIKE_MS, MOVE_GAP_MS));
+            }
+        }
+        assert!(flags.is_empty(), "an hour of lag spikes in a fight");
+        assert!(score.points_at(START_MS + 3_600_000) < FLAG_LEVEL / 2.0);
+        // Each kind is still counted for the report.
+        assert!(score.counts.contains_key(&Suspect::AttackOutOfReach.key()));
+    }
+
+    /// Undying (T270): a server that ran late hands its queued moves and attacks in one burst.
+    #[test]
+    fn refusals_while_the_server_ran_late_add_nothing() {
+        let mut anti = AntiCheat::default();
+        assert!(!anti.server_ran_late(START_MS), "no tick yet");
+        anti.tick(START_MS);
+        anti.tick(START_MS + 33);
+        assert!(!anti.server_ran_late(START_MS + 40), "on time");
+        anti.tick(START_MS + 33 + 800);
+        assert!(anti.server_ran_late(START_MS + 900), "a late tick");
+        // Ticks on time again until the grace is over.
+        let mut at = START_MS + 33 + 800;
+        while at < START_MS + 33 + 800 + STALL_GRACE_MS {
+            at += 33;
+            anti.tick(at);
+        }
+        assert!(!anti.server_ran_late(START_MS + 33 + 800 + STALL_GRACE_MS + 10));
+        // A message long after the last tick: the loop is behind right now.
+        let behind = at + SERVER_STALL_MS + 1;
+        assert!(anti.server_ran_late(behind));
+    }
+
+    /// Undying (T270): a speed hack still flags while the server runs on time.
+    #[test]
+    fn a_speed_hack_flags_on_a_ticking_sim() {
+        let (mut world, entity, _, _) = joined();
+        let mut rows = Vec::new();
+        for now_ms in (NOW..NOW + SUSTAINED_MS).step_by(usize::try_from(MOVE_GAP_MS).expect("gap"))
+        {
+            world.anti_cheat.tick(now_ms);
+            let next = east_of(place(&world, entity), HACK_STEP_M);
+            let _ = world.move_to(&connection(PLAYER), next, now_ms);
+            rows.extend(world.take_audit_rows(now_ms));
+        }
+        assert_eq!(rows.len(), 1, "one flag row");
+        // The same hack while every tick ran late adds nothing.
+        const LATE_STEP_M: f32 = 20.0;
+        let (mut world, entity, _, _) = joined();
+        for now_ms in (NOW..NOW + SUSTAINED_MS).step_by(500) {
+            world.anti_cheat.tick(now_ms);
+            let next = east_of(place(&world, entity), LATE_STEP_M);
+            let _ = world.move_to(&connection(PLAYER), next, now_ms);
+            assert!(world.take_audit_rows(now_ms).is_empty());
+        }
+    }
+
+    /// Undying (T270): honest movement at the configured limits (3.25 m/s run, margin 3, an
+    /// 8 s burst: 13 m/s) is never refused: a sprint, a dodge chain, a fall off a cliff and a
+    /// mounted run.
+    #[test]
+    fn honest_movement_traces_are_never_refused() {
+        let limits = MoveLimits::new(RUN_MPS, RUN_MARGIN, BURST_S, 2.0, 64.0).expect("limits");
+        // No height data: the traces test the distance budget only.
+        let ground = nw_sim_core::NoGround;
+        let bounds = nw_sim_core::CellBounds {
+            min_x: -10_000.0,
+            min_y: -10_000.0,
+            max_x: 10_000.0,
+            max_y: 10_000.0,
+        };
+        // (m/s along x, metres dropped each second, seconds, the client's move gap in ms)
+        let traces: [(&str, f32, f32, u64, u64); 5] = [
+            ("sprint (retail about 6.5 m/s)", 6.5, 0.0, 120, 33),
+            ("dodge chain (about 10 m/s)", 10.0, 0.0, 10, 33),
+            ("fall off a cliff while running", 6.5, 40.0, 3, 33),
+            ("mount at 11 m/s", 11.0, 0.0, 120, 100),
+            ("sprint with a 2 s client hitch each 10 s", 6.5, 0.0, 120, 33),
+        ];
+        for (name, speed, drop, seconds, gap) in traces {
+            let origin = Position {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            };
+            let mut motion = nw_sim_core::Motion::new(origin, START_MS, &limits);
+            let mut refused = 0;
+            let mut sent = 0;
+            let end = START_MS + seconds * 1_000;
+            let mut now = START_MS + gap;
+            while now <= end {
+                let t = (now - START_MS) as f32 / 1_000.0;
+                let hitch = name.contains("hitch") && (now - START_MS) % 10_000 < 2_000;
+                if !hitch {
+                    let next = Position {
+                        x: speed * t,
+                        y: 0.0,
+                        z: -drop * t,
+                    };
+                    sent += 1;
+                    if motion.try_move(&limits, &ground, &bounds, next, now).is_err() {
+                        refused += 1;
+                    }
+                }
+                now += gap;
+            }
+            assert!(sent > 0);
+            assert_eq!(refused, 0, "{name}");
+        }
+    }
+
+    /// Undying (T270): the moves from the level before a login's place are no teleport.
+    #[test]
+    fn moves_on_their_way_at_a_login_are_no_teleport() {
+        let (mut world, entity, _, _) = joined();
+        let at = place(&world, entity);
+        assert!(
+            world
+                .move_to(&connection(PLAYER), east_of(at, TELEPORT_M), NOW + MOVE_GAP_MS)
+                .is_err()
+        );
+        assert!(world.take_audit_rows(NOW + MOVE_GAP_MS).is_empty());
+    }
+
+    /// Undying (T270): a flag is an audit row only: the player stays, moves and is not frozen.
+    #[test]
+    fn a_flag_neither_kicks_nor_freezes() {
+        let (mut world, entity, _, _) = joined();
+        let at = place(&world, entity);
+        let later = NOW + PLACEMENT_GRACE_MS + MOVE_GAP_MS;
+        let _ = world.move_to(&connection(PLAYER), east_of(at, TELEPORT_M), later);
+        assert_eq!(world.take_audit_rows(later).len(), 1, "flagged");
+        assert_eq!(world.player_by_number(PLAYER), Some(entity), "still here");
+        assert!(!world.world.get::<Player>(entity).expect("player").frozen);
+        let step = later + 1_000;
+        assert!(
+            world
+                .move_to(&connection(PLAYER), east_of(at, 1.0), step)
+                .is_ok(),
+            "moves on"
         );
     }
 }

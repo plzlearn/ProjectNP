@@ -65,6 +65,10 @@ use super::game_mode_entity::{
 use super::outpost_rush::OutpostRushMatch;
 use super::queue::team_spot;
 use super::{MESSAGE_CHANNEL, Outgoing, Placement, Player, SimWorld, unix_ns};
+use crate::world::outpost_rush::board::Board;
+
+// Undying(T250): the arena's war board.
+mod board;
 
 /// The script states (Observed).
 const PREGAME: u8 = 0;
@@ -265,6 +269,8 @@ pub(super) struct ArenaMatch {
     hazards: Vec<u64>,
     /// Both teams had a participant here: from then on a team with none loses.
     both_teams_seen: bool,
+    /// Undying(T250): the war board of the match.
+    board: Board,
 }
 
 /// The matches of this instance sim: the running arena match, how many ran, and the running
@@ -394,6 +400,41 @@ impl SimWorld {
         }
     }
 
+    /// Undying (T202): leaderboard stat `stat_type` of game mode `game_mode` counts one for
+    /// player `number` ([`crate::stats`]).
+    pub(super) fn count_stat(&mut self, number: u64, stat_type: &'static str, game_mode: &str) {
+        let Some(character) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map(|player| player.character)
+        else {
+            return;
+        };
+        self.stat_events.push(crate::stats::StatEvent {
+            character,
+            stat_type,
+            game_mode: game_mode.to_owned(),
+            value: crate::stats::ONE_COMPLETION,
+        });
+    }
+
+    /// Undying (T202): the leaderboard game mode of a player kill on this sim: Outpost Rush, the
+    /// arena, or open world PvP on an open world sim; `None` elsewhere (capture the flag and war
+    /// boards are not counted: Inferred).
+    fn kill_mode(&self) -> Option<&'static str> {
+        if self.arena_matches.capture_the_flag.is_some() {
+            None
+        } else if self.arena_matches.outpost_rush.is_some() {
+            Some(crate::stats::OUTPOST_RUSH_MODE)
+        } else if self.in_arena_match() {
+            Some(crate::stats::ARENA_MODE)
+        } else if !self.instance_sim {
+            Some(crate::stats::OPEN_WORLD_PVP_MODE)
+        } else {
+            None
+        }
+    }
+
     /// Whether this sim runs an arena match.
     pub(super) const fn in_arena_match(&self) -> bool {
         self.arena_matches.running.is_some()
@@ -406,6 +447,16 @@ impl SimWorld {
             .running
             .as_ref()
             .is_some_and(|running| matches!(running.state, ROUND | OVERTIME))
+    }
+
+    /// Player `entity` arrived with no seat (a reconnect: the seat is not saved): it takes its
+    /// place again in the Outpost Rush or capture the flag match its character plays in. `false`
+    /// when it plays in none.
+    pub(super) fn rejoin_arena_match(&mut self, entity: Entity) -> bool {
+        if self.runs_capture_the_flag() {
+            return self.rejoin_capture_the_flag(entity);
+        }
+        self.runs_outpost_rush() && self.rejoin_outpost_rush(entity)
     }
 
     /// Player `entity` arrived on this instance sim with its seat `seat`: it joins the match
@@ -479,6 +530,7 @@ impl SimWorld {
             server_ms,
         );
         self.put_affiliations(entity, list_version, team_affiliations(seat.team));
+        self.arena_board_join(number, entity, character, seat.team);
         tracing::info!(
             player = number,
             team = seat.team,
@@ -527,6 +579,7 @@ impl SimWorld {
             swapped: false,
             hazards: Vec::new(),
             both_teams_seen: false,
+            board: Board::new(&[0; RAW_ID_LEN]),
         };
         let version = running.version;
         let state = GameModeState {
@@ -555,6 +608,7 @@ impl SimWorld {
         let (entity, gde_ref) = self.place_game_mode_entity(MATCH_NAMESPACE, None, middle, state);
         running.entity = entity;
         running.gde_ref = gde_ref;
+        running.board = Board::new(&gde_ref);
         tracing::info!(game_mode = %mode.id, level = %running.map.folder, "arena match opened");
         self.arena_matches.running = Some(running);
         true
@@ -609,6 +663,14 @@ impl SimWorld {
     /// gets the 4977, and a team with no living player loses the round (in an Outpost Rush
     /// match: its rule, [`super::outpost_rush`]).
     pub(super) fn arena_death(&mut self, target: u64, attacker: u64) {
+        // Undying (T202): a player's kill of another player counts on the kill boards of the
+        // mode it happens in.
+        if attacker != target
+            && self.player_by_number(attacker).is_some()
+            && let Some(mode) = self.kill_mode()
+        {
+            self.count_stat(attacker, crate::stats::PLAYER_KILLS_STAT, mode);
+        }
         if self.arena_matches.capture_the_flag.is_some() {
             self.capture_the_flag_death(target, attacker);
             return;
@@ -617,6 +679,7 @@ impl SimWorld {
             self.outpost_rush_death(target, attacker);
             return;
         }
+        self.arena_board_death(target, attacker);
         let Some(running) = self.arena_matches.running.as_mut() else {
             return;
         };
@@ -719,6 +782,7 @@ impl SimWorld {
             self.tick_outpost_rush();
             return;
         }
+        self.flush_arena_board();
         let now_ms = self.server_ms;
         let Some(running) = self.arena_matches.running.as_ref() else {
             return;
@@ -936,6 +1000,7 @@ impl SimWorld {
     /// Team `winner` won the match: state 2 with `WinningTeamIdx` and `Cleanup`, and each
     /// participant gets the end event of its team's round wins ([`arena_end_event`]).
     fn end_arena_match(&mut self, winner: u8) {
+        self.close_arena_board();
         let server_ms = self.server_ms;
         let Some(running) = self.arena_matches.running.as_mut() else {
             return;
@@ -965,6 +1030,12 @@ impl SimWorld {
             .iter()
             .map(|participant| participant.entity)
             .collect();
+        // Undying (T202): each participant's win or loss for the arena boards.
+        let results: Vec<(u64, bool)> = running
+            .participants
+            .iter()
+            .map(|participant| (participant.number, participant.team == winner))
+            .collect();
         let events: Vec<(Entity, u64, &'static str)> = running
             .participants
             .iter()
@@ -978,6 +1049,9 @@ impl SimWorld {
             })
             .collect();
         self.change_game_mode_state(entity, change);
+        // Undying earn store: each player still in the match earns.
+        let marks = self.content.shop.earn.pvp_marks;
+        self.earn_event(&players, "arena", marks, "finishing the arena match");
         for hazard in hazards {
             self.stations.remove_camp(hazard);
         }
@@ -987,6 +1061,14 @@ impl SimWorld {
         self.put_flags(&players, MATCH_FLAGS);
         for (player, number, event) in events {
             self.give_mode_event(player, number, event);
+        }
+        for (number, won) in results {
+            let stat = if won {
+                crate::stats::WINS_STAT
+            } else {
+                crate::stats::LOSSES_STAT
+            };
+            self.count_stat(number, stat, crate::stats::ARENA_MODE);
         }
         tracing::info!(winner, "arena match ended");
     }
@@ -1083,6 +1165,7 @@ impl SimWorld {
             return;
         };
         let participant = running.participants.remove(index);
+        running.board.leave(participant.number);
         let running_match = running.state != ENDED;
         let crc = running.crc;
         running.list_version += 1;
@@ -1127,7 +1210,8 @@ impl SimWorld {
         else {
             return;
         };
-        running.participants.remove(index);
+        let gone = running.participants.remove(index);
+        running.board.leave(gone.number);
         let crc = running.crc;
         let running_match = running.state != ENDED;
         let lists = running.participant_lists();
@@ -1232,6 +1316,36 @@ pub(super) mod tests {
 
     use super::*;
 
+    /// Undying (T202): a counted stat names the player's character; an open world sim counts a
+    /// player kill as open world PvP.
+    #[test]
+    fn a_counted_stat_is_the_character_s_and_an_open_world_kill_is_open_world_pvp() {
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+        const PLAYER: u64 = 7;
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let character = world.world.get::<Player>(entity).expect("player").character;
+        assert_eq!(world.kill_mode(), Some(crate::stats::OPEN_WORLD_PVP_MODE));
+        world.count_stat(PLAYER, crate::stats::WINS_STAT, crate::stats::ARENA_MODE);
+        world.count_stat(PLAYER + 1, crate::stats::WINS_STAT, crate::stats::ARENA_MODE);
+        let events = world.take_stat_events();
+        assert_eq!(
+            events,
+            [crate::stats::StatEvent {
+                character,
+                stat_type: crate::stats::WINS_STAT,
+                game_mode: crate::stats::ARENA_MODE.to_owned(),
+                value: crate::stats::ONE_COMPLETION,
+            }],
+            "an unknown player counts nothing"
+        );
+        world.instance_sim = true;
+        assert_eq!(world.kill_mode(), None);
+    }
+
     #[test]
     fn each_team_gets_the_end_event_of_its_round_wins() {
         assert_eq!(arena_end_event(ROUNDS_TO_WIN), "Arena3v3_Win_3_Round");
@@ -1287,13 +1401,13 @@ pub(super) mod tests {
     /// Players of the test sim.
     const MANY_PLAYERS: usize = 10;
     /// The two players, one per team.
-    const FIRST: u64 = 41;
-    const SECOND: u64 = 42;
+    pub(super) const FIRST: u64 = 41;
+    pub(super) const SECOND: u64 = 42;
     /// The test instance and its phase.
     const INSTANCE: u128 = 7;
     const PHASE: u64 = 0x8b2c_bbb8_6ac5_c889;
     /// The server time of the opening.
-    const START_MS: u64 = 1_000_000;
+    pub(super) const START_MS: u64 = 1_000_000;
 
     /// The retail `Arena3v3` mode on `NW_Arena01` (made from its rows).
     pub(in crate::world) fn arena() -> InstanceMode {
@@ -1338,11 +1452,12 @@ pub(super) mod tests {
             generated: false,
             rotation: vec![map],
             rotation_span_seconds: Some(3600),
+            difficulty_progression: None,
         }
     }
 
     /// The arena instance sim with the match open and two players, one per team.
-    fn arena_sim() -> SimWorld {
+    pub(super) fn arena_sim() -> SimWorld {
         let mode = arena();
         let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
         settings.instance_role = true;
@@ -1372,6 +1487,7 @@ pub(super) mod tests {
                     game_mode: mode.id.clone(),
                     phase: PHASE,
                     return_level: "newworld_vitaeeterna".to_owned(),
+                    return_layer: 1,
                     return_position: StoredPoint::default(),
                     activated_ns: 1,
                     mutation_difficulty: None,
@@ -1407,7 +1523,7 @@ pub(super) mod tests {
     }
 
     /// Ticks the sim at server time `server_ms`.
-    fn tick_at(world: &mut SimWorld, server_ms: u64) {
+    pub(super) fn tick_at(world: &mut SimWorld, server_ms: u64) {
         world.tick(NOW, server_ms).expect("tick");
     }
 

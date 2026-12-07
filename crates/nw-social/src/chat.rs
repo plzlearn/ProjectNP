@@ -5,21 +5,32 @@
 //!
 //! | Channel | Listeners |
 //! |---|---|
-//! | Area, Emote | the online players of the sender's level and innermost territory (retail sent these as 4118) |
+//! | Area, Emote | the online players of the sender's level, innermost territory and layer (Undying T060: one hears only whom one can see; retail sent these as 4118) |
 //! | Global, Recruitment, Help, Trading | every online player of the world |
 //! | Faction | the online players of the sender's faction (none for a sender in no faction) |
 //! | Guild | the online members of the sender's company |
 //! | Guild_Officer (consul chat) | its online governor and consuls |
-//! | Group | the online members of the sender's group |
+//! | Group | the online members of the sender's group; in a raid, of its raid group |
+//! | Raid | the online members of the sender's raid (none for a sender in no raid) |
 //! | Whisper | the online player named by the line, and the sender |
 //!
-//! Other channels (announcements, system, war, raid, lobby, game mode) are the server's own;
+//! Undying (T475): retail players chat on the raid channel in a raid (Observed:
+//! `Reekwater_Invasion`, four client lines on channel 9 at 65.860 s to 738.055 s, each back to
+//! the sender batched (293) on channel 9 within 0.17 s; other players' raid lines in
+//! `opr_ledger`, `OPR---Tower`, `RS_offensive_war`, `CK_offensive_war`,
+//! `arvaysa_ES_attacker_war_45vs45`, `invasion`, `raid_group_influence_race`). Group chat goes on
+//! in a game mode raid (`CATACOMBS`: client lines on channel 7 echoed, a team mate's heard). A
+//! raid member's group is its raid group (the groups state names it, [`crate::raids`]), so group
+//! chat goes there: a solo queuer in Outpost Rush or a war hears its raid group (Inferred: no
+//! ledger shows who else heard).
+//!
+//! Other channels (announcements, system, war, lobby, game mode) are the server's own;
 //! a client line on them is refused. A listener who blocks or mutes the sender does not hear it,
 //! nor one whose privacy settings, or the sender's, close the channel to the other
 //! ([`crate::privacy`]).
 
 use nw_messages::social::chat::{
-    MESSAGE_RESERVED, MESSAGE_TRAILER, MUTE_FOREVER, MuteNotice, SENDER_KIND,
+    MESSAGE_RESERVED, MESSAGE_TRAILER, MuteNotice, NO_MUTE_PLATFORM, SENDER_KIND, chat_line_fits,
 };
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialPush};
 use uuid::Uuid;
@@ -35,8 +46,6 @@ use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld, TAKEN};
 const NO_PLATFORM: u32 = u32::MAX;
 /// The flag of a player's line (699 of 701 retail player lines).
 const PLAYER_LINE_FLAG: bool = true;
-/// The mute flag of every retail 1866 and 1629.
-const MUTE_FLAG: u8 = 0;
 /// Metric: chat lines by `result`.
 const METRIC_LINES: &str = "social_chat_lines_total";
 /// A line over the rate limit.
@@ -116,10 +125,15 @@ impl SocialWorld {
                 }
             });
         }
+        // A block ends the friendship and both invites (Observed: Hive_Social 41.7 s).
+        if block && on {
+            self.unfriend(character, target);
+            self.unfriend(target, character);
+        }
         let notice = MuteNotice {
             character: target.hyphenated().to_string(),
-            duration: MUTE_FOREVER,
-            flag: MUTE_FLAG,
+            platform_kind: NO_MUTE_PLATFORM,
+            platform_id: String::new(),
             social_block: block,
         };
         let push = if on {
@@ -143,7 +157,9 @@ impl SocialWorld {
             metrics::counter!(METRIC_LINES, RESULT_LABEL => REFUSED).increment(1);
             return;
         };
-        if body.trim().is_empty() {
+        // Undying (T383): a line over the length or link limit is refused quietly; the sim
+        // refuses it too, this keeps social safe from a sim that does not.
+        if body.trim().is_empty() || !chat_line_fits(&body, links.len()) {
             metrics::counter!(METRIC_LINES, RESULT_LABEL => REFUSED).increment(1);
             return;
         }
@@ -244,6 +260,7 @@ impl SocialWorld {
                 .filter(|(_, other)| {
                     other.level_name == here.level_name
                         && other.territories.last() == here.territories.last()
+                        && self.layer_of_sim(&other.sim) == self.layer_of_sim(&here.sim)
                 })
                 .map(|(character, _)| character)
                 .collect(),
@@ -276,7 +293,15 @@ impl SocialWorld {
                     })
                     .collect()
             }
-            ChatChannel::Group => self.groups.get(&person.group?)?.members.clone(),
+            // Undying (T475): a raid member's group is its raid group.
+            ChatChannel::Group => match self.raid_seat(sender) {
+                Some((raid, group)) => raid.members_of(group),
+                None => self.groups.get(&person.group?)?.members.clone(),
+            },
+            ChatChannel::Raid => {
+                let (raid, _) = self.raid_seat(sender)?;
+                raid.seats.iter().map(|(member, _)| *member).collect()
+            }
             ChatChannel::Whisper => {
                 let target = self.online_named(recipient_name)?;
                 if self
@@ -329,6 +354,48 @@ mod tests {
             .collect()
     }
 
+    /// The arguments of a 1291 on `channel` with `body` and `links` empty item links.
+    fn long_line(channel: ChatChannel, body: &str, links: usize) -> Vec<u8> {
+        use nw_messages::social::ItemLink;
+        use nw_messages::social::chat::ITEM_LINK_LEN;
+        let encoded = ChatCall::Send {
+            channel: channel.wire(),
+            body: body.to_owned(),
+            recipient_name: String::new(),
+            links: vec![ItemLink([0; ITEM_LINK_LEN]); links],
+        }
+        .encode(nw_messages::FacetHeader {
+            target: 0,
+            entity: 0,
+        })
+        .expect("line");
+        // `call` adds the 16-byte facet header itself.
+        encoded[16..].to_vec()
+    }
+
+    #[test]
+    fn a_line_over_the_length_or_link_limit_reaches_nobody() {
+        use nw_messages::social::chat::{MAX_CHAT_BODY_CHARS, MAX_CHAT_LINKS};
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-b");
+        let heard = |world: &mut SocialWorld, args: &[u8], at: u64| {
+            let effects = call(world, 1, "sim-a", SEND_CHAT_MESSAGE_TYPE_INDEX, args, at);
+            lines(&effects, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX).len()
+        };
+        let most = "a".repeat(MAX_CHAT_BODY_CHARS);
+        let over = format!("{most}a");
+        assert_eq!(heard(&mut world, &long_line(ChatChannel::Global, &over, 0), NOW_MS), 0);
+        let links = long_line(ChatChannel::Global, "hi", MAX_CHAT_LINKS + 1);
+        assert_eq!(heard(&mut world, &links, NOW_MS + MIN_GAP_MS), 0);
+        let fits = long_line(ChatChannel::Global, &most, MAX_CHAT_LINKS);
+        assert_eq!(
+            heard(&mut world, &fits, NOW_MS + 2 * MIN_GAP_MS),
+            2,
+            "a line at the limits is heard; the refused ones did not use the rate limit"
+        );
+    }
+
     #[test]
     fn a_global_line_reaches_every_online_player_and_its_sender() {
         let mut world = world();
@@ -350,6 +417,52 @@ mod tests {
         assert_eq!(heard[0].1.body, "hello");
         assert_eq!(heard[0].1.sender_name, "Ann");
         assert!(heard[0].1.filtered_body.is_empty());
+    }
+
+    /// Undying (T060, slice 4): an area line is heard only on its layer; a global line on every
+    /// layer.
+    #[test]
+    fn an_area_line_stays_in_its_layer() {
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-b");
+        join(&mut world, 3, "Cid", "l2-sim-a");
+        let sim = |name: &str| nw_bus::BusId::try_from(name.to_owned()).expect("id");
+        world.set_sim_layer(&sim("l2-sim-a"), 2);
+        let heard = |world: &mut SocialWorld, channel: ChatChannel, at: u64| -> Vec<Uuid> {
+            let effects = call(
+                world,
+                1,
+                "sim-a",
+                SEND_CHAT_MESSAGE_TYPE_INDEX,
+                &line(channel, "hi", ""),
+                at,
+            );
+            let mut to: Vec<Uuid> = [
+                RECEIVE_CHAT_MESSAGE_TYPE_INDEX,
+                RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX,
+            ]
+            .into_iter()
+            .flat_map(|index| lines(&effects, index))
+            .flat_map(|(to, _)| to)
+            .collect();
+            to.sort();
+            to
+        };
+        assert_eq!(
+            heard(&mut world, ChatChannel::Area, NOW_MS),
+            [character(1), character(2)]
+        );
+        assert_eq!(
+            heard(&mut world, ChatChannel::Global, NOW_MS + MIN_GAP_MS),
+            [character(1), character(2), character(3)]
+        );
+        // Layer 2's sim is back on layer 1 (its heartbeat): its player hears the area again.
+        world.set_sim_layer(&sim("l2-sim-a"), 1);
+        assert_eq!(
+            heard(&mut world, ChatChannel::Area, NOW_MS + 2 * MIN_GAP_MS).len(),
+            3
+        );
     }
 
     #[test]
@@ -452,6 +565,68 @@ mod tests {
             NOW_MS,
         );
         assert_eq!(pushes(&cleared, CHAT_MUTE_CLEARED_TYPE_INDEX).len(), 1);
+    }
+
+    /// Undying (T475): in a raid, group chat reaches the raid group and raid chat the raid;
+    /// out of one, raid chat is refused.
+    #[test]
+    fn raid_members_hear_group_lines_of_their_raid_group_and_raid_lines() {
+        use nw_bus::{RaidSpec, SocialInput};
+        use nw_messages::social::raid_data::{RAID_TYPE_GAME_MODE, groups_of};
+        let mut world = world();
+        for (number, name) in [(1, "Ann"), (2, "Bob"), (3, "Cid")] {
+            join(&mut world, number, name, "sim-a");
+        }
+        let say = |world: &mut crate::SocialWorld, channel, at| {
+            let effects = call(
+                world,
+                1,
+                "sim-a",
+                SEND_CHAT_MESSAGE_TYPE_INDEX,
+                &line(channel, "x", ""),
+                at,
+            );
+            let mut heard: Vec<Uuid> = lines(&effects, RECEIVE_BATCHED_CHAT_MESSAGES_TYPE_INDEX)
+                .into_iter()
+                .flat_map(|(to, line)| {
+                    assert_eq!(line.channel, channel.wire());
+                    to
+                })
+                .collect();
+            heard.sort();
+            heard
+        };
+        assert!(say(&mut world, ChatChannel::Raid, NOW_MS).is_empty(), "no raid");
+        let spec = RaidSpec {
+            raid: 3017,
+            kind: RAID_TYPE_GAME_MODE,
+            opposing: 0,
+            entity: [0x31; 16],
+            groups: (1..=groups_of(RAID_TYPE_GAME_MODE) as u128)
+                .map(Uuid::from_u128)
+                .collect(),
+        };
+        for (number, group) in [(1, 0), (2, 0), (3, 1)] {
+            world.input(
+                &crate::world::tests::sim("sim-a"),
+                SocialInput::RaidJoin {
+                    character: character(number),
+                    raid: spec.clone(),
+                    group,
+                },
+                NOW_MS,
+            );
+        }
+        let at = NOW_MS + MIN_GAP_MS;
+        assert_eq!(
+            say(&mut world, ChatChannel::Group, at),
+            [character(1), character(2)],
+            "a solo queuer has its raid group"
+        );
+        assert_eq!(
+            say(&mut world, ChatChannel::Raid, at + MIN_GAP_MS),
+            [character(1), character(2), character(3)]
+        );
     }
 
     #[test]

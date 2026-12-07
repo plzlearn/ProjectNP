@@ -28,9 +28,10 @@
 //! 2230. The list (2767) of a side is answered with its sign-ups (2726), the count (2771) with a
 //! 2729; the remote board use (2791) with a 2722 of the player's side. The roster call (2772) has
 //! no answer message: the roster is the player's territory interactor state (1880, own
-//! component [`INTERACTOR_COMPONENT`]). Inferred: a player signs up for the side whose
-//! company is of its faction, while the war waits for its start; a refused sign-up or leave of
-//! no such war carries result 0 and reason 0 (retail's reason codes other than 12 and 14 are
+//! component [`INTERACTOR_COMPONENT`]). A player signs up while the war waits for its start,
+//! for either side but the one whose other side is of its faction ([`signup_allowed`];
+//! Observed: players of a third faction on both sides); a refused sign-up or leave of no such
+//! war carries result 0 and reason 0 (retail's reason codes other than 12 and 14 are
 //! Unknown).
 //!
 //! **Raids** (Observed, `arvaysa_ES_attacker_war_45vs45` 1.410 s): each side of a war entry
@@ -73,6 +74,7 @@ use uuid::Uuid;
 
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
 use super::gm_chat::DONE;
+use super::land_claims::InfluenceRaces;
 use super::raids::raid_spec;
 use super::siege_areas::LevelSiege;
 use super::war_fight::side_numbers;
@@ -135,6 +137,24 @@ fn side_company(war: &TerritoryWar, side: u32) -> Option<(Uuid, u8)> {
         SIDE_DEFENDER => Some(war.defender),
         _ => None,
     }
+}
+
+/// Whether a player of `faction` may sign up for `side` of `war` (Observed, every retail 2762:
+/// the side of the own faction, 1 of 1, and either side of a war of two other factions, 4 of 4
+/// in `RS_offensive_war`, `aasdf`, `banned_from_warleader_to_join_war` and
+/// `trying_to_join_war_daily_limit`; an invasion's defender side from another faction, 4 of 4 in
+/// `sign_up_for_invasion`, `opr_que_and_lost` and `Playthrough_Part_21`). Inferred: a player of
+/// the other side's faction, or of no faction, is refused (no capture holds one).
+fn signup_allowed(war: &TerritoryWar, side: u32, faction: u8) -> bool {
+    if !nw_content::factions::joinable(faction) {
+        return false;
+    }
+    if war.is_invasion() {
+        return side == SIDE_DEFENDER;
+    }
+    side_company(war, side).is_some()
+        && side_company(war, other_side(side))
+            .is_none_or(|(_, other_faction)| other_faction != faction)
 }
 
 /// The war data number of `side` of `war` ([`side_numbers`]: the war's number and the next,
@@ -318,8 +338,9 @@ fn interactor_state(wars: &[TerritoryWar], character: Uuid) -> TerritoryInteract
 /// What the client of a player has of the wars.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct WarView {
-    /// The wars version and the phase of each war its war data showed.
-    data: Option<(u64, Vec<u32>)>,
+    /// The wars version, the phase of each war and the race entries version its war data
+    /// showed.
+    data: Option<(u64, Vec<u32>, u64)>,
     /// The territory interactor state it got last, its sign-up list at [`FIRST_VERSION`].
     interactor: Option<TerritoryInteractorState>,
     /// How many territory interactor states it got: the version of the next one's sign-up
@@ -745,14 +766,20 @@ impl Wars {
     }
 
     /// The war data member a client with the view `view` needs at Unix ms `now_ms`: the whole
-    /// list when the wars or a phase changed since it got them. Sets the view.
-    pub(super) fn member_due(&self, view: &mut WarView, now_ms: u64) -> Option<BundleMember> {
+    /// list when the wars, a phase or the race entries `races` changed since it got them. Sets
+    /// the view.
+    pub(super) fn member_due(
+        &self,
+        view: &mut WarView,
+        now_ms: u64,
+        races: &InfluenceRaces,
+    ) -> Option<BundleMember> {
         let phases: Vec<u32> = self
             .wars
             .iter()
             .map(|war| phase_of(war, now_ms).0)
             .collect();
-        let shown = (self.version, phases);
+        let shown = (self.version, phases, races.version);
         if view.data.as_ref() == Some(&shown) {
             return None;
         }
@@ -768,10 +795,14 @@ impl Wars {
                     .map(|war| war_entry(war, now_ms, self.world))
                     .collect(),
             })),
-            // Inferred: no siege window change and no influence race runs here; the first state
-            // carries them empty, as retail's carries all three children.
+            // Inferred: no siege window change runs here; the first state carries it empty, as
+            // retail's carries all three children. Observed: every retail state carries the
+            // whole race list.
             schedule: first.then(|| KeyedList::full(version, Vec::new())),
-            influence: first.then(|| KeyedList::full(version, Vec::new())),
+            influence: Some(KeyedList::full(
+                FIRST_VERSION.saturating_add(races.version),
+                races.entries.clone(),
+            )),
         };
         Some(BundleMember {
             component: WAR_DATA_COMPONENT,
@@ -1036,8 +1067,7 @@ impl SimWorld {
                 player.war.board = Some(*territory);
                 let war = self.wars.open_war(*territory).filter(|war| {
                     phase_of(war, now_ms).0 == WAR_PHASE_SCHEDULED
-                        && side_company(war, *side)
-                            .is_some_and(|(_, side_faction)| side_faction == faction)
+                        && signup_allowed(war, *side, faction)
                 });
                 match war {
                     Some(war) => self.wars.jobs.push(WarJob::SignUp {
@@ -1162,6 +1192,7 @@ impl SimWorld {
         let replaced = self.wars.read(read);
         self.send_pre_raid_statuses(&replaced);
         self.invite_late_roster_players(&replaced);
+        self.invite_unread_war_instances();
         for answer in answers {
             match answer {
                 WarAnswer::Quiet => {}
@@ -1254,6 +1285,27 @@ pub(super) mod tests {
         entity: 0,
     };
 
+    /// Retail sign-ups (every 2762 of the captures): a player of a third faction takes either side
+    /// of a war (`RS_offensive_war`, `aasdf`), and any faction defends an invasion
+    /// (`sign_up_for_invasion`); a player of the other side's faction or of no faction is refused.
+    #[test]
+    fn a_sign_up_takes_any_side_but_the_other_sides_faction() {
+        let entry = war(Vec::new());
+        assert!(signup_allowed(&entry, SIDE_ATTACKER, ATTACKER_FACTION));
+        assert!(signup_allowed(&entry, SIDE_DEFENDER, DEFENDER_FACTION));
+        assert!(signup_allowed(&entry, SIDE_ATTACKER, 3));
+        assert!(signup_allowed(&entry, SIDE_DEFENDER, 3));
+        assert!(!signup_allowed(&entry, SIDE_ATTACKER, DEFENDER_FACTION));
+        assert!(!signup_allowed(&entry, SIDE_DEFENDER, ATTACKER_FACTION));
+        assert!(!signup_allowed(&entry, SIDE_DEFENDER, 0));
+        assert!(!signup_allowed(&entry, 3, 3));
+        let mut invasion = war(Vec::new());
+        invasion.attacker = (Uuid::nil(), 0);
+        assert!(signup_allowed(&invasion, SIDE_DEFENDER, 3));
+        assert!(signup_allowed(&invasion, SIDE_DEFENDER, DEFENDER_FACTION));
+        assert!(!signup_allowed(&invasion, SIDE_ATTACKER, 3));
+    }
+
     /// Observed timing (`arvaysa_ES_attacker_war_45vs45`): scheduled with the start time, then
     /// running with the end 1,800 s later, then resolved with the result's end 180 s later.
     #[test]
@@ -1309,7 +1361,11 @@ pub(super) mod tests {
         let Some(BundleMember {
             state: MemberState::WarData(state),
             ..
-        }) = wars.member_due(&mut WarView::default(), STARTS_MS)
+        }) = wars.member_due(
+            &mut WarView::default(),
+            STARTS_MS,
+            &InfluenceRaces::default(),
+        )
         else {
             panic!("war data");
         };
@@ -1545,9 +1601,15 @@ pub(super) mod tests {
         let mut wars = Wars::default();
         wars.read(Ok(vec![war(Vec::new())]));
         let mut view = WarView::default();
-        assert!(wars.member_due(&mut view, STARTS_MS - 1).is_some());
-        assert!(wars.member_due(&mut view, STARTS_MS - 1).is_none());
-        let Some(member) = wars.member_due(&mut view, STARTS_MS) else {
+        assert!(
+            wars.member_due(&mut view, STARTS_MS - 1, &InfluenceRaces::default())
+                .is_some()
+        );
+        assert!(
+            wars.member_due(&mut view, STARTS_MS - 1, &InfluenceRaces::default())
+                .is_none()
+        );
+        let Some(member) = wars.member_due(&mut view, STARTS_MS, &InfluenceRaces::default()) else {
             panic!("the phase changed");
         };
         let MemberState::WarData(state) = member.state else {
@@ -1557,5 +1619,21 @@ pub(super) mod tests {
             state.schedule, None,
             "only the first state has the empty lists"
         );
+        // A change of the race entries alone sends the war data again, with a new list version.
+        let races = InfluenceRaces {
+            version: 1,
+            entries: Vec::new(),
+        };
+        let Some(member) = wars.member_due(&mut view, STARTS_MS, &races) else {
+            panic!("the race entries changed");
+        };
+        let MemberState::WarData(state) = member.state else {
+            panic!("war data");
+        };
+        let Some(KeyedList::Full(list)) = &state.influence else {
+            panic!("the whole race list");
+        };
+        assert_eq!(list.version, Some(FIRST_VERSION + 1));
+        assert!(wars.member_due(&mut view, STARTS_MS, &races).is_none());
     }
 }

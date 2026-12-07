@@ -138,6 +138,15 @@ impl ItemChanges {
             .collect()
     }
 
+    /// The stored totals by item id of `gear` that the last search counts (all storages
+    /// before any search).
+    pub(super) fn search_totals(&self, gear: &super::gear::Gear) -> BTreeMap<String, u32> {
+        self.search
+            .as_ref()
+            .map_or(SearchScope::All, |search| search.scope)
+            .totals(gear)
+    }
+
     /// Takes the stacks of the items `item_ids` in `carried` and `stored` as known: a change of
     /// them so far counts for no 7048 (a craft's used ingredients, module notes).
     pub(super) fn absorb(
@@ -225,10 +234,35 @@ impl SearchFor {
     }
 }
 
+/// The storages a search counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SearchScope {
+    /// Every storage chest of the player (a housing search).
+    #[default]
+    All,
+    /// T208: a station's search counts what a craft there may take: the storage of the
+    /// station's settlement ([`crate::world::gear::Gear::stored_totals_in`]); none away from a
+    /// settlement.
+    Chest(Option<[u8; RAW_ID_LEN]>),
+}
+
+impl SearchScope {
+    /// The totals by item id this scope counts in `gear`.
+    pub(super) fn totals(self, gear: &super::gear::Gear) -> BTreeMap<String, u32> {
+        match self {
+            Self::All => gear.stored_totals(),
+            Self::Chest(Some(storage)) => gear.stored_totals_in(&storage),
+            Self::Chest(None) => BTreeMap::new(),
+        }
+    }
+}
+
 /// A player's last storage search: its id and the results last sent (item id and total).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct StorageSearch {
     search: [u8; RAW_ID_LEN],
+    /// The storages it counts.
+    scope: SearchScope,
     results: Vec<(String, u32)>,
     /// When the last answer went: a refresh in the same tick is not answered again.
     answered_ms: Option<u64>,
@@ -293,6 +327,7 @@ impl SimWorld {
         now_ms: u64,
     ) {
         let content = Arc::clone(&self.content);
+        let storage = self.craft_storage(entity);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -305,10 +340,14 @@ impl SimWorld {
             return;
         }
         let connection = player.connection.clone();
+        let scope = match what {
+            SearchFor::Station(_) => SearchScope::Chest(storage),
+            SearchFor::Housing | SearchFor::Unknown => SearchScope::All,
+        };
         let totals = player
             .gear
             .as_ref()
-            .map(super::gear::Gear::stored_totals)
+            .map(|gear| scope.totals(gear))
             .unwrap_or_default();
         let results = match what {
             SearchFor::Station(station) => {
@@ -329,6 +368,7 @@ impl SimWorld {
         };
         let state = StorageSearch {
             search,
+            scope,
             results,
             answered_ms: Some(now_ms),
         };
@@ -399,6 +439,7 @@ mod tests {
         assert_eq!(results, [(INGOT.to_owned(), 12), (ORE.to_owned(), 40)]);
         let mut search = StorageSearch {
             search: SEARCH,
+            scope: SearchScope::All,
             results,
             answered_ms: None,
         };
@@ -524,6 +565,7 @@ mod tests {
         );
         changes.search = Some(StorageSearch {
             search: SEARCH,
+            scope: SearchScope::All,
             results: vec![(INGOT.to_owned(), 12), (ORE.to_owned(), 40)],
             answered_ms: None,
         });

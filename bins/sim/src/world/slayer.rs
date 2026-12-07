@@ -339,8 +339,10 @@ mod upper_reaction {
     pub(super) const STATE: u64 = 0x20;
 }
 
-/// The kneel of a fast travel's channel and of an accepted unstuck's wait: the unstuck's state and
-/// sequence (`13=19 15=b247`) for both.
+/// The kneel of an accepted unstuck's wait (`13=19 15=b247`). Undying (T451): a fast travel's
+/// channel plays it too, again. Retail sends `14 15=05` alone (fast travel study 2026-12-03, 654
+/// channels; others got the same in 408 of 408), but this client played no kneel and no blue
+/// effect for that form (builds 0032 to 0057, as on 2026-11-07 and 08).
 ///
 /// - Unstuck (2026-11-08, the first slayer change after each of the 56 retail 3980 of `captures/`
 ///   (`own/` and `ow captures extracted/`): `13=19 15=b247`, with the interactor off, in 38 (the others:
@@ -353,7 +355,7 @@ mod upper_reaction {
 ///   either form (2026-11-07, and 2026-11-08 three times, from standing still, with the channel
 ///   flag and the interactor before it in the same bundle as retail). The user's call
 ///   (2026-11-08): the fast travel kneel is the same animation as the unstuck's, so the sim
-///   sends the unstuck's for both.
+///   sent the unstuck's for both until 2026-12-03.
 mod kneel {
     /// `slayerStateId` of the kneel (`13=19`).
     pub(super) const STATE: u64 = 0x19;
@@ -408,6 +410,10 @@ mod rider {
 /// slot stopped (`16=00`), and ends it with the stand that clears that slot (`13=1f 15=1081
 /// 16=2d 18=00`). A gather plays state `13=09` and ends in the stance's stand.
 pub(super) const INTERACTION_STATE: u64 = 24;
+/// Undying: the slayer state of an emote (`13=1d`, [`SlayerTrack::emoted`]).
+pub(super) const EMOTE_STATE: u64 = 0x1d;
+/// Undying: the slayer state of a musical performance (`13=1c`, [`SlayerTrack::performing`]).
+pub(super) const PERFORMANCE_STATE: u64 = 0x1c;
 /// The first-slot state of a gather (`13=09`), whose sequence is its gatherable's animation's
 /// ([`PlayerSequences::gather`]).
 pub(super) const GATHER_STATE: u64 = 9;
@@ -1607,6 +1613,10 @@ pub(super) struct SlayerTrack {
     /// The attack that plays (the server's last start or the client's last action), and the
     /// record that started it.
     running: Option<(RunningAttack, u16)>,
+    /// Undying (T390): the light cast of the second-slot stance in the hand (the release start
+    /// after its press start) and that press start: a click while it plays waits for the
+    /// server's re-cast ([`SlayerTrack::server_cast`]).
+    chain_cast: Option<(RunningAttack, AttackPress)>,
     /// The frame time of the records since the start of [`SlayerTrack::running`], in
     /// [`record_share`] units: its hold counts it ([`SlayerTrack::reaches_hold`]).
     running_share: u64,
@@ -1706,6 +1716,10 @@ pub(super) struct SlayerTrack {
     pull_due: bool,
     /// When the pull ends and the player stands still again, while it is pulled.
     pull_ends_ms: Option<u64>,
+    /// When the emote that plays ends on its own ([`SlayerTrack::emoted`]).
+    emote_ends_ms: Option<u64>,
+    /// Undying (T203): the emote that plays walks: the move keys do not end it.
+    emote_walks: bool,
     /// A hit reaction's sequence: the reaction state starts in the next own state ([`reaction`]).
     reaction_due: Option<u64>,
     /// While a hit reaction holds the player: when its keys may start states again.
@@ -1744,6 +1758,9 @@ pub(super) struct SlayerTrack {
     ability: Option<AbilityOn>,
     /// The timed changes of that ability ([`AbilitySteps`]).
     ability_steps: Option<AbilitySteps>,
+    /// Undying (skillb): what that ability sends when it fires: its started form's
+    /// ([`AbilityPlay::form`]).
+    ability_cast: Option<AbilityCast>,
     /// The weapon accuracy of the movement the newest state plays ([`RUN_ACCURACY`]).
     accuracy: f32,
     /// The counter of the newest record.
@@ -1810,6 +1827,7 @@ impl SlayerTrack {
             ..record
         };
         let stance = record.weapon.and_then(|weapon| table.stance(weapon.stance));
+        self.chain_cast = stance.and_then(chain_cast_of);
         let drawn = record.weapon.is_some_and(|weapon| weapon.drawn);
         // The moves, dodges, jumps, falls and landings play the weapon's stance while it is
         // drawn, else the stance of no weapon ([`PlayerSequences::sheathed`]).
@@ -1836,9 +1854,11 @@ impl SlayerTrack {
                 return;
             }
         }
-        let entered_air = record.falling && !record.swimming && !self.in_air;
+        // Undying (move1, T105): a body that falls in its roll rolls on ([`Self::air_step`]).
+        let falls = record.falling && !record.swimming && !record.dodging;
+        let entered_air = falls && !self.in_air;
         let entered_water = record.swimming && self.swim == Swim::Out;
-        self.in_air = record.falling && !record.swimming;
+        self.in_air = falls;
         let mut stroke = None;
         if entered_water {
             self.locomotion = Locomotion::Idle;
@@ -1911,7 +1931,9 @@ impl SlayerTrack {
             // dodge, 5,143 stood still, at 251/499/533 ms; ours stood a dodge with the keys let
             // go in its second record).
             let rolling = self.roll_s.is_some();
-            let stepped = stepped.filter(|_| self.air.is_none() && !rolling);
+            // Undying (T203): a walking emote keeps its state while the keys move the player.
+            let emote_walks = self.walking_emote();
+            let stepped = stepped.filter(|_| self.air.is_none() && !rolling && !emote_walks);
             let (stepped, sequence) = match stepped {
                 Some(MoveStart::State(state, sequence)) => (Some((state, sequence)), None),
                 Some(MoveStart::Sequence(state, sequence)) => {
@@ -2044,9 +2066,15 @@ impl SlayerTrack {
             // The attack the client named runs now: a release or a hold follows it. A stand the
             // client names is none: the move goes on after it (live 2026-11-20: a controller
             // player's named stand held the move back as an attack for 1.1 s).
-            self.running = Some((first_slot(input.sequence), record.counter));
-            self.running_share = 0;
-            self.chain_state = Some(u64::from(input.state));
+            // Undying (T390): a move the client names is no attack either (`13=1a`, `13=1b`;
+            // live 2026-12-03 00:30:00, 1106: a strafe start `26/2554` named in record 1922
+            // held the press of 1940 and its release as an attack's: the server swung C1 and
+            // neither client got a start; 3 of that player's 10 swings).
+            if names_attack(u64::from(input.state), set) {
+                self.running = Some((first_slot(input.sequence), record.counter));
+                self.running_share = 0;
+                self.chain_state = Some(u64::from(input.state));
+            }
             match table.follow_up(input.sequence) {
                 Some(follow_up) if follow_up.at_release && !record.attack.released => {
                     self.release_follow_up = Some(follow_up.server);
@@ -2571,7 +2599,11 @@ impl SlayerTrack {
             self.air = None;
             return None;
         }
-        if record.airborne {
+        // Undying (move1, T105): a body off the floor in its roll (a step down the client's
+        // ground lacks) rolls on; it falls only after the roll. Observed, movement replay of
+        // ledger 1532458017172357130 record 256: one record off the floor turned ours to a fall
+        // 168 ms into the roll; retail's roll went on 300 ms.
+        if record.airborne && !record.dodging {
             if self.air.is_none() {
                 let jumped = self
                     .jumped_at
@@ -2688,7 +2720,11 @@ impl SlayerTrack {
     ) -> Option<Pending> {
         let intent = record.intent?;
         let dodge = intent.dodge && !self.dodge_held && !in_air && !record.dodging;
-        let jump = intent.jump && !self.jump_held && !in_air;
+        // Undying (move1, T105): no jump in the body's roll, as the body starts none there
+        // (`Character::step`). Observed, movement replay of ledger 1532458017172357130 record
+        // 1784: jump held from the roll's fifth record, retail's roll went on 485 ms; ours sent
+        // the jump at once.
+        let jump = intent.jump && !self.jump_held && !in_air && !record.dodging;
         self.dodge_held = intent.dodge;
         self.jump_held = intent.jump;
         if jump {
@@ -2740,11 +2776,25 @@ impl SlayerTrack {
             .filter(|(_, started)| counter.wrapping_sub(*started) < ATTACK_RUN_RECORDS);
         if record.attack.released {
             let tapped = self.press.take().filter(|_| !aiming);
+            // Undying: a release after the heavy hold starts the heavy attack.
+            let heavy = running.and_then(|(attack, _)| {
+                stance?.held_release_after(attack, |records| self.reaches_release(records))
+            });
             if let Some(sequence) = self.release_follow_up.take() {
-                return self.start_attack(first_slot(sequence), counter, None);
+                let next = heavy.unwrap_or_else(|| first_slot(sequence));
+                return self.start_attack(next, counter, None);
             }
             tapped?;
-            let next = stance?.release_after(running?.0)?;
+            if let Some(next) = heavy.filter(|_| !aiming) {
+                return self.start_attack(next, counter, None);
+            }
+            let running = running?.0;
+            // Undying (T390): a click inside the light cast is the server's buffered re-cast,
+            // which starts the cast again at its link ([`SlayerTrack::server_cast`]).
+            if self.chain_cast.is_some_and(|(light, _)| light == running) {
+                return None;
+            }
+            let next = stance?.release_after(running)?;
             return self.start_attack(next, counter, None);
         }
         if aiming {
@@ -2787,12 +2837,22 @@ impl SlayerTrack {
     /// the records: a 20 Hz client's charge came 950 ms into the hold, and its heavy attacks
     /// stopped.
     fn reaches_hold(&self, frame_s: f32, records: u16) -> bool {
-        let hold =
-            (u64::from(records) * u64::from(ONE_RECORD_SHARE)).saturating_sub(HOLD_SHORT_SHARE);
+        let hold = Self::hold_share(records);
         let before = self
             .running_share
             .saturating_sub(u64::from(record_share(frame_s)));
         before < hold && hold <= self.running_share
+    }
+
+    /// Undying: whether the attack that runs has run `records` 30 Hz records, less half a
+    /// record ([`SlayerTrack::reaches_hold`]'s count).
+    fn reaches_release(&self, records: u16) -> bool {
+        Self::hold_share(records) <= self.running_share
+    }
+
+    /// The record share of `records` 30 Hz records, less half a record.
+    fn hold_share(records: u16) -> u64 {
+        (u64::from(records) * u64::from(ONE_RECORD_SHARE)).saturating_sub(HOLD_SHORT_SHARE)
     }
 
     /// Ends the attack that runs, in record `counter`, when no start followed it. A first-slot
@@ -3331,6 +3391,13 @@ impl SlayerTrack {
             cast: false,
         });
         self.ability_steps = Some(AbilitySteps::new(ability, &play.after, None));
+        self.ability_cast = play.cast.clone();
+    }
+
+    /// Undying (skillb): the legs stand still (no movement key, no stop under way): an ability
+    /// starts its standing form ([`AbilityPlay::form`]).
+    pub(super) fn stands(&self) -> bool {
+        self.locomotion == Locomotion::Idle
     }
 
     /// The first slot plays `first`, the full-body state of a weapon ability, from record
@@ -3365,7 +3432,8 @@ impl SlayerTrack {
     /// ability ends at the cast's retail end when it has one ([`AbilityCast`]). Live 2026-11-21:
     /// Rain of Arrows' shot sent Splinter Shot's `16=33 18=571 48=43` and no first slot, and the
     /// own client stayed in the aim.
-    pub(super) fn ability_cast(&mut self, ability: u32, play: &AbilityPlay) {
+    /// Undying (skillb): the cast is the one of the form the start played (`_play` is its row).
+    pub(super) fn ability_cast(&mut self, ability: u32, _play: &AbilityPlay) {
         let Some(on) = self
             .ability
             .as_mut()
@@ -3374,9 +3442,10 @@ impl SlayerTrack {
             return;
         };
         on.cast = true;
-        let Some(cast) = play.cast.as_ref() else {
+        let Some(cast) = self.ability_cast.take() else {
             return;
         };
+        let cast = &cast;
         let AbilityCast {
             first,
             slots,
@@ -3483,6 +3552,19 @@ impl SlayerTrack {
         self.upper_reaction_ends_ms = None;
     }
 
+    /// Undying (T390): the hit reaction's free point passed by `now_ms`, when a record arrived:
+    /// the record is free, as the attack keys are then (`SimWorld::end_free_reaction`); else
+    /// a press 1 ms after the free point and before the next own state started nothing.
+    pub(super) fn free_reaction_by(&mut self, now_ms: u64) {
+        if self
+            .reaction_free_ms
+            .is_some_and(|free_ms| now_ms >= free_ms)
+        {
+            self.reaction_free_ms = None;
+            self.locomotion = Locomotion::Stopping(reaction::STOP_RECORDS);
+        }
+    }
+
     /// A dodge broke the hit reaction out (`Dodge_Stunlock`): the player's records start states
     /// again at once, and the dodge's own state takes the reaction's place, so no reaction end
     /// goes out (Inferred: no retail breakout was mined).
@@ -3552,6 +3634,77 @@ impl SlayerTrack {
             self.stand_due = true;
         } else {
             self.rest_due = true;
+        }
+    }
+
+    /// Undying: the player's emote line named an emote of sequence `sequence` at `now_ms`: it
+    /// starts in the next own state as an interaction does (`13=1d`), and an emote of length
+    /// `length_ms` ends in the stance's stand that long after. Retail (`reports/recordings/
+    /// emotes.md`): the own start 31 to 52 ms after each of 145 lines, the other players' at
+    /// their lines in 298 of 302 cases; the end `13=1f 15=1081` after the length with no key
+    /// (74 emotes; others' ends within 150 ms of it in 55 of 95), else at a move, a jump, a
+    /// dodge, an attack or a hit.
+    ///
+    /// Undying (T203): an emote that `walks` (`Emote_RunningMan`, the `Emote_Walk_*` ones) keeps
+    /// `13=1d` while the move keys are down; a jump, a dodge, an attack or a hit ends it
+    /// (Observed, `1565680885385138217_Emotes`: `Emote_RunningMan 13=1d 15=4629` held 15.8 s
+    /// with the keys down, the player 20.8 m on, until the jump `13=14 15=686`).
+    pub(super) fn emoted(
+        &mut self,
+        sequence: u64,
+        now_ms: u64,
+        length_ms: Option<u64>,
+        walks: bool,
+    ) {
+        self.interacted(InteractPlay {
+            state: EMOTE_STATE,
+            sequence,
+            crouch: false,
+        });
+        self.emote_ends_ms = length_ms.map(|length| now_ms.saturating_add(length));
+        self.emote_walks = walks;
+    }
+
+    /// Undying (T203): a walking emote is on, or about to start.
+    fn walking_emote(&self) -> bool {
+        self.emote_walks
+            && self.interacting.is_some_and(|play| play.state == EMOTE_STATE)
+            && (self.played_state == Some(EMOTE_STATE) || self.interaction_due.is_some())
+    }
+
+    /// Undying (T203): whether the player may start an emote: on foot, out of the water and the
+    /// air, with no attack or ability of its own running (Inferred: no recording holds an emote
+    /// line refused; the retail client offers none there, and an emote state would cut them).
+    pub(super) fn may_emote(&self) -> bool {
+        self.ride == Ride::Foot
+            && self.swim == Swim::Out
+            && !self.in_air
+            && self.air.is_none()
+            && self.roll_s.is_none()
+            && self.ability.is_none()
+            && !self.keeps_attack()
+    }
+
+    /// Undying: the player asked for a musical performance: the next own state starts the
+    /// performance state with no sequence (`13=1c`, the client plays it); retail 9 of 9
+    /// creates, 16 to 85 ms after the 4891, refused ones too (`1520777389297369088_Music`).
+    pub(super) fn performing(&mut self) {
+        self.interacted(InteractPlay {
+            state: PERFORMANCE_STATE,
+            sequence: nw_messages::NO_SLAYER_SEQUENCE,
+            crouch: false,
+        });
+    }
+
+    /// Undying: the player left its performance (4881): the stance's stand follows while the
+    /// performance state still plays (retail 6 of 6 first leaves, `13=1f` 19 to 54 ms later;
+    /// the second leave of each pair started nothing).
+    pub(super) fn performance_over(&mut self) {
+        if self
+            .interacting
+            .is_some_and(|play| play.state == PERFORMANCE_STATE)
+        {
+            self.interaction_over();
         }
     }
 
@@ -3764,6 +3917,12 @@ impl SlayerTrack {
             };
             self.upper = Some(merge(self.upper.unwrap_or_default(), end));
         }
+        if self.emote_ends_ms.is_some_and(|ends_ms| state_ms >= ends_ms) {
+            self.emote_ends_ms = None;
+            if self.interacting.is_some_and(|play| play.state == EMOTE_STATE) {
+                self.interaction_over();
+            }
+        }
         if self.pull_ends_ms.is_some_and(|ends_ms| state_ms >= ends_ms) {
             self.pull_ends_ms = None;
             self.locomotion = Locomotion::Idle;
@@ -3843,6 +4002,35 @@ impl SlayerTrack {
         slots.at_seconds(f32::from(number.wrapping_sub(first)) * self.newest_frame_s)
     }
 
+    /// Undying (T390): the attack code started a light attack in record `counter`. While the
+    /// light cast of a second-slot stance plays from an earlier record, that start is the
+    /// cast's buffered re-cast at its link: the cast starts again in that record, with its state
+    /// and the record (child 17; the sequence alone would be no change), and its end counts from
+    /// there. Build 0020's fire staff spam: 137 shots, 111 casts seen, as the slayer waited for
+    /// the cast's end (35 records) and the attack code re-cast at its link (about 31). Retail:
+    /// no staff ledger here shows a re-cast (Unknown); Inferred from the rule that a shot
+    /// starts with its cast.
+    pub(super) fn server_cast(&mut self, counter: u16) {
+        let (Some((light, press)), Some((running, started))) = (self.chain_cast, self.running)
+        else {
+            return;
+        };
+        if running != light || started == counter || !counter_is_newer(counter, started) {
+            return;
+        }
+        self.running = Some((light, counter));
+        self.running_share = 0;
+        let change = SlotsChange {
+            second_state: Some(press.state),
+            second_sequence: Some(light.sequence),
+            marker: Some(press.marker),
+            ..SlotsChange::default()
+        };
+        if let Some(slots) = slots_of(change, counter) {
+            self.upper = Some(merge(self.upper.unwrap_or_default(), slots));
+        }
+    }
+
     /// What this tick's own state carries, once.
     pub(super) fn take_due(&mut self) -> SlayerDue {
         std::mem::take(&mut self.due)
@@ -3863,6 +4051,132 @@ impl SlayerTrack {
                 && self
                     .current
                     .is_some_and(|state| state.state.is_none() && state.second.is_some()))
+    }
+
+    /// Undying: an attack of the player runs ([`SlayerTrack::keeps_attack`]): a weapon key
+    /// waits for its end ([`super::SimWorld`] `hold_weapon_keys`).
+    pub(super) fn attack_runs(&self) -> bool {
+        self.keeps_attack()
+    }
+
+    /// Undying: something plays that a sim border would cut: the handoff waits for its end.
+    /// A looping emote does not hold it.
+    pub(super) fn crossing_busy(&self) -> bool {
+        self.keeps_attack()
+            || self.pending.is_some()
+            || self.follow_up.is_some()
+            || self.release_follow_up.is_some()
+            || self.roll_s.is_some()
+            || self.in_air
+            || self.air.is_some()
+            || self.reaction_due.is_some()
+            || self.reaction_free_ms.is_some()
+            || self.reaction_ends_ms.is_some()
+            || self.pull_due
+            || self.pull_ends_ms.is_some()
+            || self.interaction_due.is_some()
+            || self
+                .interacting
+                .is_some_and(|play| play.state != EMOTE_STATE)
+            || self.aimed_draw.is_some()
+            || self.shot_steps.is_some()
+            || self.held_shot.is_some()
+            || self.ability.is_some()
+            || self.loadout != LoadoutPlay::Closed
+            || self.posture_settle.is_some()
+            || self.land_settle.is_some()
+            || self.kneel_due
+            || self.stand_due
+            || matches!(self.ride, Ride::MountingUp { .. } | Ride::Dismounting { .. })
+    }
+
+    /// Undying: what a sim border carries to the taker ([`SlayerTrack::continue_from`]).
+    pub(super) fn carried(&self) -> nw_bus::CarriedSlayer {
+        nw_bus::CarriedSlayer {
+            attack_down: self.attack_down,
+            block_down: self.block_down,
+            alt_held: self.alt_held,
+            dodge_held: self.dodge_held,
+            jump_held: self.jump_held,
+            drawn: self.drawn,
+            drawn_stance: self.drawn_stance,
+            posture: match self.posture {
+                Posture::Stand => 0,
+                Posture::Crouch => 1,
+                Posture::Prone => 2,
+            },
+            moving: match self.locomotion {
+                Locomotion::Moving { back, state, .. } => Some((back, state)),
+                _ => None,
+            },
+            played_state: self.played_state,
+            riding: matches!(self.ride, Ride::Riding { .. }),
+            swim: match self.swim {
+                Swim::Out => 0,
+                Swim::Entered(_) | Swim::Floating => 1,
+                Swim::Stroking(..) => 2,
+            },
+        }
+    }
+
+    /// Undying: the taker of a handoff goes on from the giver's keys, posture, movement, swim
+    /// and ride (`rider`: the mount type's plays), so its next records start nothing again.
+    pub(super) fn continue_from(
+        &mut self,
+        carried: &nw_bus::CarriedSlayer,
+        rider: Option<RiderPlays>,
+    ) {
+        self.attack_down = carried.attack_down;
+        self.block_down = carried.block_down;
+        self.alt_held = carried.alt_held;
+        self.dodge_held = carried.dodge_held;
+        self.jump_held = carried.jump_held;
+        self.drawn = carried.drawn;
+        self.drawn_stance = carried.drawn_stance;
+        self.posture = match carried.posture {
+            1 => Posture::Crouch,
+            2 => Posture::Prone,
+            _ => Posture::Stand,
+        };
+        self.locomotion = carried.moving.map_or(Locomotion::Idle, |(back, state)| {
+            Locomotion::Moving {
+                back,
+                state,
+                start_s: None,
+            }
+        });
+        self.played_state = carried.played_state.or(self.played_state);
+        self.swim = match carried.swim {
+            1 => Swim::Floating,
+            2 => Swim::Stroking(swim::STROKE_SEQUENCE, 0.0),
+            _ => Swim::Out,
+        };
+        self.ride = match (carried.riding, rider) {
+            (true, Some(plays)) => Ride::Riding {
+                plays,
+                legs: if carried.moving.is_some() {
+                    RideLegs::Ride
+                } else {
+                    RideLegs::Idle
+                },
+                air: RideAir::Ground,
+            },
+            _ => Ride::Foot,
+        };
+    }
+
+    /// Undying: the first own state of a player that crossed a sim border: the client's clock
+    /// starts again ([`SlayerTrack::spawned`]), but its keys, posture, movement, swim and ride
+    /// go on.
+    pub(super) fn spawned_keeping(&mut self) {
+        let carried = self.carried();
+        let ride = self.ride;
+        self.spawned();
+        self.continue_from(&carried, None);
+        self.ride = ride;
+        if carried.played_state.is_none() {
+            self.played_state = Some(movement::IDLE_STATE);
+        }
     }
 
     /// The upper slot change of the next own state: a new one, else the last once more.
@@ -4027,6 +4341,20 @@ impl SlayerTrack {
     /// The state and sequence of its movement now, for the first card of a player who comes
     /// into view of it: its stand, move or stop in the stance of the weapon in its hand.
     pub(super) fn card_movement(&self) -> (u64, u64) {
+        // Undying (T390): in an attack, the attack (0014: 7 viewers got a card in a swing with
+        // the stand in it and saw no swing); its step states carry the time into it.
+        if self.keeps_attack()
+            && let (Some(state), Some(action)) = (self.played_state, self.remote_action)
+        {
+            return (state, action.sequence);
+        }
+        // Undying: in an emote, the emote (retail: 199 cards of other players came in one).
+        if let Some(play) = self.interacting
+            && play.state == EMOTE_STATE
+            && self.played_state == Some(EMOTE_STATE)
+        {
+            return (play.state, play.sequence);
+        }
         match self.ride {
             Ride::Riding {
                 plays,
@@ -4045,6 +4373,15 @@ impl SlayerTrack {
                 .locomotion
                 .current(self.set.unwrap_or(MoveSet::SHEATHED)),
         }
+    }
+
+    /// Undying (T370): its slayer state is an attack's (`13=08` or `0a`): a still body there
+    /// follows the camera (retail: 08 states 0.9 to 1.0 at the camera, [`super::facing`]).
+    pub(super) fn in_attack_state(&self) -> bool {
+        matches!(
+            self.played_state,
+            Some(CHAIN_ATTACK_STATE | ATTACK_PRESS_STATE)
+        )
     }
 
     /// Whether the players who see this one still get its floor bit set for its jump: the
@@ -4146,6 +4483,28 @@ const fn first_slot(sequence: u64) -> RunningAttack {
     }
 }
 
+/// Undying (T390): whether a first-slot state the client names in row 1 is an attack that runs
+/// ([`ATTACK_RUN_RECORDS`]): not a move, stop or stand of `set` or of the sheathed movement, a
+/// dodge, a jump or a landing. Live 2026-12-02/03: clients named `26/2090`, `26/2554`,
+/// `27/1923` and `27/1063` besides their attacks (`10`, `8`).
+fn names_attack(state: u64, set: MoveSet) -> bool {
+    let moves = [
+        set.start.0,
+        set.back_start.0,
+        set.stop.0,
+        set.restart.0,
+        set.idle.0,
+        set.short_stop.0,
+        movement::START_STATE,
+        movement::MOVE_STATE,
+        movement::IDLE_STATE,
+        DODGE_STATE,
+        JUMP_STATE,
+        LAND_STATE,
+    ];
+    !moves.contains(&state)
+}
+
 /// An attack the server starts in the state numbered `started`: retail's form of its starts and
 /// follow-ups (`14=06bd 15=8f07 17=06bd`: no state, the second slot started with it).
 const fn attack_start(started: u16, sequence: u64) -> SlayerState {
@@ -4234,6 +4593,16 @@ fn alt_end(stance: &StanceSequences) -> Option<SlotsChange> {
 /// The upper slots that `change` sends, started in record `counter`: a slot whose state or
 /// sequence goes out starts there, except the second slot without a state (retail's block sends
 /// child 18 alone). `None` when it sends nothing.
+/// Undying (T390): the light cast of second-slot stance `stance` (what a release starts after
+/// its press start) and that press start ([`SlayerTrack::server_cast`]).
+fn chain_cast_of(stance: &StanceSequences) -> Option<(RunningAttack, AttackPress)> {
+    let press = stance.press?;
+    if press.start.slot != AttackSlot::Second {
+        return None;
+    }
+    Some((stance.release_after(press.start)?, press))
+}
+
 fn slots_of(change: SlotsChange, counter: u16) -> Option<UpperSlots> {
     let slot = |state: Option<u64>, sequence: Option<u64>, starts: bool| SlotChange {
         state,
@@ -4334,6 +4703,7 @@ pub(crate) mod tests {
             releases: vec![AttackStep {
                 after: slot(at, press),
                 start: slot(at, light),
+                from_records: None,
             }],
             holds: charge
                 .map(|charge| AttackHold {
@@ -4673,6 +5043,24 @@ pub(crate) mod tests {
         assert_eq!(press.sequence, PRESS_START);
     }
 
+    /// A weapon key waits while an attack runs ([`SlayerTrack::attack_runs`]).
+    #[test]
+    fn an_attack_runs_from_its_start_for_its_records() {
+        let table = table();
+        let mut track = spawned();
+        let still = Intent::default();
+        assert!(!track.attack_runs());
+        track.record(keyed(100, still, PRESS, GREATSWORD), &table);
+        track.record(keyed(102, still, RELEASE, GREATSWORD), &table);
+        own_state(&mut track, 102);
+        assert!(track.attack_runs());
+        for counter in 103..103 + ATTACK_RUN_RECORDS + u16::from(ECHO_STATES) {
+            track.record(quiet_record(counter, still), &table);
+            own_state(&mut track, counter);
+        }
+        assert!(!track.attack_runs(), "over after its records");
+    }
+
     #[test]
     fn a_chain_the_server_opened_ends_with_its_marker_cleared() {
         let table = table();
@@ -4741,6 +5129,112 @@ pub(crate) mod tests {
             (end.second.state, end.second.sequence, end.marker),
             (Some(CAST_END_STATE), Some(CLEARED_SLOT), Some(CLEARED_SLOT))
         );
+    }
+
+    /// Undying (T390): build 0020's fire staff spam, 6 bots: 137 server casts and projectiles,
+    /// 111 slayer casts. The slayer started a new cast only after the running one ended
+    /// (`cast_end_records`, 35 records), while the attack code started the buffered re-cast at
+    /// the cast's link (967 + 33 ms, about 31 records): the others saw shots fly with no cast.
+    /// A click inside a running light cast starts nothing here; the server's re-cast starts it
+    /// again in its record, with the state and that record (a restart of the same sequence),
+    /// and its end counts from there. A gauntlet whose light follows itself
+    /// (`MagicGauntlet,Ice`: `104` after `104`) waits for the server's re-cast too.
+    #[test]
+    fn a_chained_cast_starts_with_the_server_s_re_cast() {
+        const RE_CAST: u16 = 233;
+        let staff = |chained: bool| {
+            let mut stance = StanceSequences {
+                cast_end_records: Some(CAST_END_RECORDS),
+                ..attacks(
+                    LIFE_STAFF,
+                    (AttackSlot::Second, CAST_START, CAST_STATE, CAST_MARKER),
+                    CAST_LIGHT,
+                    None,
+                )
+            };
+            if chained {
+                stance.releases.push(AttackStep {
+                    after: slot(AttackSlot::Second, CAST_LIGHT),
+                    start: slot(AttackSlot::Second, CAST_LIGHT),
+                    from_records: None,
+                });
+            }
+            PlayerSequences::of_parts(vec![stance], Vec::new())
+        };
+        for table in [staff(false), staff(true)] {
+            let mut track = spawned();
+            let still = Intent::default();
+            let drain = |track: &mut SlayerTrack, counter: u16| {
+                let mut all = Vec::new();
+                // Each change goes out in two own states (its echo): once here.
+                while let Some(slots) = own_state(track, counter).slots {
+                    if all.last() != Some(&slots) {
+                        all.push(slots);
+                    }
+                }
+                all
+            };
+            track.record(keyed(200, still, PRESS, LIFE_STAFF), &table);
+            track.record(keyed(203, still, RELEASE, LIFE_STAFF), &table);
+            // The server's own cast of the release record is the slayer's light already.
+            track.server_cast(203);
+            let first = drain(&mut track, 203);
+            assert_eq!(
+                first
+                    .iter()
+                    .filter(|slots| slots.second.sequence == Some(CAST_LIGHT))
+                    .count(),
+                1,
+                "{first:?}"
+            );
+            // A click inside the cast: nothing yet.
+            for counter in 204..RE_CAST {
+                let key = match counter {
+                    215 => PRESS,
+                    217 => RELEASE,
+                    _ => AttackKeyBits::default(),
+                };
+                track.record(keyed(counter, still, key, LIFE_STAFF), &table);
+                assert_eq!(drain(&mut track, counter), Vec::new(), "record {counter}");
+            }
+            track.record(
+                keyed(RE_CAST, still, AttackKeyBits::default(), LIFE_STAFF),
+                &table,
+            );
+            track.server_cast(RE_CAST);
+            let re_cast = drain(&mut track, RE_CAST);
+            let [slots] = &re_cast[..] else {
+                panic!("one re-cast: {re_cast:?}");
+            };
+            assert_eq!(
+                slots.second,
+                SlotChange {
+                    state: Some(CAST_STATE),
+                    started: Some(RE_CAST),
+                    sequence: Some(CAST_LIGHT),
+                }
+            );
+            assert_eq!(slots.marker, Some(CAST_MARKER));
+            // It ends its cast end after the re-cast, not after the first light.
+            for counter in RE_CAST + 1..RE_CAST + CAST_END_RECORDS {
+                track.record(
+                    keyed(counter, still, AttackKeyBits::default(), LIFE_STAFF),
+                    &table,
+                );
+                assert_eq!(drain(&mut track, counter), Vec::new(), "record {counter}");
+            }
+            let end_record = RE_CAST + CAST_END_RECORDS;
+            track.record(
+                keyed(end_record, still, AttackKeyBits::default(), LIFE_STAFF),
+                &table,
+            );
+            let end = drain(&mut track, end_record);
+            assert_eq!(
+                end.first().map(|slots| slots.second.state),
+                Some(Some(CAST_END_STATE)),
+                "{end:?}"
+            );
+        }
     }
 
     #[test]
@@ -5084,6 +5578,58 @@ pub(crate) mod tests {
         );
     }
 
+    /// Undying (T390): a viewer that gets this player's card while its attack runs gets the
+    /// attack's state and sequence in it (0014: 7 viewers got a card in a swing, with the stand
+    /// in it, and saw no swing); once the attack ran out, its movement again.
+    #[test]
+    fn the_card_of_a_player_in_an_attack_carries_the_attack() {
+        let table = table();
+        let still = Intent::default();
+        let mut track = spawned();
+        track.record(keyed(100, still, PRESS, GREATSWORD), &table);
+        let _ = own_state(&mut track, 100);
+        assert_eq!(track.card_movement(), (PRESS_STATE, PRESS_START));
+        track.record(keyed(101, still, RELEASE, GREATSWORD), &table);
+        let _ = own_state(&mut track, 101);
+        assert_eq!(track.card_movement(), (PRESS_STATE, LIGHT));
+        for counter in 102..102 + 2 * ATTACK_RUN_RECORDS {
+            track.record(keyed(counter, still, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        assert_eq!(track.card_movement().0, movement::IDLE_STATE);
+    }
+
+    /// Undying (T390): live 2026-12-03 (0014, player 4200): the press of record 875 came 1 ms
+    /// after its hit reaction's free point and before the next own state; the attack keys took
+    /// it, the slayer, freed only at that own state, started nothing, and the tap was lost. A
+    /// record that arrives after the free point is free.
+    #[test]
+    fn a_press_that_arrives_after_the_reaction_s_free_point_starts_the_press_start() {
+        const STARTED: u16 = 100;
+        const FREE_RECORDS: u16 = 10;
+        let table = table();
+        let still = Intent::default();
+        let mut track = spawned();
+        let reacted_ms = u64::from(STARTED) * TICK_MS - 1;
+        let free_ms = u64::from(FREE_RECORDS) * TICK_MS;
+        track.reacted(pull::SEQUENCE, reacted_ms, free_ms, 2 * free_ms);
+        let _ = own_state(&mut track, STARTED);
+        for counter in STARTED + 1..STARTED + FREE_RECORDS {
+            track.record(keyed(counter, still, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        let press_at = STARTED + FREE_RECORDS;
+        track.free_reaction_by(reacted_ms + free_ms + 1);
+        track.record(keyed(press_at, still, PRESS, GREATSWORD), &table);
+        let press = own_state(&mut track, press_at)
+            .state
+            .expect("the press start");
+        assert_eq!(
+            (press.state, press.sequence),
+            (Some(PRESS_STATE), PRESS_START)
+        );
+    }
+
     /// Retail (`retail-2026-11-19-towns-duels`): no stop came after 536 other players' attack
     /// starts; their next movement was a stand a median 866 ms after it. Live 2026-11-20: a stop
     /// 64 ms after a press start replaced it, and the others saw the body slide 1.2 m with no
@@ -5175,6 +5721,341 @@ pub(crate) mod tests {
             // After the stand's echo: 66 ms, inside retail's 15 to 234 ms.
             assert_eq!(next.started, Some(102), "{device}: after the stand's echo");
         }
+    }
+
+    /// Undying (T390): live 2026-12-03 00:30:00, player 1106: the client named its strafe start
+    /// `26/2554` in record 1922, pressed in 1940 and let go in 1944; the server swung C1 and sent
+    /// no start.
+    #[test]
+    fn a_move_the_client_names_does_not_hold_back_the_next_press_and_light() {
+        let table = table();
+        let mut track = spawned();
+        let still = Intent::default();
+        let strafe = Intent {
+            right: 1,
+            ..Intent::default()
+        };
+        track.record(
+            SlayerRecord {
+                action: Some(SlayerInput {
+                    sequence: 2554,
+                    state: 0x1a,
+                    second_state: 0xffff,
+                    second_sequence: 0,
+                }),
+                ..keyed(1922, strafe, HELD, GREATSWORD)
+            },
+            &table,
+        );
+        let _ = own_state(&mut track, 1922);
+        for counter in 1923..1940 {
+            track.record(keyed(counter, still, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        track.record(keyed(1940, still, PRESS, GREATSWORD), &table);
+        let press = own_state(&mut track, 1940).state.expect("the press start");
+        assert_eq!(
+            (press.state, press.started, press.sequence),
+            (Some(PRESS_STATE), Some(1940), PRESS_START)
+        );
+        for counter in 1941..1944 {
+            track.record(keyed(counter, still, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        track.record(keyed(1944, still, RELEASE, GREATSWORD), &table);
+        let light = own_state(&mut track, 1944).state.expect("the light attack");
+        assert_eq!(
+            (light.state, light.started, light.sequence),
+            (None, Some(1944), LIGHT)
+        );
+    }
+
+    /// Undying: the dagger with our rows over the pack table plays retail's chain (1539314111588990986
+    /// "Daggers cap", build 6017213): press `4808`, release `1185`; held 9 records `582`; the
+    /// client's C2 `5052` released `4851`.
+    #[test]
+    fn the_dagger_plays_its_mined_light_and_heavy_attacks() {
+        const DAGGER: &str = "1H_Melee,Dagger";
+        const PRESS_RECORD: u16 = 100;
+        let table = PlayerSequences::parse_with_overrides(
+            crate::combat::test_support::TEST_PLAYER_SEQUENCES,
+            nw_content::player_sequences::UNDYING_OVERRIDES,
+        )
+        .expect("table");
+        let still = Intent::default();
+
+        let mut track = spawned();
+        track.record(keyed(PRESS_RECORD, still, PRESS, DAGGER), &table);
+        let press = own_state(&mut track, PRESS_RECORD).state.expect("press");
+        assert_eq!(
+            (press.state, press.started, press.sequence),
+            (Some(PRESS_STATE), Some(PRESS_RECORD), 4808)
+        );
+        while own_state(&mut track, PRESS_RECORD).state.is_some() {}
+        for counter in PRESS_RECORD + 1..PRESS_RECORD + 9 {
+            track.record(keyed(counter, still, HELD, DAGGER), &table);
+            assert_eq!(own_state(&mut track, counter).state, None, "at {counter}");
+        }
+        track.record(keyed(PRESS_RECORD + 9, still, HELD, DAGGER), &table);
+        let heavy = own_state(&mut track, PRESS_RECORD + 9)
+            .state
+            .expect("heavy");
+        assert_eq!(
+            (heavy.started, heavy.sequence),
+            (Some(PRESS_RECORD + 9), 582)
+        );
+
+        let mut track = spawned();
+        track.record(keyed(PRESS_RECORD, still, PRESS, DAGGER), &table);
+        let _ = own_state(&mut track, PRESS_RECORD);
+        track.record(keyed(PRESS_RECORD + 2, still, RELEASE, DAGGER), &table);
+        let light = own_state(&mut track, PRESS_RECORD + 2).state.expect("C1");
+        assert_eq!(
+            (light.started, light.sequence),
+            (Some(PRESS_RECORD + 2), 1185)
+        );
+        while own_state(&mut track, PRESS_RECORD + 2).state.is_some() {}
+        let c2 = PRESS_RECORD + 12;
+        track.record(
+            SlayerRecord {
+                action: Some(SlayerInput {
+                    sequence: 5052,
+                    state: 0x000a,
+                    second_state: 0xffff,
+                    second_sequence: 0,
+                }),
+                ..keyed(c2, still, PRESS, DAGGER)
+            },
+            &table,
+        );
+        while own_state(&mut track, c2).state.is_some() {}
+        track.record(keyed(c2 + 2, still, RELEASE, DAGGER), &table);
+        let light = own_state(&mut track, c2 + 2).state.expect("C2");
+        assert_eq!((light.started, light.sequence), (Some(c2 + 2), 4851));
+    }
+
+    /// Undying: the table with our rows over it.
+    fn undying_table() -> PlayerSequences {
+        PlayerSequences::parse_with_overrides(
+            crate::combat::test_support::TEST_PLAYER_SEQUENCES,
+            nw_content::player_sequences::UNDYING_OVERRIDES,
+        )
+        .expect("table")
+    }
+
+    /// The sequence `track` starts in record `counter`, its own states drained.
+    fn started(track: &mut SlayerTrack, counter: u16) -> Option<u64> {
+        let first = own_state(track, counter).state.map(|state| state.sequence);
+        while own_state(track, counter).state.is_some() {}
+        first
+    }
+
+    /// Undying: a release after the heavy hold starts the heavy attack, as retail's: the sword's
+    /// `1595` released 9 to 19 records after its start sent `597` (20 of 20; ledger
+    /// 1515398218790207558 records 135 and 2456), at 1 to 8 records `473` (918 of 918).
+    #[test]
+    fn a_release_after_the_heavy_hold_starts_the_heavy_attack() {
+        const SWORD: &str = "1H_Melee,Sword";
+        const PRESS_RECORD: u16 = 100;
+        let table = undying_table();
+        let still = Intent::default();
+        let release_after = |held: u16| {
+            let mut track = spawned();
+            track.record(keyed(PRESS_RECORD, still, PRESS, SWORD), &table);
+            assert_eq!(started(&mut track, PRESS_RECORD), Some(1595));
+            for counter in PRESS_RECORD + 1..PRESS_RECORD + held {
+                track.record(keyed(counter, still, HELD, SWORD), &table);
+                assert_eq!(started(&mut track, counter), None, "at {counter}");
+            }
+            track.record(keyed(PRESS_RECORD + held, still, RELEASE, SWORD), &table);
+            started(&mut track, PRESS_RECORD + held)
+        };
+        assert_eq!(release_after(8), Some(473), "light");
+        assert_eq!(release_after(9), Some(597), "heavy");
+        assert_eq!(release_after(18), Some(597), "heavy");
+    }
+
+    /// Undying: a release in the light attack that the client named no step for starts the
+    /// next light, not the same one (pack table `458`->`458`; retail `479`, 17 of 17, ledger
+    /// 1549450211305328730).
+    #[test]
+    fn a_release_in_the_hatchet_light_starts_its_second_light() {
+        const HATCHET: &str = "1H_Melee,Axe,Throwable";
+        let table = undying_table();
+        let still = Intent::default();
+        let mut track = spawned();
+        track.record(keyed(100, still, PRESS, HATCHET), &table);
+        assert_eq!(started(&mut track, 100), Some(599));
+        track.record(keyed(102, still, RELEASE, HATCHET), &table);
+        assert_eq!(started(&mut track, 102), Some(458));
+        track.record(keyed(110, still, PRESS, HATCHET), &table);
+        assert_eq!(started(&mut track, 110), None, "a press in an attack starts none");
+        track.record(keyed(112, still, RELEASE, HATCHET), &table);
+        assert_eq!(started(&mut track, 112), Some(479));
+    }
+
+    /// Undying: dodges mined by direction and gear load: the dagger forward `4844` and left
+    /// `2077` (ledger 1539314111588990986 records 4083, 4050); the war hammer's light left `4826`
+    /// and medium left `1376` (8 and 38 seen).
+    #[test]
+    fn the_mined_dodges_play_by_direction_and_load() {
+        let table = undying_table();
+        let dodge = |tags: &str, forward: i8, right: i8, load| {
+            let intent = Intent {
+                forward,
+                right,
+                dodge: true,
+                ..Intent::default()
+            };
+            let mut track = spawned();
+            track.record(
+                SlayerRecord {
+                    load,
+                    ..keyed(100, intent, HELD, tags)
+                },
+                &table,
+            );
+            own_state(&mut track, 100).state.map(|state| state.sequence)
+        };
+        assert_eq!(dodge("1H_Melee,Dagger", 1, 0, DodgeLoad::Fast), Some(4844));
+        assert_eq!(dodge("1H_Melee,Dagger", 0, -1, DodgeLoad::Fast), Some(2077));
+        assert_eq!(dodge("2H_Melee,Warhammer", 0, -1, DodgeLoad::Fast), Some(4826));
+        assert_eq!(dodge("2H_Melee,Warhammer", 0, -1, DodgeLoad::Normal), Some(1376));
+        assert_eq!(dodge("MagicGauntlet,VoidGauntlet", 0, -1, DodgeLoad::Fast), Some(2149));
+    }
+
+    /// Undying: the dagger's drawn moves and block (ledger 1539314111588990986: start `26/2856`,
+    /// stop `2588`, stand `4072`; the block `37/5007` on `31/3187`, records 1844, 3931, 1496).
+    #[test]
+    fn the_dagger_moves_and_blocks_as_mined() {
+        let table = undying_table();
+        let dagger = table.stance(stance_key("1H_Melee,Dagger"));
+        let set = MoveSet::of(dagger, true, false, Posture::Stand);
+        assert_eq!(set.start, (26, 2856));
+        assert_eq!((set.stop.1, set.short_stop.1, set.idle.1), (2588, 1154, 4072));
+        // The life staff's stop held past the short stop: `1511` (428 seen, 750 ms median; the
+        // pack's `2403` is its short stop, 133 ms).
+        let staff = table.stance(stance_key("MagicStaff,Heal"));
+        let set = MoveSet::of(staff, true, false, Posture::Stand);
+        assert_eq!((set.stop.1, set.short_stop.1), (1511, 2403));
+        let block = MoveSet::of(dagger, true, true, Posture::Stand);
+        assert_eq!((block.idle, block.start), ((31, 3187), (27, 3420)));
+        let mut track = spawned();
+        let start = track.start_alt(dagger.expect("dagger")).expect("block");
+        assert_eq!(
+            (start.second_state, start.second_sequence),
+            (Some(37), Some(5007))
+        );
+    }
+
+    /// Undying (T390): a stance the sequence table has no row for (the dagger's pack row before
+    /// our overrides) gets no press start from the server, which has no sequence to send;
+    /// an attack its client names in row 1 still goes to the others in its state, as any
+    /// stance's does, so the client's own starts are never lost to the viewers.
+    #[test]
+    fn a_stance_without_sequences_relays_the_attack_its_client_names() {
+        const DAGGER: &str = "1H_Melee,Dagger";
+        let table = table();
+        let mut track = spawned();
+        let still = Intent::default();
+        track.record(keyed(300, still, PRESS, DAGGER), &table);
+        let pressed = own_state(&mut track, 300).state;
+        assert_ne!(
+            pressed.and_then(|state| state.state),
+            Some(PRESS_STATE),
+            "no press start without the stance's sequences"
+        );
+        let input = attack_record(301).action.expect("row 1");
+        track.record(
+            SlayerRecord {
+                action: Some(input),
+                ..keyed(301, still, HELD, DAGGER)
+            },
+            &table,
+        );
+        let _ = own_state(&mut track, 301)
+            .state
+            .expect("the client's attack");
+        let seen = track.remote_action().expect("the others' form");
+        assert_eq!(
+            (seen.state, seen.started, seen.sequence),
+            (Some(u64::from(input.state)), Some(301), input.sequence)
+        );
+    }
+
+    /// Undying (T376): the first swing while running shows on the other screens. Live
+    /// 2026-12-02/03: clients named their run start (`26/2090`) besides their attacks, and the
+    /// named run held the next press and release as an attack's for about 1.1 s: the server
+    /// swung and no start went to anyone (T390 fix A, build 0013). With the forward key held
+    /// all along, the press and the light start in their own records and the others get the
+    /// light.
+    #[test]
+    fn the_first_swing_while_running_starts_for_the_others() {
+        let table = table();
+        let mut track = spawned();
+        let run = Intent::of_keys(true, false, false, false);
+        track.record(
+            SlayerRecord {
+                action: Some(SlayerInput {
+                    sequence: 2090,
+                    state: 0x1a,
+                    second_state: 0xffff,
+                    second_sequence: 0,
+                }),
+                ..keyed(1922, run, HELD, GREATSWORD)
+            },
+            &table,
+        );
+        let _ = own_state(&mut track, 1922);
+        for counter in 1923..1940 {
+            track.record(keyed(counter, run, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        track.record(keyed(1940, run, PRESS, GREATSWORD), &table);
+        let press = own_state(&mut track, 1940).state.expect("the press start");
+        assert_eq!(
+            (press.state, press.started, press.sequence),
+            (Some(PRESS_STATE), Some(1940), PRESS_START)
+        );
+        for counter in 1941..1944 {
+            track.record(keyed(counter, run, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        track.record(keyed(1944, run, RELEASE, GREATSWORD), &table);
+        let light = own_state(&mut track, 1944).state.expect("the light attack");
+        assert_eq!(
+            (light.state, light.started, light.sequence),
+            (None, Some(1944), LIGHT)
+        );
+        let shown = track.remote_action().expect("what the others get");
+        assert_eq!((shown.started, shown.sequence), (Some(1944), LIGHT));
+    }
+
+    /// Undying (T390): an attack the client names still runs: a press in its records starts no
+    /// new chain.
+    #[test]
+    fn an_attack_the_client_names_still_holds_back_a_new_chain() {
+        let table = table();
+        let mut track = spawned();
+        let still = Intent::default();
+        track.record(
+            SlayerRecord {
+                weapon: weapon(GREATSWORD, true),
+                ..attack_record(100)
+            },
+            &table,
+        );
+        let _ = own_state(&mut track, 100);
+        for counter in 101..110 {
+            track.record(keyed(counter, still, HELD, GREATSWORD), &table);
+            let _ = own_state(&mut track, counter);
+        }
+        track.record(keyed(110, still, PRESS, GREATSWORD), &table);
+        let due = own_state(&mut track, 110);
+        assert!(
+            due.state.is_none_or(|state| state.started != Some(110)),
+            "no press start inside the named attack: {due:?}"
+        );
     }
 
     #[test]
@@ -6652,6 +7533,72 @@ pub(crate) mod tests {
         }
     }
 
+    /// T105 (move1): a jump pressed in the body's roll and a record off the floor in it do not
+    /// end the roll for the others; after the roll both start as before.
+    #[test]
+    fn a_jump_or_a_drop_in_the_body_s_roll_keeps_the_roll_for_the_others() {
+        let table = air_table();
+        let forward = Intent::of_keys(true, false, false, false);
+        let dodge = Intent {
+            dodge: true,
+            ..forward
+        };
+        let jump = Intent {
+            jump: true,
+            ..forward
+        };
+        for case in ["jump", "drop"] {
+            let record = |counter: u16, intent: Intent, dodging: bool, airborne: bool| SlayerRecord {
+                weapon: weapon(GREATSWORD, false),
+                dodging,
+                airborne,
+                falling: airborne,
+                ..quiet_record(counter, intent)
+            };
+            let mut track = spawned();
+            track.record(record(400, forward, false, false), &table);
+            starts(&mut track, 400, 400);
+            track.record(record(401, dodge, false, false), &table);
+            assert_eq!(
+                starts(&mut track, 401, 401).last().map(|start| start.0),
+                Some(Some(DODGE_STATE)),
+                "{case}"
+            );
+            let mut seen = Vec::new();
+            for counter in 402..412 {
+                let (intent, airborne) = match case {
+                    "jump" => (if counter >= 405 { jump } else { forward }, false),
+                    _ => (forward, counter == 405),
+                };
+                track.record(record(counter, intent, true, airborne), &table);
+                seen.extend(starts(&mut track, counter, counter));
+            }
+            assert!(
+                seen.iter().all(|start| start.0 == Some(DODGE_STATE)),
+                "{case}: the roll goes on: {seen:?}"
+            );
+            // After the roll: a jump at a new press, a fall off the floor.
+            track.record(record(412, forward, false, false), &table);
+            starts(&mut track, 412, 412);
+            let after = if case == "jump" {
+                record(413, jump, false, false)
+            } else {
+                record(413, forward, false, true)
+            };
+            track.record(after, &table);
+            let started = starts(&mut track, 413, 414);
+            let expected = if case == "jump" {
+                air::SHEATHED_JUMP
+            } else {
+                air::SHEATHED_FALL
+            };
+            assert!(
+                started.iter().any(|start| start.1 == expected),
+                "{case} after the roll: {started:?}"
+            );
+        }
+    }
+
     /// Retail `retail-2026-11-19-towns-duels`: a dodge with the marker set carried `48=00`
     /// (165 of 166) and cleared child 41's bit `0x02` for 400 ms (251 dodges); ours sent
     /// neither.
@@ -6950,6 +7897,130 @@ pub(crate) mod tests {
             (Some(movement::IDLE_STATE), movement::IDLE_SEQUENCE, None)
         );
         assert_eq!(track.remote_posture(), AlcPosture::Stand);
+    }
+
+    /// Retail `1565680885385138217_Emotes`: the wave `13=1d 15=1720` 36 ms after its line and
+    /// `13=1f 15=1081` 2,452 ms after its start; a dance `13=1d 15=883` played until the run
+    /// `13=1a 15=2794`. A player who comes into view in an emote gets it on its card.
+    #[test]
+    fn an_emote_plays_for_its_length_then_stands_and_a_move_ends_a_dance() {
+        const WAVE: u64 = 1720;
+        const WAVE_MS: u64 = 2452;
+        const DISCO: u64 = 883;
+        let table = table();
+        let mut track = spawned();
+        track.record(quiet_record(900, Intent::default()), &table);
+        own_state(&mut track, 900);
+        track.emoted(WAVE, 900 * TICK_MS, Some(WAVE_MS), false);
+        let wave = own_state(&mut track, 901).state.expect("the wave");
+        assert_eq!(
+            (wave.state, wave.sequence, wave.second),
+            (Some(EMOTE_STATE), WAVE, None)
+        );
+        assert_eq!(
+            track.remote_action().map(|state| (state.state, state.sequence)),
+            Some((Some(EMOTE_STATE), WAVE))
+        );
+        assert_eq!(track.card_movement(), (EMOTE_STATE, WAVE));
+        let mut number = 902;
+        let stand = loop {
+            if let Some(state) = own_state(&mut track, number).state
+                && state.state != Some(EMOTE_STATE)
+            {
+                break (number, state);
+            }
+            number += 1;
+            assert!(number < 1100, "the wave never ended");
+        };
+        assert_eq!(
+            (stand.1.state, stand.1.sequence),
+            (Some(movement::IDLE_STATE), movement::IDLE_SEQUENCE)
+        );
+        let ended_ms = u64::from(stand.0) * TICK_MS - 900 * TICK_MS;
+        assert!(
+            (WAVE_MS..WAVE_MS + TICK_MS).contains(&ended_ms),
+            "{ended_ms} ms"
+        );
+        assert_ne!(track.card_movement().0, EMOTE_STATE);
+
+        let forward = Intent::of_keys(true, false, false, false);
+        let at = stand.0 + 2;
+        track.record(quiet_record(at, Intent::default()), &table);
+        own_state(&mut track, at);
+        track.emoted(DISCO, u64::from(at) * TICK_MS, None, false);
+        let disco = own_state(&mut track, at + 1).state.expect("the dance");
+        assert_eq!((disco.state, disco.sequence), (Some(EMOTE_STATE), DISCO));
+        track.record(quiet_record(at + 2, forward), &table);
+        let run = own_state(&mut track, at + 2).state.expect("the run");
+        assert_eq!(run.state, Some(movement::START_STATE));
+        assert_ne!(track.card_movement().0, EMOTE_STATE);
+    }
+
+    /// Retail `1565680885385138217_Emotes`: `Emote_RunningMan 13=1d 15=4629` held 15.8 s with
+    /// the move keys down; the player may not start an emote in the air.
+    #[test]
+    fn a_walking_emote_keeps_playing_while_the_player_moves() {
+        const RUNNING_MAN: u64 = 4629;
+        let table = table();
+        let mut track = spawned();
+        assert!(track.may_emote());
+        track.record(quiet_record(900, Intent::default()), &table);
+        own_state(&mut track, 900);
+        track.emoted(RUNNING_MAN, 900 * TICK_MS, None, true);
+        let started = own_state(&mut track, 901).state.expect("the emote");
+        assert_eq!(
+            (started.state, started.sequence),
+            (Some(EMOTE_STATE), RUNNING_MAN)
+        );
+        let forward = Intent::of_keys(true, false, false, false);
+        for number in 902..960 {
+            track.record(quiet_record(number, forward), &table);
+            if let Some(state) = own_state(&mut track, number).state {
+                assert_eq!(state.state, Some(EMOTE_STATE), "record {number}");
+            }
+        }
+        assert_eq!(track.card_movement(), (EMOTE_STATE, RUNNING_MAN));
+        let in_air = SlayerTrack {
+            in_air: true,
+            ..SlayerTrack::default()
+        };
+        assert!(!in_air.may_emote());
+    }
+
+    /// Retail `1520777389297369088_Music`: `13=1c 14=015f` with no 15 after the create (4891),
+    /// `13=1f` after the leave (4881); a second leave starts nothing.
+    #[test]
+    fn a_performance_shows_its_state_without_a_sequence_until_the_leave() {
+        let table = table();
+        let mut track = spawned();
+        track.record(quiet_record(900, Intent::default()), &table);
+        own_state(&mut track, 900);
+        track.performing();
+        let performance = own_state(&mut track, 901).state.expect("the performance");
+        assert_eq!(
+            (performance.state, performance.sequence, performance.second),
+            (
+                Some(PERFORMANCE_STATE),
+                nw_messages::NO_SLAYER_SEQUENCE,
+                None
+            )
+        );
+        track.performance_over();
+        let stand = own_state(&mut track, 902).state.expect("the stand");
+        assert_eq!(
+            (stand.state, stand.sequence),
+            (Some(movement::IDLE_STATE), movement::IDLE_SEQUENCE)
+        );
+        track.performance_over();
+        for number in 903..906 {
+            assert!(
+                own_state(&mut track, number)
+                    .state
+                    .is_none_or(|state| state.state != Some(movement::IDLE_STATE)
+                        || state.started != Some(number)),
+                "a second leave starts nothing"
+            );
+        }
     }
 
     #[test]
@@ -7478,6 +8549,22 @@ pub(crate) mod tests {
         );
     }
 
+    /// Undying (T451): a sim border waits for the kneel and for the stand after it, so the
+    /// taker's client does not keep the kneel's pose after a fast travel.
+    #[test]
+    fn a_border_waits_for_the_kneel_and_its_stand() {
+        let mut track = spawned();
+        own_state(&mut track, 10);
+        assert!(!track.crossing_busy());
+        track.kneel();
+        assert!(track.crossing_busy(), "kneel due");
+        own_state(&mut track, 11);
+        track.stand();
+        assert!(track.crossing_busy(), "stand due");
+        own_state(&mut track, 12);
+        assert!(!track.crossing_busy(), "stood up");
+    }
+
     #[test]
     fn the_end_of_a_channel_stands_the_player_still_unless_it_moves() {
         /// The retail arrival's state (`13=1f 14=409b 15=b910 16=2d 17=409b 18=00`).
@@ -7627,6 +8714,7 @@ pub(crate) mod tests {
             after: Vec::new(),
             cast: None,
             seen: 15,
+            forms: Vec::new(),
         }
     }
 
@@ -7656,6 +8744,7 @@ pub(crate) mod tests {
                 ..AbilityCast::default()
             }),
             seen: 417,
+            forms: Vec::new(),
         }
     }
 
@@ -7951,6 +9040,26 @@ pub(crate) mod tests {
             Some(PRESS_RECORD),
             "a start the client named before the press is not this one"
         );
+    }
+
+    /// The cast is the one of the form the start played, whatever row the cast names.
+    #[test]
+    fn a_cast_sends_the_cast_of_the_started_form() {
+        let table = table();
+        let mut track = spawned();
+        assert!(track.stands(), "a spawned body stands");
+        track.record(quiet_record(PRESS_RECORD, Intent::default()), &table);
+        let mut started = sacred_ground();
+        if let Some(cast) = started.cast.as_mut() {
+            cast.slots.second_sequence = Some(5000);
+        }
+        track.ability_started(GROUND, &started, PRESS_RECORD);
+        own_state(&mut track, PRESS_RECORD + 1);
+        let click = PRESS_RECORD + 18;
+        track.record(quiet_record(click, Intent::default()), &table);
+        track.ability_cast(GROUND, &sacred_ground());
+        let cast = own_state(&mut track, click + 1).slots.expect("the cast");
+        assert_eq!(cast.second.sequence, Some(5000));
     }
 
     #[test]
@@ -9222,5 +10331,85 @@ pub(crate) mod tests {
             "ability stays pending: {:?}",
             track.pending
         );
+    }
+
+    /// Undying: a sim border carries the keys, the posture, the movement, the swim and the
+    /// ride: the taker's first records start nothing again, and its first own state keeps them.
+    #[test]
+    fn a_crossing_keeps_the_keys_posture_movement_and_ride() {
+        let horse = crate::combat::test_support::test_player_sequences()
+            .rider("Horse")
+            .expect("the horse");
+        let old = SlayerTrack {
+            attack_down: true,
+            block_down: true,
+            alt_held: true,
+            jump_held: true,
+            drawn: true,
+            drawn_stance: Some(3),
+            posture: Posture::Crouch,
+            locomotion: Locomotion::Moving {
+                back: false,
+                state: 0x1b,
+                start_s: None,
+            },
+            played_state: Some(0x1b),
+            swim: Swim::Floating,
+            ride: Ride::Riding {
+                plays: horse,
+                legs: RideLegs::Ride,
+                air: RideAir::Ground,
+            },
+            ..SlayerTrack::default()
+        };
+        let mut new = SlayerTrack::default();
+        new.continue_from(&old.carried(), Some(horse));
+        assert_eq!(new.carried(), old.carried());
+        assert_eq!(new.ride, old.ride, "it rides on");
+        new.spawned_keeping();
+        assert_eq!(new.carried(), old.carried(), "the first own state keeps them");
+        assert_eq!(new.ride, old.ride);
+        let mut foot = SlayerTrack::default();
+        foot.continue_from(&old.carried(), None);
+        assert_eq!(foot.ride, Ride::Foot, "no plays, no ride");
+    }
+
+    /// Undying: an action that plays holds the handoff; a looping emote does not.
+    #[test]
+    fn an_action_that_plays_holds_a_crossing() {
+        assert!(!SlayerTrack::default().crossing_busy());
+        for busy in [
+            SlayerTrack {
+                roll_s: Some(0.1),
+                ..SlayerTrack::default()
+            },
+            SlayerTrack {
+                in_air: true,
+                ..SlayerTrack::default()
+            },
+            SlayerTrack {
+                reaction_free_ms: Some(1),
+                ..SlayerTrack::default()
+            },
+            SlayerTrack {
+                interacting: Some(InteractPlay {
+                    state: INTERACTION_STATE,
+                    sequence: 1,
+                    crouch: false,
+                }),
+                ..SlayerTrack::default()
+            },
+        ] {
+            assert!(busy.crossing_busy(), "{busy:?}");
+        }
+        let emote = SlayerTrack {
+            interacting: Some(InteractPlay {
+                state: EMOTE_STATE,
+                sequence: 1,
+                crouch: false,
+            }),
+            ..SlayerTrack::default()
+        };
+        assert!(!emote.crossing_busy());
     }
 }

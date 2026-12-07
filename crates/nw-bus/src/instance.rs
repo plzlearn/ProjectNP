@@ -274,6 +274,10 @@ pub struct InstanceStay {
     /// does not carry it (not saved): a player who comes back to a match is no participant.
     #[serde(default)]
     pub seat: Option<ArenaSeat>,
+    /// Undying (T060): the layer of the open world it goes back to. Not saved: a join takes the
+    /// layer the director places the player on.
+    #[serde(default = "crate::layer::first_layer")]
+    pub return_layer: u16,
 }
 
 /// A player's seat in an arena match.
@@ -376,6 +380,7 @@ mod tests {
                 }),
                 activated_ns: 1_792_670_400_250_000_000,
                 mutation_difficulty: Some(2),
+                return_layer: 2,
                 seat: Some(ArenaSeat { team: 1, place: 2 }),
             }),
             ..PlayerArena::default()

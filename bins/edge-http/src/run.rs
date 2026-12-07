@@ -25,7 +25,7 @@ use nw_db::{
 use nw_login::cms::{CmsError, CmsObjects};
 use nw_login::config::{EdgeConfig, EdgeConfigError, load_edge_config};
 use nw_login::discord::{DiscordError, DiscordHttp, is_discord_id};
-use nw_login::game::GameState;
+use nw_login::game::{GameState, WORLD_LIST_CACHE, WorldListCache};
 use nw_login::host::{ServiceRouters, edge_router};
 use nw_login::install_crypto_provider;
 use nw_login::launcher::LauncherState;
@@ -50,7 +50,7 @@ const SHUTDOWN_GRACE_SECONDS: u64 = 10;
 /// Path of the Prometheus scrape route on the metrics listener.
 const METRICS_PATH: &str = "/metrics";
 /// The user agent of this server's requests to the website.
-const USER_AGENT: &str = concat!("blighted-edge-http/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("undying-edge-http/", env!("CARGO_PKG_VERSION"));
 
 /// Failure while starting or running `edge-http`.
 #[derive(Debug, thiserror::Error)]
@@ -331,12 +331,21 @@ async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunErro
     }
     let build =
         load_client_build(&config.shop.client_build_config).map_err(RunError::ClientBuild)?;
-    let store = Arc::new(StoreTable::load(
-        &ContentLayout::open(content_dir(), &build)?.file(STORE),
-    )?);
-    if store.mounts.is_empty() {
-        tracing::warn!("the store table has no mounts: the store sells nothing");
+    let mut store = StoreTable::load(&ContentLayout::open(content_dir(), &build)?.file(STORE))?;
+    // Undying earn store: a free store owns every sold cosmetic too.
+    if config.shop.all_cosmetics_free {
+        store.free_all();
     }
+    if store.mounts.is_empty() && store.offers.is_empty() {
+        tracing::warn!("the store table has no offers: the store sells nothing");
+    }
+    tracing::info!(
+        offers = store.offers.len(),
+        locked = store.locked.len(),
+        free = store.cosmetics.len(),
+        "store table"
+    );
+    let store = Arc::new(store);
     let tls = RustlsConfig::from_config(Arc::new(server_config(&config)?));
     let aws_mirror_certificate_pem = mirror_certificate_pem(&config.aws_mirror)?.into();
     let (global, worlds) = connect_all(&config, &secrets.database_passwords)
@@ -362,6 +371,13 @@ async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunErro
         .map(|world| world.id)
         .zip(worlds)
         .collect();
+    if secrets.pii_key.is_none()
+        && config.auth.mode == nw_protocol::launcher_api::AuthMode::Password
+    {
+        tracing::warn!(
+            "NW_SECRET_PII_KEY is not set: sign-up is refused and login addresses are not recorded"
+        );
+    }
     let shared_config = Arc::new(config.clone());
     let launcher = LauncherState {
         config: Arc::clone(&shared_config),
@@ -372,6 +388,7 @@ async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunErro
         discord,
         hasher: PasswordHasher::new(config.auth.argon2_parallel)?,
         aws_mirror_certificate_pem,
+        pii: secrets.pii_key.clone(),
     };
     let services = ServiceRouters::on_postgres(
         &global,
@@ -389,6 +406,7 @@ async fn serve_async(config: EdgeConfig, secrets: Secrets) -> Result<(), RunErro
         limits: valkey.clone(),
         queue: valkey,
         signing_key: secrets.signing_key,
+        world_list: WorldListCache::new(WORLD_LIST_CACHE),
     };
     let app = with_limits(
         edge_router(launcher, game, services),

@@ -80,6 +80,7 @@ pub fn edge_app(
         discord: None::<DiscordHttp>,
         hasher: PasswordHasher::new(ONE_HASH_AT_A_TIME).expect("hasher"),
         aws_mirror_certificate_pem: TEST_AWS_MIRROR_CERTIFICATE_PEM.into(),
+        pii: Some(crate::pii::PiiKey::from_hex(crate::pii::TEST_KEY_HEX).expect("test key")),
     };
     let game = GameState {
         config,
@@ -88,6 +89,7 @@ pub fn edge_app(
         limits: valkey.clone(),
         queue: valkey,
         signing_key: test_signing_key(),
+        world_list: crate::game::WorldListCache::default(),
     };
     edge_router(
         launcher,

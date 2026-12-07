@@ -14,7 +14,6 @@ use crate::items::FullList;
 use crate::lookups::{LOBBY_COUNT_SLOTS, LOBBY_COUNTS_TYPE_INDEX, REQUEST_LOBBY_COUNTS_TYPE_INDEX};
 use crate::payload::{BundleMember, MemberState};
 use crate::slots::{read_children_64, read_slot_byte, write_children_64};
-use crate::social::players::ICON_LEN;
 use crate::social::text::{CharacterRef, read_text, write_text};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
@@ -112,6 +111,12 @@ pub const GROUP_FINDER_CREATE_SOURCE: u8 = 1;
 /// `platform_id_kind` when a member has no platform id (Observed: `0xffff_ffff` in
 /// `Playthrough_Part_01` 3032.841 s).
 pub const NO_PLATFORM_ID_KIND: u32 = u32::MAX;
+
+/// Bytes after the gear score of a Group Finder member card: 37 in every retail card (21 bodies
+/// of class 1091 in `07-Tempests_Heart` and `EXP-Mysteries-of-the-Deep-Get`, both cards of the
+/// 2010 in `Playthrough_Part_01`). Inferred from the values: five `u32` (5 to 500), two `u16`,
+/// two CRC-32 words, a `u16` and three zero bytes; meaning Unknown.
+pub const MEMBER_CARD_TAIL_LEN: usize = 37;
 
 /// Maximum role sets in `3509` (`FUN_1434084c0`: `uVar3 < 6`).
 const MAX_ROLE_SETS: usize = 5;
@@ -255,8 +260,8 @@ pub struct GroupFinderMemberBlob {
     pub level: u32,
     /// Character gear score.
     pub gear_score: u32,
-    /// `PlayerIconData` (37 bytes).
-    pub icon: [u8; ICON_LEN],
+    /// The bytes after the gear score, as on the wire ([`MEMBER_CARD_TAIL_LEN`]).
+    pub tail: [u8; MEMBER_CARD_TAIL_LEN],
 }
 
 impl GroupFinderMemberBlob {
@@ -272,8 +277,7 @@ impl GroupFinderMemberBlob {
         let role = reader.u8()?;
         let level = reader.u32()?;
         let gear_score = reader.u32()?;
-        let mut icon = [0u8; ICON_LEN];
-        icon.copy_from_slice(reader.bytes(ICON_LEN)?);
+        let tail = reader.array()?;
         Ok(Self {
             character_id,
             platform_id_kind,
@@ -281,7 +285,7 @@ impl GroupFinderMemberBlob {
             role,
             level,
             gear_score,
-            icon,
+            tail,
         })
     }
 
@@ -298,7 +302,7 @@ impl GroupFinderMemberBlob {
             .u8(self.role)
             .u32(self.level)
             .u32(self.gear_score)
-            .bytes(&self.icon);
+            .bytes(&self.tail);
         Ok(())
     }
 }
@@ -1233,7 +1237,45 @@ impl GroupFinderPush {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gear::tests::hex;
     use crate::social::{SocialCall, SocialPush, assert_calls_round_trip};
+
+    /// The retail 2010 of `Playthrough_Part_01` (3032.841 s) with its ids, platform id and
+    /// title replaced: two member cards, each with the 37-byte tail after the gear score.
+    #[test]
+    fn the_retail_get_group_answer_reads_to_its_end_and_writes_back() {
+        let args = hex(concat!(
+            "42424242424242424242424242424242",
+            "0100006a64c798000000000000001900000064001c00",
+            "177878787878787878787878787878787878787878787878",
+            "18dfabe1a9bec4e8",
+            "02",
+            "2430303030303030302d303030302d343030302d383030302d303030303030303030303031",
+            "0000000e1331313131313131313131313131313131313131",
+            "030000001900000090",
+            "0000001400000005000000140000006b00000005000c000bc7ea8ff881575cbb0000000000",
+            "2430303030303030302d303030302d343030302d383030302d303030303030303030303032",
+            "ffffffff00",
+            "0300000046000001ee",
+            "0000006400000064000000ce0000006800000019000e0013c7ea8ff8af42a7f20002000000",
+        ));
+        assert_eq!(args.len(), 282 - 16);
+        let push = SocialPush::decode_args(GET_GROUP_SUCCESS_TYPE_INDEX, &args)
+            .expect("a group finder push")
+            .expect("reads to its end");
+        let SocialPush::GroupFinder(GroupFinderPush::GetGroupSuccess { members, .. }) = &push
+        else {
+            panic!("{push:?}");
+        };
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| (m.level, m.gear_score))
+                .collect::<Vec<_>>(),
+            [(0x19, 0x90), (0x46, 0x1ee)]
+        );
+        assert_eq!(push.encode_args().expect("encode"), args);
+    }
 
     const HEADER: FacetHeader = FacetHeader {
         target: 0x0102_0304_0506_0708,
@@ -1261,7 +1303,7 @@ mod tests {
             role: 3,
             level: 65,
             gear_score: 700,
-            icon: [0x11; ICON_LEN],
+            tail: [0x11; MEMBER_CARD_TAIL_LEN],
         }
     }
 

@@ -174,6 +174,11 @@ impl ChartRules {
         self.charted.get(&area).map(String::as_str)
     }
 
+    /// Every `ChartedAchievement` (the game master line `!chart`).
+    pub fn charted_achievements(&self) -> impl Iterator<Item = &str> {
+        self.charted.values().map(String::as_str)
+    }
+
     /// The territory that `id` names: itself for a territory, else the territory the area or
     /// point of interest lies in; `None` for an id of neither.
     pub fn territory_of(&self, id: u32) -> Option<u32> {

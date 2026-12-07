@@ -6,11 +6,11 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nw_bus::{
-    AccountBalances, Admit, AdmitReply, Bus, CarriedItem, CarriedMount, HomeRecord, HousingItem,
-    InstanceStay, ItemLookState, ItemPlace, ItemState, Join, LootLimitCount, MOB_ENTITY_BASE,
-    OwnedHome, PlacedCamp, PlayerArena, PlayerInventory, PlayerMounts, PlayerProgression,
-    PlayerQuests, PlayerTravel, Point, QuestRun, SavedLoadout, SimSlot, StaffHolds, StoredItem,
-    StoredPoint, subject,
+    AccountBalances, Admit, AdmitReply, Bus, CarriedItem, CarriedMount, GroupSims, GroupSimsQuery,
+    HomeRecord, HousingItem, InstanceStay, ItemLookState, ItemPlace, ItemState, Join,
+    LootLimitCount, MOB_ENTITY_BASE, OwnedHome, PlacedCamp, PlayerArena, PlayerInventory,
+    PlayerMounts, PlayerProgression, PlayerQuests, PlayerTravel, Point, QuestRun, SavedLoadout,
+    SimSlot, StaffHolds, StoredItem, StoredPoint, subject,
 };
 use nw_db::{
     AdminRank, PgPool, SEASON_PASS_PROGRESSION, SavedAccountSeason, SavedArena, SavedInventory,
@@ -20,12 +20,16 @@ use nw_db::{
     character_inventory, character_items, character_position, character_progression,
     character_quests, next_entity_number, wallet,
 };
+use nw_content::instances::{CAPTURE_THE_FLAG_GAME_MODE, OUTPOST_RUSH_GAME_MODE};
 use nw_login::look::{saved_backstory, saved_look};
-use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
+use nw_login::queue::QueueStore;
+use nw_sim_core::{Position, StartBeach, TUTORIAL_FOLDER, TUTORIAL_START};
 use uuid::Uuid;
 
 use crate::instances::InstanceTable;
-use crate::sims::Assignment;
+use crate::layers::{
+    AreaLoad, LayerHints, LayerSettings, LayerTables, choose_home_layer, choose_layer,
+};
 
 /// Longest wait for one read of an account's admin rank, age and store entitlements.
 const RANK_READ_TIMEOUT: Duration = Duration::from_millis(300);
@@ -61,6 +65,8 @@ pub struct JoinContext {
     pub ranks: Option<PgPool>,
     /// NATS.
     pub bus: Bus,
+    /// Undying: who goes straight to the open world while the tutorial is on.
+    pub tutorial_skip: TutorialSkip,
 }
 
 /// Why a join was refused.
@@ -162,6 +168,62 @@ pub fn starts_in_tutorial(saved: Option<&SavedPosition>) -> bool {
     saved.is_none_or(|saved| saved.level == TUTORIAL_FOLDER)
 }
 
+/// Undying (T334): the characters that go straight to the open world while the tutorial is on
+/// (`[tutorial_skip]` of the director's configuration). The default skips nobody.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TutorialSkip {
+    /// Characters whose name starts with one of these (any case), such as the bot fleets'
+    /// character prefix.
+    #[serde(default)]
+    pub character_prefixes: Vec<String>,
+    /// Every character of an account with the game master rank.
+    #[serde(default)]
+    pub game_masters: bool,
+    /// Undying (intro1): every new character skips the tutorial and starts on a start beach
+    /// with what the tutorial gives (the sim's fresh start); no tutorial sim is needed.
+    #[serde(default)]
+    pub everyone: bool,
+}
+
+impl TutorialSkip {
+    /// Whether the character named `name` skips the tutorial; `game_master` for an account
+    /// with the game master rank.
+    pub fn skips(&self, name: &str, game_master: bool) -> bool {
+        self.everyone
+            || (self.game_masters && game_master)
+            || self.character_prefixes.iter().any(|prefix| {
+                !prefix.is_empty()
+                    && name
+                        .get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+    }
+}
+
+/// Undying (intro1): the start beach of a new character with entity number `entity` that skips
+/// the tutorial: of the beaches `room` covers, the one with the most room; on a tie the beaches
+/// in turn by entity number (retail's pick: Unknown; the tutorial exit rolls one of them).
+pub fn skip_beach(entity: u64, room: impl Fn(Position) -> Option<u32>) -> Option<Position> {
+    let starts: Vec<(Position, u32)> = StartBeach::ALL
+        .iter()
+        .filter_map(|beach| Some((beach.start(), room(beach.start())?)))
+        .collect();
+    let count = u64::try_from(starts.len()).ok().filter(|count| *count > 0)?;
+    // The remainder is below the length, so it fits usize.
+    let first = (entity % count) as usize;
+    starts
+        .iter()
+        .cycle()
+        .skip(first)
+        .take(starts.len())
+        .fold(None, |best: Option<(Position, u32)>, next| match best {
+            Some(best) if best.1 >= next.1 => Some(best),
+            _ => Some(*next),
+        })
+        .map(|(start, _)| start)
+}
+
 /// Where a character that has an instance stay joins.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StayRoute {
@@ -172,17 +234,31 @@ pub enum StayRoute {
     Return(Position),
 }
 
+/// The arena game mode (`Arena3v3`, its `GameModeID` and activity type).
+const ARENA_GAME_MODE: &str = "Arena3v3";
+
+/// Undying (T373): whether `game_mode` is a matched PvP mode (arena, Outpost Rush, capture the
+/// flag). A login never goes back into one: its seat is not saved, so it would come back as no
+/// participant, and the match may already be in its `Cleanup`.
+fn is_match_mode(game_mode: &str) -> bool {
+    [ARENA_GAME_MODE, OUTPOST_RUSH_GAME_MODE, CAPTURE_THE_FLAG_GAME_MODE].contains(&game_mode)
+}
+
 /// The route of a character with the stay `stay` and the saved spot `saved`, on the open map
 /// `level` with the open instances `instances`; `None` when the stay returns to another level
-/// (the normal join applies).
+/// (the normal join applies). A new login (`login`) with a stay in a match goes to the return
+/// spot.
 pub fn stay_route(
     stay: &InstanceStay,
     saved: Option<&SavedPosition>,
     instances: &InstanceTable,
     character: Uuid,
     level: &str,
+    login: bool,
 ) -> Option<StayRoute> {
-    if let Some(open) = instances.sim_for(&stay.instance, &character)
+    let back_in = !(login && is_match_mode(&stay.game_mode));
+    if back_in
+        && let Some(open) = instances.sim_for(&stay.instance, &character)
         && let Some(saved) = saved.filter(|saved| saved.level == open.level)
     {
         let [x, y, z] = saved.metres();
@@ -194,19 +270,22 @@ pub fn stay_route(
 
 /// Routes `join`: a new player to the tutorial sim `tutorial` (when one is live) at the tutorial
 /// start, a player with an instance stay back into its open instance (`instances`) or to its
-/// return spot, every other player to the owner of its cell in `assignment`. Returns the sim,
-/// the entity number (a new one, or the resumed one) and whether the account is a game master.
+/// return spot, every other player to a layer ([`crate::layers`]) and the owner of its cell in that
+/// layer. Returns the sim, the entity number (a new one, or the resumed one), whether the account
+/// is a game master, and the layer of the join (for the tutorial and an instance, the layer its
+/// exit goes back to).
 ///
 /// # Errors
 ///
 /// Returns the [`JoinRefusal`] of the first step that fails.
 pub async fn route_join(
     context: &JoinContext,
-    assignment: &Assignment,
+    layers: &LayerTables,
+    placement: &Placement,
     instances: &InstanceTable,
     tutorial: Option<&SimSlot>,
     join: &Join,
-) -> Result<(SimSlot, u64, bool), JoinRefusal> {
+) -> Result<(SimSlot, u64, bool, Option<u16>), JoinRefusal> {
     let database = |error: nw_db::DbError| JoinRefusal::Database(error.to_string());
     let character = character_by_id(&context.db, join.character)
         .await
@@ -230,7 +309,18 @@ pub async fn route_join(
             NEW_PLAYER_COUNT,
         ),
     };
-    let tutorial = tutorial.filter(|_| starts_in_tutorial(saved.as_ref()));
+    // Undying: the account's standing first, for the tutorial skip of a game master (T334).
+    let standing = account_standing(context.ranks.as_ref(), join.account).await?;
+    let new_here = starts_in_tutorial(saved.as_ref());
+    let skips = new_here
+        && (tutorial.is_some() || context.tutorial_skip.everyone)
+        && context
+            .tutorial_skip
+            .skips(&character.name, standing.game_master);
+    if skips {
+        tracing::info!(character = %join.character, "tutorial skipped: test character");
+    }
+    let tutorial = tutorial.filter(|_| new_here && !skips);
     // The tutorial always starts from the starter kit, no quest and no progression (admin
     // studio S5, S7; the tutorial sim saves none of them).
     let (items, inventory, quests, progression) = match tutorial {
@@ -264,7 +354,7 @@ pub async fn route_join(
     };
     // The season is the account's (global migration 0010); a world with no global database
     // has none, as it has no store entitlements.
-    let progression = match (tutorial, context.ranks.as_ref()) {
+    let mut progression = match (tutorial, context.ranks.as_ref()) {
         (None, Some(global)) => with_account_season(
             progression,
             account_season(global, &context.db, join.account, join.character)
@@ -273,7 +363,6 @@ pub async fn route_join(
         ),
         _ => progression,
     };
-    let standing = account_standing(context.ranks.as_ref(), join.account).await?;
     let game_master = standing.game_master;
     let stay = progression.arena.stay.as_ref().and_then(|stay| {
         stay_route(
@@ -282,34 +371,52 @@ pub async fn route_join(
             instances,
             join.character,
             &context.level,
+            join.resume.is_none(),
         )
     });
-    let (sim, position) = match (tutorial, stay) {
-        (Some(tutorial), _) => (tutorial.clone(), TUTORIAL_START),
-        (None, Some(StayRoute::Instance(sim, position))) => (sim, position),
-        (None, Some(StayRoute::Return(position))) if assignment.covers(position) => {
-            let sim = assignment
-                .owner_at(position)
-                .ok_or(JoinRefusal::NoOwner)?
-                .clone();
-            (sim, position)
+    let (sim, position, layer) = match (tutorial, stay) {
+        // Undying (T060): the tutorial and an instance go to no layer's sim; their exit goes
+        // to the layer chosen here.
+        (Some(tutorial), _) => {
+            let layer = home(context, layers, placement, join.character).await;
+            (tutorial.clone(), TUTORIAL_START, layer)
+        }
+        (None, Some(StayRoute::Instance(sim, position))) => {
+            let layer = home(context, layers, placement, join.character).await;
+            (sim, position, layer)
+        }
+        (None, Some(StayRoute::Return(position))) if layers.covers(position) => {
+            let (layer, sim) = place(context, layers, placement, join.character, position).await?;
+            (sim, position, layer)
         }
         (None, _) => {
-            let position = join_position(
-                saved.as_ref(),
-                &context.level,
-                |position| assignment.covers(position),
-                &context.starts,
-                entity,
-            )
-            .ok_or(JoinRefusal::NoStart)?;
-            let sim = assignment
-                .owner_at(position)
-                .ok_or(JoinRefusal::NoOwner)?
-                .clone();
-            (sim, position)
+            // Undying (intro1): a new character that skips the tutorial starts on a beach.
+            let beach = (new_here && items.is_none())
+                .then(|| {
+                    skip_beach(entity, |position| {
+                        layers.room_at(&placement.loads, &placement.settings, position)
+                    })
+                })
+                .flatten();
+            let position = beach
+                .or_else(|| {
+                    join_position(
+                        saved.as_ref(),
+                        &context.level,
+                        |position| layers.covers(position),
+                        &context.starts,
+                        entity,
+                    )
+                })
+                .ok_or(JoinRefusal::NoStart)?;
+            let (layer, sim) = place(context, layers, placement, join.character, position).await?;
+            (sim, position, layer)
         }
     };
+    // Undying (T060): a stay goes back to the layer of the join.
+    if let Some(stay) = progression.arena.stay.as_mut() {
+        stay.return_layer = layer;
+    }
     let admit = Admit {
         connection: join.connection.clone(),
         account: join.account,
@@ -331,6 +438,7 @@ pub async fn route_join(
         entitlements: standing.entitlements,
         balances: standing.balances,
         holds: standing.holds,
+        layer,
     };
     let reply = context
         .bus
@@ -342,9 +450,161 @@ pub async fn route_join(
         .await
         .map_err(|error| JoinRefusal::SimSilent(error.to_string()))?;
     match reply {
-        AdmitReply::Admitted => Ok((sim, entity, game_master)),
+        AdmitReply::Admitted => Ok((sim, entity, game_master, Some(layer))),
         AdmitReply::Refused { reason } => Err(JoinRefusal::SimRefused(reason)),
     }
+}
+
+/// Undying (T060): what a join needs to choose a layer, taken when the join came in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placement {
+    /// The live open-map sims with their layers and loads.
+    pub loads: Vec<AreaLoad>,
+    /// The `[layers]` settings.
+    pub settings: LayerSettings,
+    /// The character's last layer, while it is kept.
+    pub last: Option<u16>,
+    /// Undying (gateway per box): the layers on the machine of the join's gateway.
+    pub local: Vec<u16>,
+    /// Undying (world list layers): the layer of the row the player logged in through.
+    pub pick: Option<u16>,
+}
+
+/// Undying (world list layers): the picked layer a fresh login takes, or `None`. A character
+/// whose switch cooldown runs (it changed layers lately, by `!layer` or a move) keeps its last
+/// layer: a reconnect queues again through the row it first picked. A pick that reads too slow
+/// or fails is dropped; the join is placed as usual.
+pub async fn take_pick<Q: QueueStore>(
+    store: &Q,
+    world_id: Uuid,
+    character: Uuid,
+    switched_lately: bool,
+) -> Option<u16> {
+    let read = tokio::time::timeout(PICK_READ_TIMEOUT, store.take_layer_pick(world_id, character));
+    let pick = match read.await {
+        Ok(Ok(pick)) => pick,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, %character, "layer pick not read");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(%character, "layer pick read timed out");
+            None
+        }
+    };
+    pick.filter(|_| !switched_lately)
+}
+
+/// Undying (world list layers): the longest wait for the picked layer.
+const PICK_READ_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Undying (T060): the layer and the sim of a join of `character` at `position`
+/// ([`choose_layer`]); the social service is asked for the group only with more than one layer.
+async fn place(
+    context: &JoinContext,
+    layers: &LayerTables,
+    placement: &Placement,
+    character: Uuid,
+    position: Position,
+) -> Result<(u16, SimSlot), JoinRefusal> {
+    let hints = hints(context, layers, placement, character).await;
+    choose_layer(
+        layers,
+        &placement.loads,
+        &placement.settings,
+        &hints,
+        position,
+    )
+    .ok_or(JoinRefusal::NoOwner)
+}
+
+/// Undying (T060): the layer a join of `character` to the tutorial or an instance goes back to
+/// ([`choose_home_layer`]).
+async fn home(
+    context: &JoinContext,
+    layers: &LayerTables,
+    placement: &Placement,
+    character: Uuid,
+) -> u16 {
+    let hints = hints(context, layers, placement, character).await;
+    choose_home_layer(
+        layers,
+        &placement.loads,
+        &placement.settings.draining,
+        &hints,
+    )
+}
+
+/// Undying (T060): the group's layers and the last layer of `character`; the social service is
+/// asked for the group only with more than one layer.
+async fn hints(
+    context: &JoinContext,
+    layers: &LayerTables,
+    placement: &Placement,
+    character: Uuid,
+) -> LayerHints {
+    let (group, friends) = if layers.count() > 1 {
+        group_layers(context, placement, character).await
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    LayerHints {
+        group,
+        friends,
+        last: placement.last,
+        local: placement.local.clone(),
+        pick: placement.pick,
+    }
+}
+
+/// Undying (T060): the layer of each other online group member of `character` (`true` for the
+/// leader) and (slice 4) of each online friend and company member; none when the social
+/// service does not answer in time.
+async fn group_layers(
+    context: &JoinContext,
+    placement: &Placement,
+    character: Uuid,
+) -> (Vec<(u16, bool)>, Vec<u16>) {
+    let answer = context
+        .bus
+        .request::<GroupSimsQuery, GroupSims>(
+            subject::social_group_sims(context.world_id),
+            &GroupSimsQuery { character },
+            placement.settings.group_timeout,
+        )
+        .await;
+    match answer {
+        Ok(answer) => (
+            member_layers(&answer, &placement.loads),
+            friend_layers(&answer, &placement.loads),
+        ),
+        Err(error) => {
+            tracing::debug!(%character, %error, "no group answer; the layer ignores the group");
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
+/// Undying (T060): the layer of each member of `group` on an open-map sim of `loads`.
+pub fn member_layers(group: &GroupSims, loads: &[AreaLoad]) -> Vec<(u16, bool)> {
+    group
+        .members
+        .iter()
+        .filter_map(|(member, sim)| {
+            let layer = loads.iter().find(|load| load.sim.id == *sim)?.layer;
+            Some((layer, group.leader == Some(*member)))
+        })
+        .collect()
+}
+
+/// Undying (T060, slice 4): the layer of each friend and company member of `group` on an
+/// open-map sim of `loads`.
+pub fn friend_layers(group: &GroupSims, loads: &[AreaLoad]) -> Vec<u16> {
+    group
+        .friends
+        .iter()
+        .filter_map(|(_, sim)| Some(loads.iter().find(|load| load.sim.id == *sim)?.layer))
+        .collect()
 }
 
 /// What an account's admin rank, age and store entitlements give it in the world.
@@ -701,6 +961,7 @@ fn player_arena(saved: SavedArena) -> PlayerArena {
             game_mode: stay.game_mode,
             phase: stay.phase,
             return_level: stay.return_level,
+            return_layer: nw_bus::FIRST_LAYER,
             return_position: StoredPoint::from_bits(stay.return_position),
             activated_ns: stay.activated_ns,
             mutation_difficulty: None,
@@ -844,7 +1105,129 @@ fn player_inventory(saved: SavedInventory) -> PlayerInventory {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn everyone_skips_when_the_switch_is_on() {
+        let skip = TutorialSkip {
+            everyone: true,
+            ..TutorialSkip::default()
+        };
+        assert!(skip.skips("Anyone", false));
+        assert!(!TutorialSkip::default().skips("Anyone", false));
+    }
+
+    #[test]
+    fn a_skipping_character_starts_on_a_covered_beach() {
+        let both: Vec<Position> = StartBeach::ALL.iter().map(|b| b.start()).collect();
+        assert_eq!(skip_beach(0, |_| Some(0)), Some(both[0]));
+        assert_eq!(skip_beach(1, |_| Some(0)), Some(both[1]));
+        let windsward = StartBeach::Windsward.start();
+        let only = |p: Position| (p == windsward).then_some(5);
+        assert_eq!(skip_beach(0, only), Some(windsward));
+        assert_eq!(skip_beach(7, |_| None), None);
+        // The beach with more room wins whatever the entity number.
+        let room = |p: Position| Some(if p == windsward { 30 } else { 10 });
+        assert_eq!(skip_beach(0, room), Some(windsward));
+        assert_eq!(skip_beach(1, room), Some(windsward));
+    }
+
     use super::*;
+
+    /// Undying (T060): the group rule sees only members on open-map sims, each with its layer.
+    #[test]
+    fn group_members_on_area_sims_give_their_layers() {
+        let sim = |name: &str| nw_bus::BusId::try_from(name.to_owned()).expect("id");
+        let load = |name: &str, layer: u16| AreaLoad {
+            sim: SimSlot {
+                id: sim(name),
+                generation: 1,
+            },
+            layer,
+            taken: 0,
+            max: 60,
+        };
+        let loads = [load("sim-1", 1), load("l2-sim-1", 2)];
+        let leader = Uuid::from_u128(1);
+        let group = GroupSims {
+            leader: Some(leader),
+            members: vec![
+                (leader, sim("l2-sim-1")),
+                (Uuid::from_u128(2), sim("sim-1")),
+                (Uuid::from_u128(3), sim("inst-1")),
+            ],
+            friends: vec![
+                (Uuid::from_u128(4), sim("l2-sim-1")),
+                (Uuid::from_u128(5), sim("inst-1")),
+            ],
+        };
+        assert_eq!(member_layers(&group, &loads), vec![(2, true), (1, false)]);
+        assert_eq!(friend_layers(&group, &loads), vec![2]);
+        assert!(member_layers(&GroupSims::default(), &loads).is_empty());
+    }
+
+    /// Undying (T288): the social service's answer for a join, through the layer hints, puts it
+    /// on its group's layer, else its friends' and company's, else its last one.
+    #[test]
+    fn a_join_follows_its_group_then_friends_then_last_layer() {
+        use crate::sims::SimRegistry;
+        use nw_bus::SimHeartbeat;
+        use std::time::Instant;
+        const LEVEL: &str = "newworld_vitaeeterna";
+        let sim = |name: &str| nw_bus::BusId::try_from(name.to_owned()).expect("id");
+        let mut sims = SimRegistry::new(Duration::from_secs(1), 3);
+        let now = Instant::now();
+        for (name, layer) in [("sim-1", 1), ("sim-2", 1), ("l2-sim-1", 2), ("l2-sim-2", 2)] {
+            let beat = SimHeartbeat {
+                id: sim(name),
+                started_at_ms: 100,
+                players: 0,
+                max_players: 60,
+                level: LEVEL.to_owned(),
+                instance: None,
+                layer,
+            };
+            sims.beat(&beat, now);
+        }
+        let grid = nw_sim_core::CellGrid::new(14_336.0, 14_336.0, 2048.0).expect("grid");
+        let tables = LayerTables::new(1, grid, &sims, LEVEL, &[vec![8192.0]], &[]);
+        let loads = sims.area_loads(LEVEL);
+        let west = Position {
+            x: 1000.0,
+            y: 7000.0,
+            z: 0.0,
+        };
+        let layer_of = |answer: &GroupSims| {
+            let hints = LayerHints {
+                group: member_layers(answer, &loads),
+                friends: friend_layers(answer, &loads),
+                last: Some(1),
+                local: Vec::new(),
+                pick: None,
+            };
+            choose_layer(&tables, &loads, &LayerSettings::default(), &hints, west)
+                .map(|(layer, _)| layer)
+        };
+        let leader = Uuid::from_u128(1);
+        let group = GroupSims {
+            leader: Some(leader),
+            members: vec![(leader, sim("l2-sim-2")), (Uuid::from_u128(2), sim("sim-1"))],
+            friends: vec![(Uuid::from_u128(3), sim("sim-2"))],
+        };
+        assert_eq!(layer_of(&group), Some(2), "the group's leader breaks the tie");
+        let friends = GroupSims {
+            friends: vec![
+                (Uuid::from_u128(3), sim("l2-sim-1")),
+                (Uuid::from_u128(4), sim("l2-sim-2")),
+                (Uuid::from_u128(5), sim("sim-2")),
+            ],
+            ..GroupSims::default()
+        };
+        assert_eq!(layer_of(&friends), Some(2), "friends and company over the last layer");
+        let away = GroupSims {
+            friends: vec![(Uuid::from_u128(3), sim("inst-1"))],
+            ..GroupSims::default()
+        };
+        assert_eq!(layer_of(&away), Some(1), "a friend in an instance: the last layer");
+    }
 
     #[tokio::test]
     async fn a_failed_account_read_is_tried_again_then_refuses_the_join() {
@@ -1146,6 +1529,7 @@ mod tests {
                         game_mode: "DungeonAmrine".to_owned(),
                         phase: u64::MAX,
                         return_level: LEVEL.to_owned(),
+                        return_layer: 1,
                         return_position: StoredPoint::from_bits([1, 2, 3]),
                         activated_ns: 4,
                         mutation_difficulty: None,
@@ -1550,6 +1934,27 @@ mod tests {
         assert!(!starts_in_tutorial(Some(&saved_at(LEVEL, 1.0))));
     }
 
+    /// Undying (T334): the default skips nobody; a prefix (any case) or a game master skips.
+    #[test]
+    fn a_test_character_skips_the_tutorial_by_its_prefix_or_its_rank() {
+        let none = TutorialSkip::default();
+        assert!(!none.skips("Botaaa", true));
+        let skip = TutorialSkip {
+            character_prefixes: vec!["Bot".to_owned(), String::new()],
+            game_masters: true,
+            everyone: false,
+        };
+        assert!(skip.skips("botaab", false));
+        assert!(skip.skips("BOTAAC", false));
+        assert!(!skip.skips("Bo", false));
+        assert!(!skip.skips("Aurora", false));
+        assert!(skip.skips("Aurora", true));
+        let read: TutorialSkip =
+            serde_json::from_str(r#"{"character_prefixes": ["Qa"]}"#).expect("one key");
+        assert_eq!(read.character_prefixes, ["Qa"]);
+        assert!(!read.game_masters);
+    }
+
     #[test]
     fn new_characters_take_the_start_points_in_turn() {
         let xs: Vec<f32> = (1..=6)
@@ -1621,6 +2026,7 @@ mod tests {
             game_mode: "DungeonAmrine".to_owned(),
             phase: 1,
             return_level: LEVEL.to_owned(),
+            return_layer: 1,
             return_position: StoredPoint::of(Point {
                 x: 42.0,
                 y: 10.0,
@@ -1638,7 +2044,7 @@ mod tests {
         let empty = InstanceTable::default();
         let inside = saved_at(DUNGEON, 600.0);
         assert_eq!(
-            stay_route(&stay, Some(&inside), &empty, member, LEVEL),
+            stay_route(&stay, Some(&inside), &empty, member, LEVEL, true),
             back
         );
         let mut instances = Instances::default();
@@ -1667,7 +2073,7 @@ mod tests {
         instances.opened(open.id, true, |_| u64::MIN);
         let table = instances.table();
         assert_eq!(
-            stay_route(&stay, Some(&inside), &table, member, LEVEL),
+            stay_route(&stay, Some(&inside), &table, member, LEVEL, true),
             Some(StayRoute::Instance(
                 sim,
                 Position {
@@ -1680,13 +2086,27 @@ mod tests {
         // Saved on the open map (it left before the save), or not a member: the return spot.
         let outside = saved_at(LEVEL, 7.0);
         assert_eq!(
-            stay_route(&stay, Some(&outside), &table, member, LEVEL),
+            stay_route(&stay, Some(&outside), &table, member, LEVEL, true),
             back
         );
         assert_eq!(
-            stay_route(&stay, Some(&inside), &table, Uuid::from_u128(2), LEVEL),
+            stay_route(&stay, Some(&inside), &table, Uuid::from_u128(2), LEVEL, true),
             back
         );
-        assert_eq!(stay_route(&stay, None, &empty, member, "other_level"), None);
+        assert_eq!(stay_route(&stay, None, &empty, member, "other_level", true), None);
+        // Undying (T373): a login with a stay in a match goes to the return spot, a resume
+        // back in (live 2026-12-03 00:22:53: a login 14 s after the end landed in `Cleanup`).
+        let rush = InstanceStay {
+            game_mode: nw_content::instances::OUTPOST_RUSH_GAME_MODE.to_owned(),
+            ..stay.clone()
+        };
+        assert_eq!(
+            stay_route(&rush, Some(&inside), &table, member, LEVEL, true),
+            back
+        );
+        assert!(matches!(
+            stay_route(&rush, Some(&inside), &table, member, LEVEL, false),
+            Some(StayRoute::Instance(..))
+        ));
     }
 }

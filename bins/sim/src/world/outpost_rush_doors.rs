@@ -308,10 +308,14 @@ const BARONESS_SPAWNERS: [BaronessSpawner; 2] = [
 ];
 
 /// One placed barrier of the running match: its slot key and its team.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Undying: also its id, place and yaw, the frame of its door pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct FortBarrier {
     pub(super) number: u64,
     pub(super) team: u8,
+    pub(super) gde_ref: [u8; nw_messages::RAW_ID_LEN],
+    pub(super) place: [f32; 3],
+    pub(super) yaw: f32,
 }
 
 /// The place of `spawner` in a level whose barrier slice stands at `placement`.
@@ -480,6 +484,9 @@ impl SimWorld {
                 FortBarrier {
                     number,
                     team: spawner.team,
+                    gde_ref,
+                    place: [x, y, z],
+                    yaw: spawner.yaw,
                 }
             })
             .collect()

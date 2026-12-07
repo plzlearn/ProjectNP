@@ -6,6 +6,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -98,32 +99,43 @@ pub(crate) async fn save_character_status_effects(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for effect in effects {
-        let repeat = effect
-            .repeat
-            .map(|(next_ns, last_ns)| {
-                Ok::<_, DbError>((
-                    to_column(next_ns, "status effect repeat")?,
-                    to_column(last_ns, "status effect repeat end")?,
-                ))
-            })
-            .transpose()?;
-        sqlx::query(
-            "INSERT INTO character_status_effect (character_id, status_id, consumable_id, \
-             ends_ns, stacks, runs_offline, repeat_next_ns, repeat_ends_ns, saved_ns) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(character_id)
-        .bind(&effect.status_id)
-        .bind(&effect.consumable_id)
-        .bind(to_column(effect.ends_ns, "status effect end")?)
-        .bind(i16::from(effect.stacks))
-        .bind(effect.runs_offline)
-        .bind(repeat.map(|(next_ns, _)| next_ns))
-        .bind(repeat.map(|(_, last_ns)| last_ns))
-        .bind(to_column(effect.saved_ns, "status effect save time")?)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let rows = effects
+        .iter()
+        .map(|effect| {
+            let repeat = effect
+                .repeat
+                .map(|(next_ns, last_ns)| {
+                    Ok::<_, DbError>((
+                        to_column(next_ns, "status effect repeat")?,
+                        to_column(last_ns, "status effect repeat end")?,
+                    ))
+                })
+                .transpose()?;
+            Ok((
+                effect,
+                to_column(effect.ends_ns, "status effect end")?,
+                repeat,
+                to_column(effect.saved_ns, "status effect save time")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_status_effect (character_id, status_id, consumable_id, \
+         ends_ns, stacks, runs_offline, repeat_next_ns, repeat_ends_ns, saved_ns) ",
+        &rows,
+        |row, (effect, ends_ns, repeat, saved_ns)| {
+            row.push_bind(character_id)
+                .push_bind(&effect.status_id)
+                .push_bind(&effect.consumable_id)
+                .push_bind(*ends_ns)
+                .push_bind(i16::from(effect.stacks))
+                .push_bind(effect.runs_offline)
+                .push_bind(repeat.map(|(next_ns, _)| next_ns))
+                .push_bind(repeat.map(|(_, last_ns)| last_ns))
+                .push_bind(*saved_ns);
+        },
+    )
+    .await?;
     Ok(())
 }

@@ -759,6 +759,19 @@ pub struct MutatedLoot {
     pub perk_buckets: Vec<String>,
 }
 
+/// Undying: how the weeks that no capture holds are picked (`mutation_rotation` of the sim
+/// config). An observed week is always the retail one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationRotation {
+    /// The seeded pick (best guess) that follows the last observed week before it.
+    #[default]
+    Seeded,
+    /// The observed retail weeks again, in their order: the week after the last one is the
+    /// first one, with its own start.
+    RetailCycle,
+}
+
 /// Every mutation rule.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MutationCatalog {
@@ -781,6 +794,8 @@ pub struct MutationCatalog {
     scale_mods: HashMap<String, (f64, f64)>,
     /// The mutable expeditions, in datasheet order.
     modes: Vec<MutableMode>,
+    /// How the weeks that no capture holds are picked.
+    rotation: MutationRotation,
 }
 
 fn list(cell: Option<&str>) -> Vec<String> {
@@ -1141,6 +1156,7 @@ impl MutationCatalog {
             chains,
             scale_mods,
             modes,
+            rotation: MutationRotation::Seeded,
         }
     }
 
@@ -1238,11 +1254,23 @@ impl MutationCatalog {
         categories
     }
 
-    /// The mutation week that holds Unix second `unix_s`: the observed one, else the seeded
-    /// pick (best guess) that follows the last observed week before it.
+    /// These rules with the weeks no capture holds picked by `rotation`.
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: MutationRotation) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// The mutation week that holds Unix second `unix_s`: the observed one, else the one of the
+    /// rotation ([`MutationRotation`]).
     pub fn week_at(&self, unix_s: u64) -> MutationWeek {
         let number = week_number(unix_s);
         if let Some(week) = Self::observed(number) {
+            return week;
+        }
+        if self.rotation == MutationRotation::RetailCycle
+            && let Some(week) = Self::cycled(number)
+        {
             return week;
         }
         let last_seen = OBSERVED_WEEKS
@@ -1258,6 +1286,22 @@ impl MutationCatalog {
             week = self.picked(later, previous.as_ref());
         }
         week
+    }
+
+    /// Week `number` of the retail cycle: the observed weeks in their order, the first one
+    /// after the last.
+    fn cycled(number: i64) -> Option<MutationWeek> {
+        let last = OBSERVED_WEEKS
+            .iter()
+            .map(|week| week_number(week.start_unix_s))
+            .max()
+            .unwrap_or_default();
+        let count = i64::try_from(OBSERVED_WEEKS.len()).unwrap_or(1);
+        let index = usize::try_from((number - last - 1).rem_euclid(count)).unwrap_or_default();
+        let seen = week_number(OBSERVED_WEEKS.get(index)?.start_unix_s);
+        let mut week = Self::observed(seen)?;
+        week.start_unix_s = week_start(number);
+        Some(week)
     }
 
     /// The observed week `number`.
@@ -1930,6 +1974,28 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn the_retail_cycle_plays_the_observed_weeks_again_in_order() {
+        let catalog = catalog().with_rotation(MutationRotation::RetailCycle);
+        let last = &OBSERVED_WEEKS[OBSERVED_WEEKS.len() - 1];
+        assert_eq!(
+            catalog.week_at(LAST_OBSERVED_DAY).start_unix_s,
+            last.start_unix_s,
+            "an observed week stays"
+        );
+        for (weeks, seen) in (1..).zip(OBSERVED_WEEKS.iter().chain(OBSERVED_WEEKS.iter())) {
+            let week = catalog.week_at(LAST_OBSERVED_DAY + weeks * WEEK_SECONDS);
+            assert_eq!(week.start_unix_s, last.start_unix_s + weeks * WEEK_SECONDS);
+            let modes: Vec<&str> = week.sets.iter().map(|set| set.game_mode.as_str()).collect();
+            assert_eq!(modes, seen.game_modes);
+            assert!(week.sets.iter().all(|set| set.elemental == seen.elemental
+                && set.promotion == seen.promotion
+                && set.curse == seen.curse));
+        }
+        // The first week of the cycle follows the last observed one with another element.
+        assert_ne!(OBSERVED_WEEKS[0].elemental, last.elemental);
     }
 
     #[test]

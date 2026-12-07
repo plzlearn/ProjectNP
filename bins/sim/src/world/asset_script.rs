@@ -300,7 +300,27 @@ impl AssetScript {
     /// `trigger` happened at `now_ms`: the groups that wait for it are due after their delays.
     pub(super) fn on(&mut self, trigger: Trigger, now_ms: u64) {
         let mut fired = Vec::new();
+        // Undying: the changes of one entity go in their order. A change whose event comes
+        // while an earlier change still waits for another event stays waiting (the Thorpe
+        // encounter: the cutscene end that finishes its fountain stage is the one after bit
+        // 15206, not the end of the ship cutscene).
+        let mut waiting: Vec<(usize, usize)> = Vec::new();
+        for plan in self.plans.iter().filter(|plan| !plan.done) {
+            if let Step::Change(change) = plan.step {
+                if !plan.when.matches(trigger) {
+                    waiting.push((plan.asset, change));
+                }
+            }
+        }
         for plan in self.plans.iter_mut().filter(|plan| !plan.done) {
+            if let Step::Change(change) = plan.step {
+                if waiting
+                    .iter()
+                    .any(|(asset, earlier)| *asset == plan.asset && *earlier < change)
+                {
+                    continue;
+                }
+            }
             if plan.when.matches(trigger) {
                 plan.done = true;
                 fired.push((now_ms.saturating_add(plan.delay_ms), plan.asset, plan.step));
@@ -587,6 +607,37 @@ mod tests {
         script.on(Trigger::Passthrough(PREFIX), 3_000);
         assert_eq!(script.take_due(2_330), [(0, Step::Hide)]);
         assert!(script.take_due(u64::MAX).is_empty(), "the show is spent");
+    }
+
+    #[test]
+    fn a_later_change_waits_for_the_earlier_one() {
+        let end = LevelEvent::Client {
+            message_type: 6705,
+            id: Vec::new(),
+        };
+        let bit = LevelEvent::Achievements { bits: vec![15206] };
+        let mut script = AssetScript::of(&FtueLevel {
+            statics: FtueEntities::default(),
+            static_causes: Vec::new(),
+            assets: vec![entity(
+                group(1_000, None, 0),
+                vec![group(5_000, Some(bit), 100), group(9_000, Some(end), 100)],
+                Vec::new(),
+            )],
+            mobs: Vec::new(),
+        });
+        let ended = Trigger::Client {
+            message_type: 6705,
+            id: None,
+        };
+        script.on(Trigger::Start, 0);
+        script.on(ended, 10);
+        assert!(!script.take_due(1_000).contains(&(0, Step::Change(1))));
+        script.on(Trigger::Achievement(15206), 2_000);
+        script.on(ended, 3_000);
+        let due = script.take_due(4_000);
+        assert!(due.contains(&(0, Step::Change(0))));
+        assert!(due.contains(&(0, Step::Change(1))));
     }
 
     #[test]

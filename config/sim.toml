@@ -16,6 +16,10 @@
 # The name of this sim. Every sim of a world needs its own name. The world director uses it to
 # give the sim its part of the map.
 sim_id = "sim-1"
+# The layer (the client calls it a shard) of the open world this sim runs: a copy of the open
+# world with its own players and mobs. Sims of other layers give their sims names of their own,
+# such as "l2-sim-1". (Undying T060) Left out, it is 1.
+# layer = 1
 # The id of the world this sim belongs to. It must be the id of a [[world]] in config/edge.toml.
 world_id = "8d0f4c2e-0000-4000-8000-000000000001"
 # The NATS message bus that links the servers. Keep it on an address that only your servers
@@ -43,20 +47,61 @@ role = "openmap"
 # Keep it longer than the director's waits, and longer than start_wait_ms of
 # [instances.launch] in config/world-director.toml.
 instance_request_timeout_ms = 65000
-# Queued game modes that stay closed on this server. A player who joins one gets the answer
-# "not run here". Allowed names: "arena", "outpost_rush", "capture_the_flag", "catacombs".
-# Left out, every mode is open.
-# closed_queues = ["catacombs"]
+# Game modes that stay closed on this server. Allowed names: "arena", "outpost_rush",
+# "capture_the_flag", "catacombs", "raids", "soul_trials", "season_trials", "elite_trials".
+# A player who queues for one sees the game's "Failed to join the queue. Please try again
+# later."; one who enters one sees "Failed to open ..." (Elite Trial, Soul Trial, Seasonal
+# Trial). Both also get closed_mode_message as a system chat line. Players already inside a
+# run play on. Expeditions are never closed. Left out, all eight are closed; to open a mode,
+# take its name out of the list; [] opens all. The sim reads it at start (restart to apply).
+# The older key closed_queues still works.
+closed_modes = ["arena", "outpost_rush", "capture_the_flag", "catacombs", "raids", "soul_trials", "season_trials", "elite_trials"]
+# The chat line for a closed mode; "" sends none.
+# closed_mode_message = "Sorry, this does not work at this minute please check back later"
+# The mutated expeditions of the weeks no retail capture holds (after 2026-10-20):
+# "seeded" picks a new set each week from the mutation data (best guess); "retail_cycle"
+# plays the 19 captured retail weeks again in their order. Left out, it is "seeded".
+# mutation_rotation = "retail_cycle"
 # Whether the mobs walk on the walk map: a mob then takes no step onto a place where its body
 # does not stand (beside a wall, on a pile of bricks). Left out, it is on.
 # mob_walk_map = false
+# Whether the mob walk map reads the level's walk map built ahead of time
+# (`levels/<level>/walk-map.bin`, `content-tool walk-map`) when the content has one: the same
+# answers, judged before the start. Left out, it is on; without the file the map judges live.
+# mob_walk_map_file = false
 # The beach a new character goes to after the tutorial: "monarchs_bluffs" or "windsward". A
 # tutorial sim reads it. Left out (or "random"), each new character gets one of the two with
 # the same chance.
 # start_beach = "monarchs_bluffs"
+# Undying (intro1): a new character that skipped the tutorial ([tutorial_skip] of the director)
+# gets the tutorial's class kit worn, two potions, the lore and its beach quest at its first
+# open-world login. Left out, it is on.
+# skip_kit = false
+# The AFK kick: a player with no real input (moving, keys, chat, menus) for this many minutes
+# is saved and sent back to the menu with the game's AFK message. 0 turns it off. Expeditions
+# and arenas keep their own shorter retail rule. Left out, it is 30.
+# afk_kick_minutes = 30
+# How many minutes before the AFK kick the player sees the AFK countdown. 0 is no warning.
+# Left out, it is 2.
+# afk_warn_minutes = 2
+# Whether game masters are never AFK kicked. Left out, it is true.
+# afk_exempt_game_masters = true
+# Instance sims: an instance with no player in it for this many milliseconds sleeps. Its mobs
+# and scripts stop, so it costs almost no CPU, and it wakes when a player comes back. The
+# instance still ends after empty_timeout_ms of config/world-director.toml. 0 turns sleep off.
+# Left out, it is 30000.
+# instance_sleep_after_ms = 30000
+# Expeditions: true lets any player open an expedition alone or with a group smaller than its
+# minimum (3 in the game data). Set the same value as small_group_entry in edge.toml
+# [expeditions], which tells the game client. false is the retail rule. Left out, it is true.
+# small_group_entry = true
 # The most players this sim takes. The world director puts the free places into the login
 # queue.
 max_players = 2000
+# The Esc menu's "Submit Feedback" form as the layer list: a player who sends the form (any star
+# or text) gets the !layer list in chat about two seconds later. The sim reads the new forms
+# from the global database this often, in milliseconds; 0 turns it off.
+feedback_layer_list_ms = 2000
 # How far a player sees other players and mobs, in metres. This is our own value; the retail
 # value is Unknown.
 interest_radius_m = 100.0
@@ -95,12 +140,15 @@ ghost_ttl_ms = 1000
 # The threads that build the network updates. 0 uses every CPU core. Give each sim fewer
 # threads when several sims share one machine.
 tick_threads = 0
+# Undying (T389): the bundle step uses one more thread for each this many players (up to
+# tick_threads). Left out: the built-in value.
+# bundle_min_players = 24
 # How often, in milliseconds, the sim saves its players to the world database.
 save_interval_ms = 10000
 # How often, in milliseconds, the sim tells the world director that it is alive.
 heartbeat_interval_ms = 1000
 # How many heartbeats in a row the sim may miss before the director treats it as gone.
-heartbeat_misses = 3
+heartbeat_misses = 15
 # The address of the Prometheus metrics page. Keep it on an address that only your servers can
 # reach.
 metrics_listen = "127.0.0.1:9102"
@@ -114,6 +162,11 @@ log_filter = "info"
 [world_database]
 url = "postgres://nw@127.0.0.1:5432/nw_world_1"
 max_connections = 5
+# Optional pool settings (also under [global_database]); unset keeps the sqlx defaults:
+# acquire_timeout_ms = 30000         # longest wait for a pooled connection
+# acquire_slow_threshold_ms = 2000   # a longer wait logs a WARN
+# min_connections = 0                # connections kept open
+# Environment: NW_SIM_WORLD_DATABASE__ACQUIRE_TIMEOUT_MS=5000 and so on.
 
 # The global database: accounts and leaderboards. Use the same database as [global_database] in
 # config/edge.toml.
@@ -158,9 +211,19 @@ reach_margin_m = 1.0
 # The shortest time between two attacks of a player, in milliseconds. The retail sword, the
 # fastest tutorial weapon, hits every 400 ms.
 min_attack_interval_ms = 400
+# Undying (skillb): the same, in place of min_attack_interval_ms, for a drawn weapon of each
+# MannequinTag here. Retail swings of these weapons come faster than 400 ms (fastest gap between
+# the first hits of two attack-key swings on one target in the recordings: sword 271, hatchet
+# 276, rapier 257, great axe 388, void gauntlet 199 ms); each value keeps the floor (less a tick
+# of slack) some 20 % below that gap. A weapon left out uses min_attack_interval_ms. Setting
+# this line replaces the whole list; `min_attack_interval_by_weapon = {}` turns it off.
+min_attack_interval_by_weapon = { "1H_Melee,Sword" = 250, "1H_Melee,Axe,Throwable" = 250, "1H_Melee,Rapier" = 240, "2H_Melee,GreatAxe" = 350, "MagicGauntlet,VoidGauntlet" = 190 }
 # How long a killed mob stays away before it comes back, in milliseconds. 62 s was seen on
 # retail. The game data says 360 s; why retail used 62 s is Unknown.
 mob_respawn_ms = 62000
+# The same for named mobs and bosses, in milliseconds. Retail named mobs most often came back
+# 90 s after their death (T479).
+named_respawn_ms = 90000
 # The shortest time from a player's death to its respawn request, in milliseconds.
 min_respawn_ms = 2000
 # A fixed seed for the dice (critical hits, loot, crafting and gathering), to replay a test the
@@ -190,6 +253,8 @@ snapshot_interval_ms = 0
 # The most mobs that one GM command, script or event may spawn, at least 1. This is our own
 # limit. Each mob costs work on every tick, so a typo in a count must not fill an area.
 max_gm_spawn = 50
+# Who may type !stats (live server numbers in chat): false is staff only, true is every player.
+stats_for_everyone = false
 
 # The trading post. Every key in this section has a default.
 [trading_post]
@@ -217,3 +282,20 @@ delivery_poll_ms = 2000
 # [[start_tools]]
 # item = "LoggingAxeT1"
 # slot = 33
+
+# Server rates (Undying). Each value multiplies one thing: 1.0 is normal (the game data, as
+# retail), 2.0 is double, 0.5 is half. Any number of 0 or more works. Left out, a value is 1.0.
+# Restart the sims after a change.
+# The other rates live elsewhere because the game client must know them too:
+#   experience (character, trade skills, weapon masteries, territory standing): [experience]
+#   in config/edge.toml;
+#   free fast travel: [fast_travel] free in config/edge.toml; other fast travel azoth costs:
+#   the javelin.housing.fast-travel-settlement-* keys of the remote config files;
+#   the chance that a killed mob drops loot: loot_drop_multiplier in [combat] above.
+[rates]
+# The items a gather gives (mining, logging, harvesting, skinning, fishing). 2.0 gives twice as
+# many; a part of an item is a chance of one more.
+gather_yield = 1.0
+# The coins and repair parts of a repair. 0.0 makes repairs free. A repair costs something only
+# when items lose durability (javelin.enable-item-durability-loss in the remote config).
+repair_cost = 1.0

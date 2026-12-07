@@ -12,6 +12,14 @@ pub const INFO_PATH: &str = "/launcher/info";
 pub const REGISTER_PATH: &str = "/launcher/register";
 /// `POST` password login.
 pub const LOGIN_PATH: &str = "/launcher/login";
+/// Undying: `POST` sign-up with the authenticator step ([`LoginStep`] reply).
+pub const V2_REGISTER_PATH: &str = "/launcher/v2/register";
+/// Undying: `POST` password login with the authenticator step ([`LoginStep`] reply).
+pub const V2_LOGIN_PATH: &str = "/launcher/v2/login";
+/// Undying: `POST` the authenticator or recovery code ([`SecondFactorRequest`]).
+pub const SECOND_FACTOR_PATH: &str = "/launcher/v2/second-factor";
+/// Undying: `POST` the email of an account that has none ([`EmailRequest`]).
+pub const EMAIL_PATH: &str = "/launcher/v2/email";
 /// `POST` new game session key.
 pub const PLAY_PATH: &str = "/launcher/play";
 /// `POST` end the launcher session.
@@ -76,7 +84,7 @@ pub struct LauncherInfo {
     pub aws_mirror: AwsMirror,
 }
 
-/// Body of `POST /launcher/register` and `POST /launcher/login`.
+/// Body of `POST /launcher/login`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordCredentials {
@@ -84,6 +92,20 @@ pub struct PasswordCredentials {
     pub username: String,
     /// Password.
     pub password: String,
+}
+
+/// Undying: body of `POST /launcher/register`. Errors: `invalid_username`, `invalid_password`
+/// (length), `weak_password`, `invalid_email`, `username_taken`, `email_taken`, `banned`,
+/// `rate_limited`, `registration_closed`, `bad_request`, `unavailable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterRequest {
+    /// Username as typed; the server stores it in lower case.
+    pub username: String,
+    /// Password.
+    pub password: String,
+    /// Email address; the server stores it encrypted and unverified.
+    pub email: String,
 }
 
 /// Reply of a successful login: a launcher session.
@@ -94,6 +116,106 @@ pub struct LauncherSession {
     pub launcher_token: String,
     /// Expiry, Unix seconds.
     pub expires_at: i64,
+}
+
+/// Undying: reply of the `v2` sign-in paths, tagged by `step`. Unknown keys may be added later.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum LoginStep {
+    /// Signed in.
+    Session {
+        /// Bearer token for later launcher calls.
+        launcher_token: String,
+        /// Expiry, Unix seconds.
+        expires_at: i64,
+    },
+    /// Set up the authenticator: show the QR code of `otpauth_uri`, then send its first code.
+    Enrol {
+        /// Token for [`SECOND_FACTOR_PATH`].
+        pending_token: String,
+        /// Its expiry, Unix seconds.
+        pending_expires_at: i64,
+        /// The secret, base32, for typing it in by hand.
+        secret: String,
+        /// `otpauth://totp/...` for the QR code.
+        otpauth_uri: String,
+        /// Issuer shown in the app.
+        issuer: String,
+        /// Account name shown in the app.
+        account_name: String,
+        /// Code digits.
+        digits: u32,
+        /// Seconds per code.
+        period: i64,
+    },
+    /// Send the code from the authenticator app (or a recovery code).
+    SecondFactor {
+        /// Token for [`SECOND_FACTOR_PATH`].
+        pending_token: String,
+        /// Its expiry, Unix seconds.
+        pending_expires_at: i64,
+    },
+    /// The account has no email: send one to [`EMAIL_PATH`] with this token.
+    EmailRequired {
+        /// Token for [`EMAIL_PATH`].
+        pending_token: String,
+        /// Its expiry, Unix seconds.
+        pending_expires_at: i64,
+    },
+    /// Authenticator set up and signed in; the recovery codes are shown once.
+    Enrolled {
+        /// Bearer token for later launcher calls.
+        launcher_token: String,
+        /// Expiry, Unix seconds.
+        expires_at: i64,
+        /// One-time recovery codes.
+        recovery_codes: Vec<String>,
+    },
+}
+
+impl std::fmt::Debug for LoginStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let step = match self {
+            Self::Session { .. } => "Session",
+            Self::Enrol { .. } => "Enrol",
+            Self::SecondFactor { .. } => "SecondFactor",
+            Self::EmailRequired { .. } => "EmailRequired",
+            Self::Enrolled { .. } => "Enrolled",
+        };
+        write!(formatter, "LoginStep::{step}(..)")
+    }
+}
+
+/// Undying: body of [`SECOND_FACTOR_PATH`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondFactorRequest {
+    /// From the [`LoginStep`] reply.
+    pub pending_token: String,
+    /// Six digits from the app, or a recovery code.
+    pub code: String,
+}
+
+impl std::fmt::Debug for SecondFactorRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SecondFactorRequest(..)")
+    }
+}
+
+/// Undying: body of [`EMAIL_PATH`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailRequest {
+    /// From the `email_required` [`LoginStep`].
+    pub pending_token: String,
+    /// The email address.
+    pub email: String,
+}
+
+impl std::fmt::Debug for EmailRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EmailRequest(..)")
+    }
 }
 
 /// Reply of `POST /launcher/play`.
@@ -255,6 +377,43 @@ mod tests {
     fn unknown_keys_are_refused() {
         let text = r#"{"username":"ada","password":"secret-1","extra":1}"#;
         assert!(serde_json::from_str::<PasswordCredentials>(text).is_err());
+    }
+
+    #[test]
+    fn login_steps_are_tagged() {
+        let step = LoginStep::SecondFactor {
+            pending_token: "p_x".to_owned(),
+            pending_expires_at: 5,
+        };
+        let value = json(&step);
+        assert_eq!(
+            keys(&value),
+            ["pending_expires_at", "pending_token", "step"]
+        );
+        assert_eq!(value["step"], "second_factor");
+        let enrolled = LoginStep::Enrolled {
+            launcher_token: TOKEN.to_owned(),
+            expires_at: EXPIRES_AT,
+            recovery_codes: vec!["abcde-fghij".to_owned()],
+        };
+        assert_eq!(json(&enrolled)["step"], "enrolled");
+        assert_eq!(format!("{enrolled:?}"), "LoginStep::Enrolled(..)");
+        let later = r#"{"step":"session","launcher_token":"t","expires_at":1,"new_key":true}"#;
+        assert!(serde_json::from_str::<LoginStep>(later).is_ok(), "lenient");
+        let request: SecondFactorRequest =
+            serde_json::from_str(r#"{"pending_token":"p_x","code":"123456"}"#).expect("request");
+        assert_eq!(format!("{request:?}"), "SecondFactorRequest(..)");
+    }
+
+    #[test]
+    fn register_needs_an_email() {
+        let text = r#"{"username":"ada","password":"secret-1","email":"ada@example.org"}"#;
+        let request: RegisterRequest = serde_json::from_str(text).expect("register");
+        assert_eq!(request.email, "ada@example.org");
+        assert_eq!(keys(&json(&request)), ["email", "password", "username"]);
+        let old = r#"{"username":"ada","password":"secret-1"}"#;
+        assert!(serde_json::from_str::<RegisterRequest>(old).is_err());
+        assert!(serde_json::from_str::<PasswordCredentials>(old).is_ok());
     }
 
     #[test]

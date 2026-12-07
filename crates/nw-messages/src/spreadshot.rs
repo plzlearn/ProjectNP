@@ -75,6 +75,17 @@ impl SpreadshotRequestMsg {
             .collect()
     }
 
+    /// Undying (T383): the aim as x, y and z (z up): three big-endian half floats. Both live
+    /// shots carry a unit vector (about (-0.87, -0.50, 0.03) and (-0.97, -0.22, 0.08)).
+    pub fn aim(&self) -> [f32; 3] {
+        let [x0, x1, y0, y1, z0, z1] = self.direction;
+        [
+            half_value(u16::from_be_bytes([x0, x1])),
+            half_value(u16::from_be_bytes([y0, y1])),
+            half_value(u16::from_be_bytes([z0, z1])),
+        ]
+    }
+
     /// Writes the part the answer echoes: the aim to the end of the hits.
     fn write_echo(&self, writer: &mut Writer) {
         writer.bytes(&self.direction);
@@ -89,6 +100,36 @@ impl SpreadshotRequestMsg {
                 .u64(hit.facet_entity)
                 .u64(hit.extra);
         }
+    }
+}
+
+/// Undying (T390): the aim `aim` (x, y and z, z up) as the request's three big-endian half
+/// floats ([`SpreadshotRequestMsg::aim`] reads them back).
+pub fn direction_of(aim: [f32; 3]) -> [u8; DIRECTION_LEN] {
+    let [x, y, z] = aim.map(|value| crate::alc::half_bits(value).to_be_bytes());
+    [x[0], x[1], y[0], y[1], z[0], z[1]]
+}
+
+// Undying (T383): the parts of an IEEE half float.
+const HALF_SIGN: u16 = 0x8000;
+const HALF_EXPONENT_SHIFT: u16 = 10;
+const HALF_EXPONENT_MASK: u16 = 0x1f;
+const HALF_FRACTION_MASK: u16 = 0x3ff;
+const HALF_FRACTION_ONE: f32 = 1024.0;
+const HALF_BIAS: i32 = 15;
+/// The exponent of the subnormal half floats: 2^-14.
+const HALF_SUBNORMAL_EXPONENT: i32 = -14;
+
+/// Undying (T383): the value of the half float `bits`.
+fn half_value(bits: u16) -> f32 {
+    let sign = if bits & HALF_SIGN == 0 { 1.0 } else { -1.0 };
+    let exponent = (bits >> HALF_EXPONENT_SHIFT) & HALF_EXPONENT_MASK;
+    let fraction = f32::from(bits & HALF_FRACTION_MASK) / HALF_FRACTION_ONE;
+    match exponent {
+        0 => sign * fraction * 2_f32.powi(HALF_SUBNORMAL_EXPONENT),
+        HALF_EXPONENT_MASK if fraction == 0.0 => sign * f32::INFINITY,
+        HALF_EXPONENT_MASK => f32::NAN,
+        _ => sign * (1.0 + fraction) * 2_f32.powi(i32::from(exponent) - HALF_BIAS),
     }
 }
 
@@ -257,6 +298,23 @@ mod tests {
                 "the seed is the frame"
             );
         }
+    }
+
+    #[test]
+    fn the_aim_of_a_live_shot_is_a_unit_vector() {
+        const CLOSE: f32 = 0.01;
+        let one = SpreadshotRequestMsg::decode(&bytes(LIVE_ONE_TARGET)).expect("decode");
+        let [x, y, z] = one.aim();
+        assert!((x + 0.8657).abs() < CLOSE && (y + 0.5).abs() < CLOSE && (z - 0.0265).abs() < CLOSE);
+        let two = SpreadshotRequestMsg::decode(&bytes(LIVE_TWO_HITS)).expect("decode");
+        let [x, y, z] = two.aim();
+        assert!(((x * x + y * y + z * z).sqrt() - 1.0).abs() < CLOSE);
+        assert_eq!(half_value(0x3c00), 1.0);
+        assert_eq!(half_value(0xc000), -2.0);
+        assert_eq!(half_value(0x0000), 0.0);
+        assert!(half_value(0x0001) > 0.0, "a subnormal");
+        assert_eq!(half_value(0x7c00), f32::INFINITY);
+        assert!(half_value(0x7e00).is_nan());
     }
 
     #[test]

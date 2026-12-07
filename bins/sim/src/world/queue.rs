@@ -61,9 +61,12 @@ use nw_bus::{ArenaSeat, MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKi
 use nw_content::instances::InstanceKind;
 use nw_messages::facet::{NO_GAME_MODE, component};
 use nw_messages::game_mode_participant::{
-    ELIGIBILITY_LEN, GameModeParticipantState, MatchmakingService, QueueEntry,
+    ELIGIBILITY_LEN, GAME_MODE_PARTICIPANT_COMPONENT, GameModeParticipantState, MatchmakingService,
+    QueueEntry,
 };
-use nw_messages::{FacetHeader, GameModeServerMsg, LeftGameModeQueueMsg, ServerMessage};
+use nw_messages::{
+    BundleMember, FacetHeader, GameModeServerMsg, LeftGameModeQueueMsg, MemberState, ServerMessage,
+};
 use nw_sim_core::Position;
 use uuid::Uuid;
 
@@ -74,7 +77,7 @@ use super::{Player, SimWorld, send_now, unix_ns};
 /// The 6254 activities of the queued game modes.
 pub(super) use nw_messages::game_mode::{
     ARENA_ACTIVITY, CAPTURE_THE_FLAG_ACTIVITY, CATACOMBS_ACTIVITY, OUTPOST_RUSH_ACTIVITY,
-    RANDOM_DUNGEON_ACTIVITY_TYPE, RANDOM_REGULAR_EXPEDITION_ACTIVITIES,
+    DIRECT_ACTIVITY_TYPE, RANDOM_DUNGEON_ACTIVITY_TYPE, RANDOM_REGULAR_EXPEDITION_ACTIVITIES,
 };
 /// The 6272 calls of one join; the last one queues (Observed: two per join).
 const ROLE_PICKS: u8 = 2;
@@ -223,6 +226,22 @@ fn in_random_pool(mode: &nw_content::instances::InstanceMode) -> bool {
         && super::expedition_scripts::expedition_script(&mode.id).is_some()
 }
 
+/// Undying (T347): queues the participant state that names `player`'s queue bars, with the
+/// refusal of a barred join: the client learns the leaver penalty it did not know (retail sent the
+/// list with the penalty, `3v3_arena_group_2` 765.332 s; Inferred: the client shows it).
+fn push_queue_bars(player: &mut Player) {
+    player.list_version += 1;
+    let eligible = player.arena.queue_eligible().to_vec();
+    let state = GameModeParticipantState {
+        eligible: Some(full(player.list_version, eligible)),
+        ..GameModeParticipantState::default()
+    };
+    player.extra_members.push(BundleMember {
+        component: GAME_MODE_PARTICIPANT_COMPONENT,
+        state: MemberState::GameModeParticipant(state),
+    });
+}
+
 impl SimWorld {
     /// 6211: the group eligibility subscription of player `entity`.
     pub(super) fn group_eligibility(&mut self, entity: Entity, subscribed: bool) {
@@ -239,24 +258,55 @@ impl SimWorld {
         );
     }
 
-    /// The game mode of the queue activity `activity`, when it runs here: the instance
-    /// catalog's arena, Outpost Rush or capture the flag (each is entered by its queue only).
-    fn queued_mode(&self, activity: u16) -> Option<(u32, String)> {
+    /// The game mode of the queue activity `activity`, open or closed: the instance
+    /// catalog's arena, Outpost Rush, capture the flag or the catacombs (each is entered by
+    /// its queue only), or the normal run of a chosen expedition (activity id and 0x16;
+    /// Observed: Amrine `0x4316`, `amrine_group_run_truegrave_hiveshadow_graphx` 230.147 s);
+    /// `None` on an instance sim.
+    fn activity_mode(&self, activity: u16) -> Option<&nw_content::instances::InstanceMode> {
         let kind = match activity {
             ARENA_ACTIVITY => InstanceKind::Arena,
             OUTPOST_RUSH_ACTIVITY => InstanceKind::OutpostRush,
             CAPTURE_THE_FLAG_ACTIVITY => InstanceKind::CaptureTheFlag,
             CATACOMBS_ACTIVITY => InstanceKind::Catacombs,
-            _ => return None,
+            _ => return self.queued_expedition(activity),
         };
-        if self.instance_sim || self.settings.closed_queues.holds(kind) {
+        if self.instance_sim {
             return None;
         }
         self.content
             .instances
             .modes()
             .find(|mode| mode.kind == kind)
+    }
+
+    /// The game mode of the queue activity `activity`, when it runs here and is open.
+    fn queued_mode(&self, activity: u16) -> Option<(u32, String)> {
+        self.activity_mode(activity)
+            .filter(|mode| !self.mode_closed(mode))
             .map(|mode| (mode.crc, mode.id.clone()))
+    }
+
+    /// Undying: the CRC of the game mode of `activity` when it is closed here (`closed_modes`).
+    pub(super) fn closed_queue(&self, activity: u16) -> Option<u32> {
+        self.activity_mode(activity)
+            .filter(|mode| self.mode_closed(mode))
+            .map(|mode| mode.crc)
+    }
+
+    /// The scripted expedition of chosen-expedition activity `activity` (normal runs only; a
+    /// mutated one is not queued yet).
+    fn queued_expedition(&self, activity: u16) -> Option<&nw_content::instances::InstanceMode> {
+        let [id, kind] = activity.to_be_bytes();
+        if kind != DIRECT_ACTIVITY_TYPE || self.instance_sim {
+            return None;
+        }
+        let found = self.content.instances.by_activity(id);
+        let Some((mode, 0)) = found.filter(|(mode, _)| in_random_pool(mode)) else {
+            tracing::info!(activity, "expedition queue refused: no scripted normal run");
+            return None;
+        };
+        Some(mode)
     }
 
     /// 6254: player `entity` (`number`) joins the queue of `activity`; `group` from the call's
@@ -278,6 +328,10 @@ impl SimWorld {
                 .iter()
                 .any(|(mode, from_ns)| mode == crc && now_ns < *from_ns)
         });
+        if barred {
+            tracing::info!(player = number, activity, "queue join refused: leaver penalty");
+            push_queue_bars(&mut player);
+        }
         let Some((crc, _)) = mode.filter(|_| !barred && !player.queue.is_queued()) else {
             return Some(ServerMessage::GameMode(
                 GameModeServerMsg::QueueGroupRemoved { header },
@@ -309,7 +363,6 @@ impl SimWorld {
         let supported = activity_type == RANDOM_DUNGEON_ACTIVITY_TYPE
             && difficulty == RANDOM_DUNGEON_REGULAR_DIFFICULTY
             && !self.instance_sim
-            && !self.settings.closed_queues.holds(InstanceKind::Expedition)
             && self.content.instances.modes().any(in_random_pool);
         let mut player = self.world.get_mut::<Player>(entity)?;
         let barred = player
@@ -317,6 +370,10 @@ impl SimWorld {
             .queue_eligible()
             .iter()
             .any(|(mode, from_ns)| *mode == RANDOM_DUNGEON_CRC && now_ns < *from_ns);
+        if barred {
+            tracing::info!(player = number, "random queue join refused: leaver penalty");
+            push_queue_bars(&mut player);
+        }
         if !supported || barred || player.queue.is_queued() {
             return Some(ServerMessage::GameMode(
                 GameModeServerMsg::QueueGroupRemoved { header },
@@ -379,15 +436,27 @@ impl SimWorld {
             let Some(mode) = content.instances.by_crc(pick.crc) else {
                 return;
             };
+            // A chosen expedition queues as the random one does, with its own game mode, so
+            // the director matches it alone (retail 3312: activity 7, mode "Dungeon").
+            let expedition = mode.kind == InstanceKind::Expedition;
             (
-                queued_activity(mode.kind),
+                if expedition {
+                    RANDOM_DUNGEON_ACTIVITY_TYPE
+                } else {
+                    queued_activity(mode.kind)
+                },
                 mode.id.clone(),
                 mode.rotation_map(unix_s).folder.clone(),
-                None,
+                expedition.then(|| mode.id.clone()),
             )
         };
+        let listed = if instance_game_mode.is_some() {
+            RANDOM_DUNGEON_CRC
+        } else {
+            pick.crc
+        };
         let queued = Queued {
-            crc: pick.crc,
+            crc: listed,
             joined_ns: server_ns,
             match_size: NOT_MATCHED,
         };
@@ -1161,6 +1230,7 @@ pub(super) mod tests {
             generated: false,
             rotation: vec![long, wide],
             rotation_span_seconds: Some(3600),
+            difficulty_progression: None,
         }
     }
 
@@ -1259,6 +1329,20 @@ pub(super) mod tests {
                 refused
             );
         }
+        // Undying (T347): the barred join also names the bar to the client.
+        let bars: Vec<_> = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .extra_members
+            .iter()
+            .filter_map(|member| match &member.state {
+                MemberState::GameModeParticipant(state) => state.eligible.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 1, "the arena join only: OPR is not barred");
+        assert_eq!(bars[0].elements, [(crc, u64::MAX)]);
         assert_eq!(
             call(
                 &mut world,
@@ -1270,10 +1354,9 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    fn a_random_expedition_join_queues_and_moves_into_an_expedition() {
-        let mut world = crate::world::tests::world_with_spawns(Vec::new());
-        let expedition = nw_content::instances::InstanceMode {
+    /// The retail Amrine expedition (one teleport), in the random pool.
+    fn amrine_mode() -> nw_content::instances::InstanceMode {
+        nw_content::instances::InstanceMode {
             id: "DungeonAmrine".to_owned(),
             crc: nw_formats::objectstream::lowercase_crc32("DungeonAmrine"),
             kind: InstanceKind::Expedition,
@@ -1307,7 +1390,79 @@ pub(super) mod tests {
             generated: false,
             rotation: Vec::new(),
             rotation_span_seconds: None,
+            difficulty_progression: None,
+        }
+    }
+
+    #[test]
+    fn a_chosen_expedition_join_queues_its_own_mode() {
+        let mut world = crate::world::tests::world_with_spawns(Vec::new());
+        let amrine = amrine_mode();
+        let crc = amrine.crc;
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: nw_content::instances::InstanceCatalog::build([amrine])
+                .with_activity(crc, 0x43),
+            ..crate::player_content::PlayerContent::default()
+        });
+        crate::world::tests::join(&mut world, PLAYER, 100.0);
+        let header = participant_header(PLAYER);
+        let join = |world: &mut SimWorld, activity| {
+            call(
+                world,
+                nw_messages::GameModeClientMsg::JoinQueueForActivities {
+                    header,
+                    activities: vec![nw_messages::QueueActivity {
+                        activity,
+                        extra: 1,
+                        flag: 1,
+                    }],
+                },
+            )
         };
+        // No mutated run is queued.
+        assert_eq!(
+            join(&mut world, 0x4416),
+            [ServerMessage::GameMode(
+                GameModeServerMsg::QueueGroupRemoved { header }
+            )]
+        );
+        // Retail 230.147 s: 6254 `01 4316 0001 01` -> 6295, then two 6272.
+        assert_eq!(
+            join(&mut world, 0x4316),
+            [ServerMessage::GameMode(
+                GameModeServerMsg::direct_role_selection(header, 0x4316, 1)
+            )]
+        );
+        for role in [1, 2] {
+            call(
+                &mut world,
+                nw_messages::GameModeClientMsg::SetMatchmakingRole { header, role },
+            );
+        }
+        let calls = world.take_queue_calls();
+        let [QueueCall::Join(join)] = calls.as_slice() else {
+            panic!("one join: {calls:?}");
+        };
+        assert_eq!(
+            (
+                join.game_mode.as_str(),
+                join.level.as_str(),
+                join.instance_game_mode.as_deref(),
+            ),
+            ("DungeonAmrine", "nw_dungeon_windsward_00", Some("DungeonAmrine"))
+        );
+        let mut players = world.world.query::<&Player>();
+        let listed: Vec<_> = players
+            .iter(&world.world)
+            .filter_map(|player| player.queue.queued.as_ref().map(|queued| queued.crc))
+            .collect();
+        assert_eq!(listed, [RANDOM_DUNGEON_CRC]);
+    }
+
+    #[test]
+    fn a_random_expedition_join_queues_and_moves_into_an_expedition() {
+        let mut world = crate::world::tests::world_with_spawns(Vec::new());
+        let expedition = amrine_mode();
         // An expedition with no retail run (no script) is never the random pick.
         let unscripted = nw_content::instances::InstanceMode {
             id: "DungeonDunwood02".to_owned(),

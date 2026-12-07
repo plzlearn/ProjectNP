@@ -18,14 +18,16 @@
 //! The live sim runs the searches off the tick ([`PathPool`]): a mob asks, stands, and walks the
 //! way from the tick its answer comes in.
 
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{self, AtomicU64};
-use std::sync::{Arc, Mutex, mpsc};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::sync::atomic::{self, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use nw_sim_core::walk_map::{OffMap, SizedGround};
 use nw_sim_core::{Ground, Position};
+use rustc_hash::FxHashMap;
 
 use crate::mob_ai::floor_line;
 
@@ -72,6 +74,13 @@ const FLOOR_BAND_M: f32 = 1.5;
 const POCKET_PLACES: usize = 4;
 /// A goal this near (ground plane) ends the search, with a straight floor line to it.
 pub const GOAL_REACH_M: f32 = CELL_M * 1.5;
+
+/// Whether a search with `options` from `from` can end at `to`: it takes no cell farther than
+/// its radius from its start and ends within [`GOAL_REACH_M`] of its goal, so a goal farther
+/// away gets no whole way, only a partial one after the search took all its cells.
+pub fn may_end_at(from: Position, to: Position, options: SearchOptions) -> bool {
+    from.horizontal_distance(to) <= options.radius_m + GOAL_REACH_M
+}
 /// A goal this far above or below a place is on another floor, m.
 const GOAL_HEIGHT_M: f32 = FLOOR_BAND_M;
 /// The furthest a way is pulled straight in one look, in points (our engineering limit).
@@ -122,6 +131,29 @@ impl PathPlan {
 
 /// A cell of the search: its column, row and floor band.
 type CellKey = (i32, i32, i32);
+
+thread_local! {
+    /// Undying (mob cost): the cells the searches of this thread took from their queues and the
+    /// floor lines they ran, since the last [`take_search_work`].
+    static SEARCH_WORK: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Adds `cells` taken and `lines` run to this thread's [`SEARCH_WORK`].
+fn count_search_work(cells: usize, lines: usize) {
+    SEARCH_WORK.with(|work| {
+        let (taken, run) = work.get();
+        work.set((
+            taken + u64::try_from(cells).unwrap_or(u64::MAX),
+            run + u64::try_from(lines).unwrap_or(u64::MAX),
+        ));
+    });
+}
+
+/// Undying (mob cost): the cells taken and floor lines run by this thread's searches since the
+/// last call.
+pub fn take_search_work() -> (u64, u64) {
+    SEARCH_WORK.with(|work| work.replace((0, 0)))
+}
 
 /// A place the search reached.
 #[derive(Debug, Clone, Copy)]
@@ -182,9 +214,24 @@ pub fn find_path_with(
     off_map: bool,
     options: SearchOptions,
 ) -> Option<PathPlan> {
+    find_path_until(ground, from, to, max_slope_deg, off_map, options, &|| false)
+}
+
+/// Undying (T389): [`find_path_with`] that stops early once `stop` says so (checked every
+/// [`STOP_CHECK_CELLS`] cells): the asker gave the search up. The way of a stopped search is
+/// the partial way of the cells it took.
+fn find_path_until(
+    ground: &dyn Ground,
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+    off_map: bool,
+    options: SearchOptions,
+    stop: &dyn Fn() -> bool,
+) -> Option<PathPlan> {
     let plain = OffMap(ground);
     let without_map = || {
-        search(&plain, from, to, max_slope_deg, options)
+        search(&plain, from, to, max_slope_deg, options, stop)
             .0
             .map(|plan| PathPlan {
                 off_map: true,
@@ -194,7 +241,10 @@ pub fn find_path_with(
     if off_map {
         return without_map();
     }
-    let (plan, places) = search(ground, from, to, max_slope_deg, options);
+    let (plan, places) = search(ground, from, to, max_slope_deg, options, stop);
+    if stop() {
+        return plan;
+    }
     let pocket = places <= POCKET_PLACES && !plan.as_ref().is_some_and(|plan| plan.complete);
     if pocket {
         without_map()
@@ -227,15 +277,191 @@ fn out_of_the_pocket(ground: &dyn Ground, way: PathPlan) -> PathPlan {
     }
 }
 
+/// A position as its exact bits (a key of [`KeptGround`]).
+type PlaceBits = [u32; 3];
+
+const fn place_bits(at: Position) -> PlaceBits {
+    [at.x.to_bits(), at.y.to_bits(), at.z.to_bits()]
+}
+
+/// Undying (mob cost): a ground that keeps the answers of the ground under it for the length of
+/// one search, by the exact bits of each question. The ground of a level does not change while
+/// a search runs, so each answer is the one the ground gives. Measured in the sim2 lab
+/// 2026-12-05 (59 spread bots): every line from a cell asked the floor and the stand of its own
+/// start again, eight lines a cell.
+struct KeptGround<'a> {
+    ground: &'a dyn Ground,
+    floors: RefCell<FxHashMap<PlaceBits, Option<f32>>>,
+    no_stand: RefCell<FxHashMap<PlaceBits, bool>>,
+    closed: RefCell<FxHashMap<PlaceBits, bool>>,
+    blocked: RefCell<FxHashMap<(PlaceBits, PlaceBits), bool>>,
+}
+
+impl<'a> KeptGround<'a> {
+    fn new(ground: &'a dyn Ground) -> Self {
+        Self {
+            ground,
+            floors: RefCell::default(),
+            no_stand: RefCell::default(),
+            closed: RefCell::default(),
+            blocked: RefCell::default(),
+        }
+    }
+}
+
+/// Undying (t-08): the floor and wall answers of a path thread's ground, kept across its
+/// searches by the exact bits of each question. A pool thread searches one ground all its life,
+/// and every wrapper of it in a search ([`SizedGround`], [`OffMap`]) passes these asks through
+/// unchanged, so each kept answer is the one the ground gives. A mob that stands and asks again
+/// (a goal it cannot reach) searches the same cells again; on the open world (t-08, 16 goals
+/// from each of 24 starts) 65 % of the floor asks had been asked by an earlier search.
+/// Off with `UNDYING_PATH_THREAD_CACHE=0`.
+#[derive(Default)]
+struct ThreadKept {
+    floors: FxHashMap<PlaceBits, Option<f32>>,
+    blocked: FxHashMap<(PlaceBits, PlaceBits), bool>,
+}
+
+/// Undying (t-08): the answers one path thread keeps before it forgets them all (our
+/// engineering limit: some 10 MB a thread).
+const MAX_THREAD_KEPT: usize = 262_144;
+
+thread_local! {
+    /// Undying (t-08): this path thread's kept answers; `None` off a pool thread.
+    static THREAD_KEPT: RefCell<Option<ThreadKept>> = const { RefCell::new(None) };
+}
+
+/// Undying (t-08): whether path threads keep answers across searches.
+fn thread_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("UNDYING_PATH_THREAD_CACHE").map_or(true, |value| value != "0")
+    })
+}
+
+/// Undying (t-08): the answer `ask` gives, kept on this thread in the map `store` picks.
+fn thread_kept<K: std::hash::Hash + Eq, V: Copy>(
+    key: K,
+    store: fn(&mut ThreadKept) -> &mut FxHashMap<K, V>,
+    ask: impl FnOnce() -> V,
+) -> V {
+    let known = THREAD_KEPT.with(|kept| {
+        kept.borrow_mut()
+            .as_mut()
+            .map(|kept| store(kept).get(&key).copied())
+    });
+    match known {
+        None => ask(),
+        Some(Some(value)) => value,
+        Some(None) => {
+            let value = ask();
+            THREAD_KEPT.with(|kept| {
+                if let Some(kept) = kept.borrow_mut().as_mut() {
+                    if kept.floors.len() + kept.blocked.len() >= MAX_THREAD_KEPT {
+                        *kept = ThreadKept::default();
+                    }
+                    store(kept).insert(key, value);
+                }
+            });
+            value
+        }
+    }
+}
+
+impl Ground for KeptGround<'_> {
+    fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+        self.ground.height_at(x, y)
+    }
+
+    fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+        let key = [x.to_bits(), y.to_bits(), z.to_bits()];
+        if let Some(&floor) = self.floors.borrow().get(&key) {
+            return floor;
+        }
+        let floor = thread_kept(key, |kept| &mut kept.floors, || {
+            self.ground.floor_at(x, y, z)
+        });
+        self.floors.borrow_mut().insert(key, floor);
+        floor
+    }
+
+    fn blocked(&self, from: Position, to: Position) -> bool {
+        let key = (place_bits(from), place_bits(to));
+        if let Some(&blocked) = self.blocked.borrow().get(&key) {
+            return blocked;
+        }
+        let blocked = thread_kept(key, |kept| &mut kept.blocked, || {
+            self.ground.blocked(from, to)
+        });
+        self.blocked.borrow_mut().insert(key, blocked);
+        blocked
+    }
+
+    fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+        self.ground.wall(from, to)
+    }
+
+    fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+        self.ground.first_solid(from, to)
+    }
+
+    fn road_share(&self, x: f32, y: f32) -> f32 {
+        self.ground.road_share(x, y)
+    }
+
+    fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_surface(x, y, sea_level_m)
+    }
+
+    fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
+        self.ground.water_flags(x, y)
+    }
+
+    fn no_stand(&self, feet: Position) -> bool {
+        let key = place_bits(feet);
+        if let Some(&no_stand) = self.no_stand.borrow().get(&key) {
+            return no_stand;
+        }
+        let no_stand = self.ground.no_stand(feet);
+        self.no_stand.borrow_mut().insert(key, no_stand);
+        no_stand
+    }
+
+    fn closed_by_walk_map(&self, feet: Position) -> bool {
+        let key = place_bits(feet);
+        if let Some(&closed) = self.closed.borrow().get(&key) {
+            return closed;
+        }
+        let closed = self.ground.closed_by_walk_map(feet);
+        self.closed.borrow_mut().insert(key, closed);
+        closed
+    }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.no_stand_sized(feet, radius_m)
+    }
+
+    fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.closed_by_walk_map_sized(feet, radius_m)
+    }
+
+    fn walk_radius_m(&self) -> f32 {
+        self.ground.walk_radius_m()
+    }
+}
+
 /// The way of [`find_path_with`] over `ground` as it is, with `options`, and the number of
 /// places the search reached.
 fn search(
-    ground: &dyn Ground,
+    level: &dyn Ground,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
     options: SearchOptions,
+    stop: &dyn Fn() -> bool,
 ) -> (Option<PathPlan>, usize) {
+    // Undying (mob cost): the ground's answers kept for this one search.
+    let ground = &KeptGround::new(level);
     // Cells of a search of tens of metres.
     #[allow(
         clippy::cast_possible_truncation,
@@ -272,8 +498,13 @@ fn search(
     }]);
     let mut nearest = 0;
     let mut expanded = 0;
+    let mut lines = 0;
     while let Some(Queued { node, .. }) = queue.pop() {
         if expanded >= options.max_expanded {
+            break;
+        }
+        // Undying (T389): a search its asker gave up stops here.
+        if expanded % STOP_CHECK_CELLS == STOP_CHECK_CELLS - 1 && stop() {
             break;
         }
         expanded += 1;
@@ -288,10 +519,13 @@ fn search(
         let near_goal = here.at.horizontal_distance(to) <= GOAL_REACH_M
             && (here.at.z - to.z).abs() <= GOAL_HEIGHT_M;
         if near_goal && goal_closed_by_map {
+            count_search_work(expanded, lines);
             let way = plan(ground, &nodes, node, to, true, max_slope_deg, options);
             return (Some(way), nodes.len());
         }
+        lines += usize::from(near_goal);
         if near_goal && let Some(end) = floor_line(ground, here.at, to, max_slope_deg) {
+            count_search_work(expanded, lines);
             nodes.push(Node {
                 at: end,
                 cost: here.cost + here.at.horizontal_distance(end),
@@ -314,6 +548,7 @@ fn search(
             if cell.horizontal_distance(from) > options.radius_m {
                 continue;
             }
+            lines += 1;
             let Some(end) = floor_line(ground, here.at, cell, max_slope_deg) else {
                 continue;
             };
@@ -338,6 +573,7 @@ fn search(
             });
         }
     }
+    count_search_work(expanded, lines);
     let way = (estimate(nodes[nearest].at) + CELL_M < estimate(from))
         .then(|| plan(ground, &nodes, nearest, to, false, max_slope_deg, options));
     (way, nodes.len())
@@ -392,15 +628,40 @@ const PATH_THREAD_NAME: &str = "path-search";
 /// 807 times in 28 minutes.
 const SPARE_CORES: usize = 2;
 const MAX_POOL_THREADS: usize = 4;
+/// Undying (T380): the most asks waiting in a pool per thread; one more is refused at once. A
+/// search took about 100 ms on average on the open world (load run of 108 players, 2026-12-02:
+/// 541.6 s over 1,554 searches), so a thread answers about 10 such asks in an ask's
+/// life of 1 s: an ask queued deeper than 8 waited out its life and was dropped unsearched
+/// (4,020 of 5,574 asks in that run) while its mob stood waiting for it.
+pub(crate) const MAX_QUEUED_PER_THREAD: usize = 8;
 /// Metric: way searches off the tick, by result.
 pub const METRIC_PATH_SEARCHES: &str = "sim_path_searches_total";
 /// Metric: the time the way searches off the tick took, in microseconds.
 pub const METRIC_PATH_SEARCH_MICROS: &str = "sim_path_search_microseconds_total";
+/// Undying (mob cost): the time of the searches by result, in microseconds.
+pub const METRIC_PATH_SEARCH_RESULT_MICROS: &str = "sim_path_search_result_microseconds_total";
+/// Undying (mob cost): the cells the searches took from their queues, by result.
+pub const METRIC_PATH_SEARCH_CELLS: &str = "sim_path_search_cells_total";
+/// Undying (mob cost): the floor lines the searches ran.
+pub const METRIC_PATH_SEARCH_LINES: &str = "sim_path_search_floor_lines_total";
+/// Undying (mob cost): the time asks waited in the queue, in microseconds.
+pub const METRIC_PATH_ASK_WAIT_MICROS: &str = "sim_path_ask_wait_microseconds_total";
+/// Undying (mob cost): the log target of each ask and answer (`debug`): a measure, off unless
+/// the log filter names it.
+pub const PATH_ASK_LOG: &str = "sim::path_asks";
 const RESULT_LABEL: &str = "result";
-/// The search found a whole way; a part of a way or none; its ask was too old to search.
+/// The search found a whole way; a part of a way or none; its ask was too old to search; the
+/// pool was full and refused the ask.
 const RESULT_FOUND: &str = "found";
 const RESULT_NONE: &str = "none";
 const RESULT_STALE: &str = "stale";
+const RESULT_REFUSED: &str = "refused";
+/// Undying (T389): its asker gave the ask up ([`PathPool::give_up_through`]) before or while it
+/// was searched; no answer is sent.
+const RESULT_GIVEN_UP: &str = "given_up";
+/// Undying (T389): a search checks whether its ask was given up once every this many cells
+/// (a cell is one or more floor lines, some microseconds each).
+const STOP_CHECK_CELLS: usize = 256;
 
 /// The threads of a [`PathPool`] on a machine whose tick may use `cores` threads: all but
 /// [`SPARE_CORES`], at least one and at most [`MAX_POOL_THREADS`].
@@ -419,7 +680,48 @@ struct PathJob {
     /// The body radius of the mob's walk map ([`SizedGround`]).
     radius_m: f32,
     off_map: bool,
+    /// When it was asked, or last brought up to date ([`PathPool::refresh`]): its life counts
+    /// from here.
     asked: Instant,
+    /// Undying (path asks): when it was first asked (the wait measure).
+    first_asked: Instant,
+}
+
+/// Undying (path asks): where an ask of a [`PathPool`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskState {
+    /// It waits for a thread.
+    Queued,
+    /// A thread searches it: its answer comes.
+    Running,
+    /// It was answered, dropped as too old or given up, or never taken.
+    Gone,
+}
+
+/// Undying (path asks): the asks of a [`PathPool`] that wait for a thread, and those its
+/// threads search, behind one lock.
+#[derive(Debug, Default)]
+struct Waiting {
+    jobs: VecDeque<PathJob>,
+    running: Vec<u64>,
+    /// The pool is gone: its threads end.
+    closed: bool,
+}
+
+/// Undying (path asks): the queue a pool and its threads share.
+#[derive(Debug, Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    ready: Condvar,
+}
+
+impl Queue {
+    /// The waiting asks; a lock poisoned by a panicked search still holds them.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// The answer to ask `id` of mob `mob`: the way [`find_path_with`] found.
@@ -438,10 +740,33 @@ pub struct PathAnswer {
 /// the sim up to 325 ms (open world, load run of 110 players, 2026-11-15). An ask older than the
 /// pool's life is dropped unsearched: its mob gave it up and asks again. A pool searches with
 /// its [`SearchOptions`] ([`MOB_SEARCH`] for the mobs, [`Self::new`]).
+///
+/// Undying (path asks): an ask that waits can be brought up to date by its asker
+/// ([`Self::refresh`]: the mob's new place and goal, its life from now) in its place in the
+/// queue, and the asker can see where its ask is ([`Self::state`]), so that a mob waits for an
+/// ask a thread searches and does not ask again beside an ask that waits.
 pub struct PathPool {
-    jobs: mpsc::Sender<PathJob>,
+    queue: Arc<Queue>,
     answers: Mutex<mpsc::Receiver<PathAnswer>>,
     next_id: AtomicU64,
+    /// The asks sent and not yet taken by a thread.
+    queued: Arc<AtomicUsize>,
+    /// The most asks that may wait ([`MAX_QUEUED_PER_THREAD`] for each thread).
+    max_queued: usize,
+    /// Undying (T389): the asks with an id below this are given up ([`Self::give_up_through`]):
+    /// none is searched any more, and a running search of one stops.
+    given_up_below: Arc<AtomicU64>,
+}
+
+impl Drop for PathPool {
+    // Undying (T389): a pool that goes (its bot left) stops the search its threads run, and its
+    // threads end.
+    fn drop(&mut self) {
+        self.given_up_below
+            .store(u64::MAX, atomic::Ordering::Release);
+        self.queue.lock().closed = true;
+        self.queue.ready.notify_all();
+    }
 }
 
 impl PathPool {
@@ -470,26 +795,62 @@ impl PathPool {
         life: Duration,
         options: SearchOptions,
     ) -> std::io::Result<Self> {
-        let (jobs, queue) = mpsc::channel();
         let (done, answers) = mpsc::channel();
-        let queue = Arc::new(Mutex::new(queue));
-        for _ in 0..threads.max(1) {
+        let queue = Arc::new(Queue::default());
+        let queued = Arc::new(AtomicUsize::new(0));
+        let given_up_below = Arc::new(AtomicU64::new(0));
+        let threads = threads.max(1);
+        for _ in 0..threads {
             let (queue, done, ground) = (Arc::clone(&queue), done.clone(), Arc::clone(&ground));
+            let queued = Arc::clone(&queued);
+            let given_up_below = Arc::clone(&given_up_below);
             std::thread::Builder::new()
                 .name(PATH_THREAD_NAME.to_owned())
-                .spawn(move || search_jobs(&queue, &done, &*ground, life, options))?;
+                .spawn(move || {
+                    crate::tail_trace::pin(crate::tail_trace::Role::Path);
+                    if thread_cache_on() {
+                        THREAD_KEPT.with(|kept| *kept.borrow_mut() = Some(ThreadKept::default()));
+                    }
+                    search_jobs(
+                        &queue,
+                        &queued,
+                        &done,
+                        &*ground,
+                        life,
+                        options,
+                        &given_up_below,
+                    );
+                })?;
         }
         Ok(Self {
-            jobs,
+            queue,
             answers: Mutex::new(answers),
             next_id: AtomicU64::new(0),
+            queued,
+            max_queued: threads * MAX_QUEUED_PER_THREAD,
+            given_up_below,
         })
+    }
+
+    /// Undying (T389): gives up every ask up to and including `id`: a waiting one is not
+    /// searched, a running search stops within [`STOP_CHECK_CELLS`] cells, and neither sends
+    /// an answer. For a pool whose asks are given up in the order they were made (a bot's own
+    /// pool, one asker); the mobs' pool never gives up.
+    pub fn give_up_through(&self, id: u64) {
+        self.given_up_below
+            .fetch_max(id.saturating_add(1), atomic::Ordering::AcqRel);
+    }
+
+    /// Undying (path asks): whether an ask now would be taken (fewer than the most asks wait).
+    pub fn has_room(&self) -> bool {
+        self.queued.load(atomic::Ordering::Acquire) < self.max_queued
     }
 
     /// Asks the way of mob `mob` from `from` to `to` for its slope limit `max_slope_deg` on the
     /// walk map of body radius `radius_m`, without the walk map when `off_map`
     /// ([`find_path_with`]);
-    /// the ask's id, which its answer carries ([`Self::answers`]).
+    /// the ask's id, which its answer carries ([`Self::answers`]). `None` when the pool is full
+    /// ([`MAX_QUEUED_PER_THREAD`]): the ask gets no answer, as one too old to search.
     pub fn ask(
         &self,
         mob: u64,
@@ -498,9 +859,15 @@ impl PathPool {
         max_slope_deg: Option<f32>,
         radius_m: f32,
         off_map: bool,
-    ) -> u64 {
+    ) -> Option<u64> {
+        let mut waiting = self.queue.lock();
+        if waiting.jobs.len() >= self.max_queued {
+            metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => RESULT_REFUSED).increment(1);
+            return None;
+        }
         let id = self.next_id.fetch_add(1, atomic::Ordering::Relaxed);
-        let job = PathJob {
+        let asked = Instant::now();
+        waiting.jobs.push_back(PathJob {
             mob,
             id,
             from,
@@ -508,13 +875,64 @@ impl PathPool {
             max_slope_deg,
             radius_m,
             off_map,
-            asked: Instant::now(),
-        };
-        if self.jobs.send(job).is_err() {
-            // Every thread ended (a search panicked): the mob gets no answer and asks again.
+            asked,
+            first_asked: asked,
+        });
+        self.queued
+            .store(waiting.jobs.len(), atomic::Ordering::Release);
+        if waiting.closed {
+            // Every thread ended: the mob gets no answer and asks again.
             tracing::warn!(mob, "no path search thread is left");
         }
-        id
+        drop(waiting);
+        self.queue.ready.notify_one();
+        Some(id)
+    }
+
+    /// Undying (path asks): where ask `id` is.
+    pub fn state(&self, id: u64) -> AskState {
+        let waiting = self.queue.lock();
+        if waiting.jobs.iter().any(|job| job.id == id) {
+            AskState::Queued
+        } else if waiting.running.contains(&id) {
+            AskState::Running
+        } else {
+            AskState::Gone
+        }
+    }
+
+    /// Undying (path asks): brings ask `id`, while it waits for a thread, up to date: the way
+    /// from `from` to `to` for `max_slope_deg`, `radius_m` and `off_map` as [`Self::ask`] takes
+    /// them, its life from now, in its place in the queue. Whether it still waited (`false`: a
+    /// thread took it, or it is gone).
+    pub fn refresh(
+        &self,
+        id: u64,
+        from: Position,
+        to: Position,
+        max_slope_deg: Option<f32>,
+        radius_m: f32,
+        off_map: bool,
+    ) -> bool {
+        let mut waiting = self.queue.lock();
+        let Some(job) = waiting.jobs.iter_mut().find(|job| job.id == id) else {
+            return false;
+        };
+        job.from = from;
+        job.to = to;
+        job.max_slope_deg = max_slope_deg;
+        job.radius_m = radius_m;
+        job.off_map = off_map;
+        job.asked = Instant::now();
+        true
+    }
+
+    /// Undying: asks taken since the start and asks waiting for a thread (`!stats`).
+    pub fn load(&self) -> (u64, usize) {
+        (
+            self.next_id.load(atomic::Ordering::Relaxed),
+            self.queued.load(atomic::Ordering::Relaxed),
+        )
     }
 
     /// The answers that came in since the last call.
@@ -529,47 +947,99 @@ impl PathPool {
 /// A thread of a [`PathPool`]: it searches the asks of `queue` over `ground` with `options` and
 /// sends their answers to `done`, until the pool is gone.
 fn search_jobs(
-    queue: &Mutex<mpsc::Receiver<PathJob>>,
+    queue: &Queue,
+    queued: &AtomicUsize,
     done: &mpsc::Sender<PathAnswer>,
     ground: &dyn Ground,
     life: Duration,
     options: SearchOptions,
+    given_up_below: &AtomicU64,
 ) {
+    let given_up = |id: u64| id < given_up_below.load(atomic::Ordering::Acquire);
     loop {
-        let job = match queue.lock() {
-            Ok(queue) => queue.recv(),
-            Err(_) => return,
+        let job = {
+            let mut waiting = queue.lock();
+            loop {
+                if waiting.closed {
+                    return;
+                }
+                if let Some(job) = waiting.jobs.pop_front() {
+                    queued.store(waiting.jobs.len(), atomic::Ordering::Release);
+                    waiting.running.push(job.id);
+                    break job;
+                }
+                waiting = queue
+                    .ready
+                    .wait(waiting)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         };
-        let Ok(job) = job else {
-            return;
-        };
-        if job.asked.elapsed() > life {
+        let finished = || queue.lock().running.retain(|id| *id != job.id);
+        let waited = job.asked.elapsed();
+        let wait_us = u64::try_from(job.first_asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+        metrics::counter!(METRIC_PATH_ASK_WAIT_MICROS).increment(wait_us);
+        if waited > life {
             metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => RESULT_STALE).increment(1);
+            finished();
+            continue;
+        }
+        if given_up(job.id) {
+            metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => RESULT_GIVEN_UP).increment(1);
+            finished();
             continue;
         }
         let started = Instant::now();
-        let plan = find_path_with(
+        take_search_work();
+        let plan = find_path_until(
             &SizedGround::new(ground, job.radius_m),
             job.from,
             job.to,
             job.max_slope_deg,
             job.off_map,
             options,
+            &|| given_up(job.id),
         );
+        if given_up(job.id) {
+            metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => RESULT_GIVEN_UP).increment(1);
+            finished();
+            continue;
+        }
         let result = if plan.as_ref().is_some_and(|plan| plan.complete) {
             RESULT_FOUND
         } else {
             RESULT_NONE
         };
         metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => result).increment(1);
-        metrics::counter!(METRIC_PATH_SEARCH_MICROS)
-            .increment(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        metrics::counter!(METRIC_PATH_SEARCH_MICROS).increment(micros);
+        metrics::counter!(METRIC_PATH_SEARCH_RESULT_MICROS, RESULT_LABEL => result)
+            .increment(micros);
+        let (cells, lines) = take_search_work();
+        metrics::counter!(METRIC_PATH_SEARCH_CELLS, RESULT_LABEL => result).increment(cells);
+        metrics::counter!(METRIC_PATH_SEARCH_LINES).increment(lines);
+        tracing::debug!(
+            target: PATH_ASK_LOG,
+            mob = job.mob,
+            id = job.id,
+            result,
+            partial = plan.is_some(),
+            cells,
+            lines,
+            micros,
+            wait_us,
+            distance_m = job.from.horizontal_distance(job.to),
+            "path answer"
+        );
         let answer = PathAnswer {
             mob: job.mob,
             id: job.id,
             plan,
         };
-        if done.send(answer).is_err() {
+        // The answer is sent before the ask leaves the running ones, so that an asker that finds
+        // its ask gone finds its answer too.
+        let sent = done.send(answer);
+        finished();
+        if sent.is_err() {
             return;
         }
     }
@@ -739,7 +1209,8 @@ mod tests {
         let ids: Vec<u64> = asks
             .iter()
             .map(|&(from, to)| pool.ask(MOB, from, to, None, MOB_BODY.radius_m, false))
-            .collect();
+            .collect::<Option<_>>()
+            .expect("the pool takes every ask");
         let mut answers = answers_of(&pool, asks.len());
         answers.sort_by_key(|answer| answer.id);
         assert_eq!(answers.len(), asks.len(), "every ask is answered");
@@ -812,7 +1283,9 @@ mod tests {
             ..at(1.0, 1.0)
         };
         let to = at(3.0, 3.0);
-        let id = pool.ask(1, from, to, None, MOB_BODY.radius_m, false);
+        let id = pool
+            .ask(1, from, to, None, MOB_BODY.radius_m, false)
+            .expect("an ask");
         let answers = answers_of(&pool, 1);
         assert_eq!(answers.len(), 1, "the ask is answered");
         assert_eq!(answers[0].id, id);
@@ -820,6 +1293,117 @@ mod tests {
             answers[0].plan,
             find_path_with(&Deck, from, to, None, false, SAME_FLOOR)
         );
+    }
+
+    #[test]
+    fn a_goal_beyond_the_search_radius_gets_no_whole_way() {
+        let from = at(0.0, 0.0);
+        let edge = SEARCH_RADIUS_M + GOAL_REACH_M;
+        assert!(may_end_at(from, at(edge, 0.0), MOB_SEARCH));
+        assert!(!may_end_at(from, at(edge + 0.1, 0.0), MOB_SEARCH));
+        // Open flat ground: the far goal gets only a partial way, the near one a whole way.
+        let open = Walls(Vec::new());
+        let far = find_path(&open, from, at(edge + CELL_M, 0.0), None, false).expect("a part");
+        assert!(!far.complete, "{far:?}");
+        let near = find_path(&open, from, at(edge - CELL_M, 0.0), None, false).expect("a way");
+        assert!(near.complete, "{near:?}");
+    }
+
+    /// A ground whose every answer waits until [`Gate::open`] is set, so that a pool's
+    /// threads hold their first asks.
+    struct Gate(std::sync::atomic::AtomicBool);
+
+    impl Ground for Gate {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            while !self.0.load(atomic::Ordering::Acquire) {
+                std::thread::sleep(ANSWER_POLL);
+            }
+            Some(GROUND_Z)
+        }
+    }
+
+    #[test]
+    fn a_full_pool_refuses_an_ask_at_once_and_takes_asks_again_as_it_empties() {
+        const THREADS: usize = 1;
+        let gate = Arc::new(Gate(std::sync::atomic::AtomicBool::new(false)));
+        let pool = PathPool::new(
+            Arc::clone(&gate) as Arc<dyn Ground + Send + Sync>,
+            THREADS,
+            ANSWER_WAIT,
+        )
+        .expect("a pool");
+        let ask = || {
+            pool.ask(
+                1,
+                at(0.0, 0.0),
+                at(3.0, 0.0),
+                None,
+                MOB_BODY.radius_m,
+                false,
+            )
+        };
+        // The thread takes one ask and waits at the gate; the rest wait in the queue.
+        let first = ask().expect("the first ask");
+        let until = Instant::now() + ANSWER_WAIT;
+        while pool.queued.load(atomic::Ordering::Acquire) > 0 && Instant::now() < until {
+            std::thread::sleep(ANSWER_POLL);
+        }
+        let queued: Vec<u64> = (0..THREADS * MAX_QUEUED_PER_THREAD)
+            .map(|_| ask().expect("a queued ask"))
+            .collect();
+        assert_eq!(ask(), None, "the full pool refuses the next ask");
+        gate.0.store(true, atomic::Ordering::Release);
+        let answers = answers_of(&pool, queued.len() + 1);
+        let mut ids: Vec<u64> = answers.iter().map(|answer| answer.id).collect();
+        ids.sort_unstable();
+        let mut asked = vec![first];
+        asked.extend(queued);
+        assert_eq!(ids, asked, "every ask it took is answered");
+        assert!(ask().is_some(), "the empty pool takes asks again");
+    }
+
+    #[test]
+    fn a_waiting_ask_is_brought_up_to_date_in_its_place_and_its_state_is_known() {
+        let gate = Arc::new(Gate(std::sync::atomic::AtomicBool::new(false)));
+        let pool = PathPool::new(
+            Arc::clone(&gate) as Arc<dyn Ground + Send + Sync>,
+            1,
+            ANSWER_WAIT,
+        )
+        .expect("a pool");
+        let ask = |to: Position| {
+            pool.ask(1, at(0.0, 0.0), to, None, MOB_BODY.radius_m, false)
+                .expect("an ask")
+        };
+        let first = ask(at(3.0, 0.0));
+        let until = Instant::now() + ANSWER_WAIT;
+        while pool.state(first) != AskState::Running && Instant::now() < until {
+            std::thread::sleep(ANSWER_POLL);
+        }
+        assert_eq!(pool.state(first), AskState::Running, "the thread holds it");
+        let second = ask(at(4.0, 0.0));
+        assert_eq!(pool.state(second), AskState::Queued);
+        let (from, to) = (at(1.0, 0.0), at(5.0, 0.0));
+        assert!(pool.refresh(second, from, to, None, MOB_BODY.radius_m, false));
+        assert!(
+            !pool.refresh(first, from, to, None, MOB_BODY.radius_m, false),
+            "a running ask is not changed"
+        );
+        gate.0.store(true, atomic::Ordering::Release);
+        let mut answers = answers_of(&pool, 2);
+        answers.sort_by_key(|answer| answer.id);
+        assert_eq!(
+            answers.iter().map(|answer| answer.id).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert_eq!(
+            answers[1].plan,
+            find_path(&*gate, from, to, None, false),
+            "the way of the ask as it was brought up to date"
+        );
+        assert_eq!(pool.state(first), AskState::Gone);
+        assert_eq!(pool.state(second), AskState::Gone);
+        assert!(pool.has_room());
     }
 
     #[test]
@@ -835,5 +1419,141 @@ mod tests {
         );
         std::thread::sleep(ANSWER_POLL * 20);
         assert_eq!(pool.answers(), Vec::new(), "no answer to an old ask");
+    }
+
+    /// Undying (T389): open flat ground that counts its height reads and takes 20 us for each,
+    /// so that a wide search runs for many seconds; a closed box holds the place x 300.
+    struct SlowGround(AtomicUsize);
+
+    impl Ground for SlowGround {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            self.0.fetch_add(1, atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_micros(20));
+            Some(GROUND_Z)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            (295.0..=305.0).contains(&feet.x) && (-5.0..=5.0).contains(&feet.y)
+        }
+    }
+
+    #[test]
+    fn a_given_up_search_stops_sends_no_answer_and_frees_its_thread() {
+        const WIDE: SearchOptions = SearchOptions {
+            radius_m: 400.0,
+            max_expanded: 1_000_000,
+            same_floor_pulls: true,
+        };
+        let ground = Arc::new(SlowGround(AtomicUsize::new(0)));
+        let pool = PathPool::with_options(
+            Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>,
+            1,
+            ANSWER_WAIT * 6,
+            WIDE,
+        )
+        .expect("a pool");
+        let ask = |to: Position| pool.ask(1, at(0.0, 0.0), to, None, MOB_BODY.radius_m, false);
+        let boxed = ask(at(300.0, 0.0)).expect("the first ask");
+        // The search runs: the ground is read.
+        let until = Instant::now() + ANSWER_WAIT;
+        while ground.0.load(atomic::Ordering::Relaxed) == 0 && Instant::now() < until {
+            std::thread::sleep(ANSWER_POLL);
+        }
+        let near = ask(at(3.0, 0.0)).expect("the second ask");
+        let queued = ask(at(4.0, 0.0)).expect("the third ask");
+        pool.give_up_through(boxed);
+        let started = Instant::now();
+        let answers = answers_of(&pool, 2);
+        let ids: Vec<u64> = answers.iter().map(|answer| answer.id).collect();
+        assert_eq!(ids, vec![near, queued], "no answer to the given-up ask");
+        assert!(
+            started.elapsed() < ANSWER_WAIT,
+            "the thread was freed: {:?}",
+            started.elapsed()
+        );
+        // Giving up an older id later does not take back a newer give-up.
+        pool.give_up_through(0);
+        let last = ask(at(2.0, 0.0)).expect("a fourth ask");
+        assert_eq!(answers_of(&pool, 1)[0].id, last);
+    }
+
+    #[test]
+    fn a_search_that_is_never_stopped_is_the_search_with_options() {
+        let walls = two_walls();
+        let (from, to) = (at(0.0, 0.0), at(14.0, 0.0));
+        assert_eq!(
+            find_path_until(&walls, from, to, None, false, MOB_SEARCH, &|| false),
+            find_path(&walls, from, to, None, false)
+        );
+    }
+
+    /// Undying (t-08): [`two_walls`] whose floor and wall asks are counted.
+    struct CountedWalls(Walls, Arc<AtomicUsize>);
+
+    impl Ground for CountedWalls {
+        fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+            self.0.height_at(x, y)
+        }
+
+        fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+            self.1.fetch_add(1, atomic::Ordering::Relaxed);
+            self.0.floor_at(x, y, z)
+        }
+
+        fn blocked(&self, from: Position, to: Position) -> bool {
+            self.1.fetch_add(1, atomic::Ordering::Relaxed);
+            self.0.blocked(from, to)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.0.no_stand(feet)
+        }
+    }
+
+    /// Undying (t-08): a pool thread keeps the floor and wall answers of its ground across its
+    /// searches: the same ask again gives the same way without asking the ground again. A search
+    /// off a pool thread keeps nothing past itself, as before.
+    #[test]
+    fn a_pool_thread_keeps_floor_and_wall_answers_across_its_searches() {
+        let (from, to) = (at(0.0, 0.0), at(14.0, 0.0));
+        let asks = Arc::new(AtomicUsize::new(0));
+        let ground = CountedWalls(two_walls(), Arc::clone(&asks));
+        let mut direct = Vec::new();
+        for _ in 0..2 {
+            let before = asks.load(atomic::Ordering::Relaxed);
+            let plan = find_path(&ground, from, to, None, false);
+            assert_eq!(plan, find_path(&two_walls(), from, to, None, false));
+            direct.push(asks.load(atomic::Ordering::Relaxed) - before);
+        }
+        assert!(direct[0] > 0 && direct[0] == direct[1], "{direct:?}");
+        let pool = PathPool::new(Arc::new(ground), 1, ANSWER_WAIT).expect("a pool");
+        let mut pooled = Vec::new();
+        for _ in 0..2 {
+            let before = asks.load(atomic::Ordering::Relaxed);
+            pool.ask(1, from, to, None, MOB_BODY.radius_m, false)
+                .expect("room");
+            let answers = answers_of(&pool, 1);
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].plan, find_path(&two_walls(), from, to, None, false));
+            pooled.push(asks.load(atomic::Ordering::Relaxed) - before);
+        }
+        if thread_cache_on() {
+            assert_eq!(pooled, vec![direct[0], 0]);
+        } else {
+            assert_eq!(pooled, direct);
+        }
+    }
+
+    /// Undying (t-08): a thread's kept answers are forgotten at their limit.
+    #[test]
+    fn a_thread_forgets_its_kept_answers_at_their_limit() {
+        THREAD_KEPT.with(|kept| *kept.borrow_mut() = Some(ThreadKept::default()));
+        let limit = u32::try_from(MAX_THREAD_KEPT).expect("a limit");
+        for index in 0..=limit {
+            thread_kept([index, 0, 0], |kept| &mut kept.floors, || Some(1.0));
+        }
+        let again = thread_kept([limit, 0, 0], |kept| &mut kept.floors, || Some(2.0));
+        let kept = THREAD_KEPT.with(|kept| kept.borrow_mut().take().map(|kept| kept.floors.len()));
+        assert_eq!((kept, again), (Some(1), Some(1.0)));
     }
 }

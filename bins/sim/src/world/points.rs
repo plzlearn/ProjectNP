@@ -64,6 +64,9 @@ pub(super) struct Attributes {
     level_sent: Option<u32>,
     /// Whether a spend changed the values since the last bundle.
     spent_changed: bool,
+    /// Undying (T190): the points the worn perks add, by attribute id
+    /// ([`nw_content::gear_attributes`]).
+    gear: [u32; ATTRIBUTE_COUNT],
 }
 
 impl Attributes {
@@ -183,12 +186,42 @@ impl Attributes {
         })
     }
 
-    /// The final value of attribute `id`: its base and its spent points; 0 for an id the rules
-    /// do not have.
+    /// The final value of attribute `id`: its base, its spent points and (Undying, T190) the
+    /// points of the worn perks; 0 for an id the rules do not have.
     pub(super) fn value(&self, rules: &CharacterPoints, id: u32) -> u32 {
+        self.own_value(rules, id).saturating_add(if rules.attribute(id).is_some() {
+            self.gear_on(id)
+        } else {
+            0
+        })
+    }
+
+    /// The value of attribute `id` from the character's own points: its base and its spent
+    /// points; 0 for an id the rules do not have.
+    fn own_value(&self, rules: &CharacterPoints, id: u32) -> u32 {
         rules
             .attribute(id)
             .map_or(0, |range| range.base.saturating_add(self.spent_on(id)))
+    }
+
+    fn gear_on(&self, id: u32) -> u32 {
+        usize::try_from(id)
+            .ok()
+            .and_then(|index| self.gear.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Undying (T190): sets the points the worn perks add (by attribute id); a change sends the
+    /// whole state with the next bundle, as a spend does (retail: the attribute values are the
+    /// final ones, gear included). Whether they changed.
+    pub(super) fn set_gear(&mut self, gear: [u32; ATTRIBUTE_COUNT]) -> bool {
+        if self.gear == gear {
+            return false;
+        }
+        self.gear = gear;
+        self.spent_changed = true;
+        true
     }
 
     fn spent_on(&self, id: u32) -> u32 {
@@ -206,15 +239,29 @@ impl Attributes {
         rules.attribute_points_at(level).saturating_sub(spent)
     }
 
-    /// The final value of each attribute, highest id first (retail order; a saved loadout keeps
-    /// them so, retail `Hiveloadouts`).
+    /// The final value of each attribute, highest id first (retail order), gear included.
     pub(super) fn values(&self, rules: &CharacterPoints) -> Vec<AttributeValue> {
+        self.values_of(rules, Self::value)
+    }
+
+    /// The value of each attribute from the character's own points, highest id first (a saved
+    /// loadout keeps them so, retail `Hiveloadouts`; Undying: without the gear's points, as
+    /// before T190).
+    pub(super) fn own_values(&self, rules: &CharacterPoints) -> Vec<AttributeValue> {
+        self.values_of(rules, Self::own_value)
+    }
+
+    fn values_of(
+        &self,
+        rules: &CharacterPoints,
+        value: fn(&Self, &CharacterPoints, u32) -> u32,
+    ) -> Vec<AttributeValue> {
         (0..ATTRIBUTE_COUNT)
             .rev()
             .filter_map(|index| {
                 let id = u32::try_from(index).ok()?;
                 rules.attribute(id)?;
-                Some((id, self.value(rules, id)))
+                Some((id, value(self, rules, id)))
             })
             .collect()
     }
@@ -240,6 +287,18 @@ fn max_health(
     )
 }
 
+/// Undying (perks1): the max health `max` with the share `share` its held abilities add
+/// (`MaxHealth`: the Health perk), without the fraction.
+fn with_ability_share(max: u32, share: f64) -> u32 {
+    if share == 0.0 {
+        return max;
+    }
+    // A max of a few thousand.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = (f64::from(max) * (1.0 + share).max(0.0)).floor() as u32;
+    scaled.max(1)
+}
+
 impl SimWorld {
     /// The max health of a player of `experience` with the spent attribute points `spent`.
     pub(super) fn player_max_health(&self, experience: u32, spent: &[AttributeValue]) -> u32 {
@@ -252,10 +311,29 @@ impl SimWorld {
         )
     }
 
+    /// Undying (T190): sets each player's attribute points from its worn perks
+    /// ([`nw_content::gear_attributes`]): after an equip, an unequip, a weapon swap (the perks of
+    /// a weapon count while it is in the hand, [`super::gear::Gear::worn_perks`]) and a gear score
+    /// change. The max health follows in [`SimWorld::tick_max_health`].
+    pub(super) fn tick_gear_attributes(&mut self) {
+        let content = std::sync::Arc::clone(&self.content);
+        let mut query = self.world.query::<&mut Player>();
+        for mut player in query.iter_mut(&mut self.world) {
+            let gear = player.gear.as_ref().map_or([0; ATTRIBUTE_COUNT], |gear| {
+                content.gear_attributes.points(&gear.worn_perks())
+            });
+            if player.attributes.gear != gear {
+                player.attributes.set_gear(gear);
+            }
+        }
+    }
+
     /// Moves each player's max health to its level and Constitution: after a level up, a spend,
     /// a refund and a food that adds Constitution (`MODConstitution`; the vitals change goes with
     /// the next bundle).
     pub(super) fn tick_max_health(&mut self) {
+        // Undying (perks1): the lasting mods of the held abilities first.
+        self.refresh_ability_mods();
         let content = std::sync::Arc::clone(&self.content);
         let base = self.combat.data.player_base_health();
         let mut query = self.world.query::<(&Player, &mut Vitals)>();
@@ -269,6 +347,7 @@ impl SimWorld {
                     .status_effects
                     .attribute_bonus(&content.status_effects, CONSTITUTION as usize),
             );
+            let max = with_ability_share(max, player.status_effects.ability_max_health());
             if vitals.health.max() != max {
                 vitals.health.set_max(max);
             }
@@ -411,6 +490,38 @@ mod tests {
             [],
             std::iter::empty::<PointRow<'_>>(),
         )
+    }
+
+    /// Undying (T190): the gear's points add to the final values, a change sends the whole
+    /// state, and the spend limit and a saved loadout count the own points alone.
+    #[test]
+    fn the_gear_points_add_to_the_values_and_a_change_sends_them() {
+        let rules = rules();
+        let mut attributes = Attributes::of(&[(STRENGTH, 5)], 0);
+        attributes.take_state(&rules, LEVEL_TWO, true);
+        assert_eq!(attributes.take_state(&rules, LEVEL_TWO, false), None);
+        let mut gear = [0; ATTRIBUTE_COUNT];
+        gear[CONSTITUTION as usize] = 12;
+        gear[STRENGTH as usize] = 3;
+        assert!(attributes.set_gear(gear));
+        assert!(!attributes.set_gear(gear), "the same points change nothing");
+        let state = attributes
+            .take_state(&rules, LEVEL_TWO, false)
+            .expect("the gear changed");
+        assert_eq!(
+            state.attributes,
+            Some(vec![(4, 5), (3, 5), (2, 13), (1, 5), (0, 17)])
+        );
+        assert_eq!(attributes.value(&rules, CONSTITUTION), 17);
+        assert_eq!(
+            attributes.own_values(&rules),
+            vec![(4, 5), (3, 5), (2, 10), (1, 5), (0, 5)]
+        );
+        assert_eq!(attributes.carried(), vec![(STRENGTH, 5)], "the save keeps the spent points");
+        // The 5 unspent points still fit under the largest value without the gear's.
+        attributes
+            .spend(&rules, LEVEL_TWO, &[STRENGTH], &[5])
+            .expect("spend");
     }
 
     #[test]
@@ -1080,6 +1191,61 @@ mod tests {
             );
         }
 
+        /// Undying (T190): a worn perk's Constitution raises the max health while it is worn.
+        #[test]
+        fn constitution_of_a_worn_perk_raises_the_max_health_while_it_is_worn() {
+            use nw_content::gear_attributes::{GearAttributes, PerkAttributes};
+            use nw_messages::paperdoll::slot;
+            const PERK: &str = "PerkID_Undying_Constitution";
+            let mut world = world();
+            let mut content = (*world.content).clone();
+            content.gear_attributes = GearAttributes::build([(
+                PERK.to_owned(),
+                PerkAttributes::new([5, 0, 0, 0, 0], None),
+            )]);
+            world.content = Arc::new(content);
+            let at_level = world.combat.data.player_base_health() + LEVEL_TWO_HEALTH;
+            let entity = world.player_by_number(PLAYER).expect("player");
+            {
+                use crate::world::gear::tests::{gear_with_staff, kits};
+                let chest = kits()
+                    .item("MysticArchetypeChest")
+                    .expect("the kit's chest")
+                    .clone();
+                let mut gear = gear_with_staff();
+                gear.wear_new(&chest, slot::CHEST).expect("worn");
+                world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+            }
+            let wear = |world: &mut SimWorld, perks: Vec<String>| {
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                let gear = player.gear.as_mut().expect("gear");
+                gear.set_worn_perks(slot::CHEST, perks);
+            };
+            wear(&mut world, vec![PERK.to_owned()]);
+            world.tick_gear_attributes();
+            world.tick_max_health();
+            assert_eq!(
+                health(&mut world).1,
+                at_level + 200,
+                "5 more Constitution: 10"
+            );
+            let points = world.content.progression.points.clone();
+            let value = |world: &SimWorld| {
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .attributes
+                    .value(&points, CONSTITUTION)
+            };
+            assert_eq!(value(&world), 10);
+            wear(&mut world, Vec::new());
+            world.tick_gear_attributes();
+            world.tick_max_health();
+            assert_eq!(health(&mut world).1, at_level, "back when it is taken off");
+            assert_eq!(value(&world), 5);
+        }
+
         #[test]
         fn a_food_that_adds_constitution_raises_the_max_health_while_it_is_held() {
             use nw_content::status_effects::{
@@ -1126,5 +1292,13 @@ mod tests {
             world.tick_max_health();
             assert_eq!(health(&mut world).1, at_level, "back when it ends");
         }
+    }
+
+    /// Undying (perks1): the Health perk's 3 % (at potency 1.2: 3.6 %) of a max of 14443.
+    #[test]
+    fn a_held_max_health_share_raises_the_max() {
+        assert_eq!(with_ability_share(14_443, 0.0), 14_443);
+        assert_eq!(with_ability_share(14_443, 0.036), 14_962);
+        assert_eq!(with_ability_share(1_000, -2.0), 1);
     }
 }

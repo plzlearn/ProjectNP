@@ -133,6 +133,12 @@ const OWN_DATA_BITS_HIGH: u8 = 0x53;
 /// cards of other players in the own retail captures (general-other-01, newchar-retail,
 /// newchar-linux); the own value `0x53` on the other 2.
 const REMOTE_DATA_BITS_HIGH: u8 = 0x03;
+/// Undying: the high flag byte of a player in a fast travel's move (retail: `42=53` on the
+/// traveller's last state where it left and on its card where it arrived, `03` again after its
+/// client loaded; fast travel study, 1,196 ledgers).
+pub const TRAVEL_DATA_BITS_HIGH: u8 = OWN_DATA_BITS_HIGH;
+/// Undying: the high flag byte of a player in the world ([`REMOTE_DATA_BITS_HIGH`]).
+pub const PLAYER_DATA_BITS_HIGH: u8 = REMOTE_DATA_BITS_HIGH;
 /// Slot 1 children of the height of the feet over the floor (`distGround`, a byte over 0 to
 /// 10 m) and of the depth of the water at them (`waterDepth`) (ALC constructor `FUN_142a36d50`:
 /// the first two names of the slot-1 list; run-15 movement study).
@@ -758,6 +764,12 @@ pub struct SecondSlayerState {
     pub stopped: bool,
 }
 
+/// Undying: the [`SlayerState::sequence`] of a state that goes out without its sequence (child
+/// 15). Retail's performance state `13=1c` at the creation of a musical performance carried none
+/// (`1520777389297369088_Music` and 4 more ledgers: 9 of 9 creates); the performer's client
+/// plays the performance itself.
+pub const NO_SLAYER_SEQUENCE: u64 = u64::MAX;
+
 impl SlayerState {
     /// The slayer state of the action `input` the client started, in ALC state `started`. The
     /// state (child 13) goes only with an action of the second slot: in the retail newchar capture
@@ -785,7 +797,10 @@ impl SlayerState {
     }
 
     fn children(self) -> Result<Vec<(usize, Vec<u8>)>, MessageError> {
-        let mut children = vec![(SLAYER_SEQUENCE_CHILD, prefixed_bytes(self.sequence)?)];
+        let mut children = Vec::new();
+        if self.sequence != NO_SLAYER_SEQUENCE {
+            children.push((SLAYER_SEQUENCE_CHILD, prefixed_bytes(self.sequence)?));
+        }
         if let Some(started) = self.started {
             children.push((SLAYER_STARTED_CHILD, started.to_be_bytes().to_vec()));
         }
@@ -1774,6 +1789,30 @@ impl AlcState {
         }
     }
 
+    /// The same state of slot 0 alone with `rotation` (child 11) at the body yaw `facing`, or
+    /// without it for `None`: retail's own `rotation` is the body, not the camera (ledger
+    /// 1516426369221791866: a camera spin changed the own `lookDir` alone).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn with_rotation(self, facing: Option<f32>) -> Result<Self, MessageError> {
+        let has_slot1 = self
+            .bytes
+            .first()
+            .is_none_or(|mask| mask & SLOT_BITS[1] != 0);
+        if has_slot1 {
+            return Ok(self);
+        }
+        let mut children: Vec<(usize, Vec<u8>)> = self
+            .slot0_children()?
+            .into_iter()
+            .filter(|(child, _)| *child != ROTATION_CHILD)
+            .collect();
+        children.extend(facing.map(|yaw| (ROTATION_CHILD, rotation_bytes(yaw))));
+        Ok(Self::of_slot0(children, self.pos10))
+    }
+
     /// A state of the client's own player on its clock `stamp`: the client takes an own state
     /// only with its number and time, and shows the network icon and clears its input history
     /// when none came for 2 s (network note: `FUN_14485b680`, `alc-server-timeout-for-input`).
@@ -1881,6 +1920,29 @@ impl AlcState {
             .collect();
         children.extend(added);
         Ok(Self::of_slot0(children, self.pos10))
+    }
+
+    /// Undying: the same state of slot 0 alone with `dataBitsHigh` (child 42) at `bits`;
+    /// `None` when it carries slot 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn with_data_bits_high(&self, bits: u8) -> Result<Option<Self>, MessageError> {
+        if self
+            .bytes
+            .first()
+            .is_none_or(|mask| mask & SLOT_BITS[1] != 0)
+        {
+            return Ok(None);
+        }
+        let mut children: Vec<(usize, Vec<u8>)> = self
+            .slot0_children()?
+            .into_iter()
+            .filter(|(child, _)| *child != DATA_BITS_HIGH_CHILD)
+            .collect();
+        children.push((DATA_BITS_HIGH_CHILD, vec![bits]));
+        Ok(Some(Self::of_slot0(children, self.pos10)))
     }
 
     /// One of the three states that move the client's own player to `pos`, facing `facing`
@@ -3787,6 +3849,26 @@ mod tests {
         // 1 + 2^-11 is half-way between two halves: ties go to the even one.
         assert_eq!(half_bits(1.0 + 2.0_f32.powi(-11)), 0x3c00);
         assert_eq!(half_bits(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3c02);
+    }
+
+    #[test]
+    fn a_state_without_a_sequence_leaves_child_15_out() {
+        // Retail `Music` 20574 ms, the performance created: `13=1c 14=015f`, no 15.
+        let performance = SlayerState {
+            state: Some(0x1c),
+            started: Some(0x015f),
+            sequence: NO_SLAYER_SEQUENCE,
+            second: None,
+        };
+        let mut children = performance.children().expect("children");
+        children.sort();
+        assert_eq!(
+            children,
+            [
+                (SLAYER_STATE_CHILD, vec![0x1c]),
+                (SLAYER_STARTED_CHILD, vec![0x01, 0x5f]),
+            ]
+        );
     }
 
     #[test]

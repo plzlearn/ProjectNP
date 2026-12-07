@@ -22,7 +22,7 @@
 //!   it). Its place in the selector is Inferred. The branch stays inside the officer's own
 //!   `CloseRange` condition (target within 3 m): the slam does not move him in.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nw_ai::classes::{Class, class_of};
 use nw_ai::data::{Archetype, CageAction, DamageTableRows, Grid, ProcWindow};
@@ -396,6 +396,83 @@ const SIBLING_TREES: [(&str, &str); 13] = [
     ),
 ];
 
+/// Undying, grade C: missing trees, the mannequin tag of the slices that may take a sibling, and
+/// that sibling (held, or reconstructed) of the same grid. Bound only when the slice's grid and
+/// table can play every task of the sibling ([`tagged_sibling`]).
+const TAGGED_SIBLINGS: [(&str, &str, &str); 10] = [
+    (
+        "sharedassets/ai/behaviortrees/seasons/season_02/season_02_sulfurelemental_event_base.behaviortree",
+        "Shaman",
+        "sharedassets/ai/behaviortrees/sandelemental/sandelemental_shaman_base_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/seasons/season_02/season_02_sulfurelemental_event_base.behaviortree",
+        "2H_Mace",
+        "sharedassets/ai/behaviortrees/sand_elemental_soldier/sand_elemental_soldier_base.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/dynasty_empress/worldboss/wb_dynastyheavy_basebehavior.behaviortree",
+        "Dynasty",
+        "sharedassets/ai/behaviortrees/corruptionheavy/dynastyheavy_basebehavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmother_adds_base_behavior.behaviortree",
+        "Corvid",
+        "sharedassets/ai/behaviortrees/medusa/corvid_medusa_minion_base_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmother_adds_base_behavior.behaviortree",
+        "Boar",
+        "sharedassets/ai/behaviortrees/medusa/boar_medusa_minion_base_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmother_adds_base_behavior.behaviortree",
+        "Reindeer",
+        "sharedassets/ai/behaviortrees/medusa/reindeer_medusa_minion_base_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/werebeast/paramtrees/wereraven_elite_base_overrides.behaviortree",
+        "Wereraven",
+        crate::reconstructed_trees::WERERAVEN,
+    ),
+    (
+        "sharedassets/ai/behaviortrees/upyr/upyr_consort_archivist_variable_base.behaviortree",
+        "Consort",
+        crate::reconstructed_trees::CONSORT,
+    ),
+    (
+        "sharedassets/ai/behaviortrees/hercyne/typhon/hercyne_typhonminion_base_behavior.behaviortree",
+        "Corvid",
+        "sharedassets/ai/behaviortrees/medusa/corvid_medusa_minion_base_behavior.behaviortree",
+    ),
+    (
+        "sharedassets/ai/behaviortrees/hercyne/broodmother/hercyne_broodmother_adds_base_behavior.behaviortree",
+        "Spider",
+        crate::reconstructed_trees::SPIDER_BASE,
+    ),
+];
+
+/// Tasks a sibling may name that its new grid lacks: the rat frame's pounce and self-kill (in
+/// every reconstructed tree, reported as missing tasks), fidgets and alerts (the stand-in has
+/// none either).
+fn idle_or_frame_task(task: &str) -> bool {
+    matches!(
+        task,
+        "Pounce_CAGE_Task" | "Fidget_CAGE_Task" | "Self_Kill_CAGE_Task"
+    ) || task.starts_with("Alert_")
+}
+
+/// Batch trees and tagged siblings stay off these slices: named and boss fights are another
+/// work item.
+const BOSS_SLICE_MARKERS: [&str; 3] = ["_named_", "boss", "_clone_"];
+
+/// Whether the slice's file name (not its folder: `worldboss/empress/wb_dynasty_heavy` is a
+/// minion) marks a named or boss fight.
+fn boss_slice(slice: &str) -> bool {
+    let file = slice.rsplit('/').next().unwrap_or(slice);
+    BOSS_SLICE_MARKERS.iter().any(|marker| file.contains(marker))
+}
+
 /// Standard `Server.pak` sub-trees reused by grid-built stand-in trees.
 const BASEAI_STUN: &str = "sharedassets/ai/behaviortrees/baseai/stun.behaviortree";
 const BASEAI_DISTANCE_LEASH: &str =
@@ -541,17 +618,7 @@ pub fn fill_missing_trees(
     actions: &[CageAction],
     damage_tables: &[DamageTableRows],
 ) -> Result<usize, DecodeError> {
-    let rows_of_table: HashMap<NameId, HashSet<String>> = damage_tables
-        .iter()
-        .map(|table| {
-            let rows = table
-                .rows
-                .iter()
-                .map(|row| decoder.name(*row).to_lowercase())
-                .collect();
-            (table.table, rows)
-        })
-        .collect();
+    let rows_of_table = rows_by_table(decoder, damage_tables);
     let mut filled = 0;
     for archetype in archetypes.iter_mut() {
         if archetype.trees.iter().any(|tree| tree.tree.is_some()) {
@@ -565,6 +632,17 @@ pub fn fill_missing_trees(
             continue;
         };
         if FTUE_SCRIPTED_TREES.contains(&first_path.as_str()) {
+            continue;
+        }
+        let own_grid = archetype.grid.and_then(|grid| grids.get(grid as usize));
+        let own_rows = archetype
+            .damage_table_id
+            .and_then(|table| rows_of_table.get(&table));
+        if let Some(tree_index) =
+            tagged_sibling(decoder, archetype, &first_path, (own_grid, own_rows), actions)
+        {
+            archetype.trees[0].tree = Some(tree_index);
+            filled += 1;
             continue;
         }
         if let Some((_, sibling)) = SIBLING_TREES
@@ -593,6 +671,163 @@ pub fn fill_missing_trees(
         }
     }
     Ok(filled)
+}
+
+/// The lowercase rows of each damage table.
+fn rows_by_table(
+    decoder: &TreeDecoder,
+    damage_tables: &[DamageTableRows],
+) -> HashMap<NameId, HashSet<String>> {
+    damage_tables
+        .iter()
+        .map(|table| {
+            let rows = table
+                .rows
+                .iter()
+                .map(|row| decoder.name(*row).to_lowercase())
+                .collect();
+            (table.table, rows)
+        })
+        .collect()
+}
+
+/// Whether `archetype` can play `task`: its grid has the action, the action an entry for its
+/// tags, and the entry's strikes name rows of its table ([`strikes_outside_table`]).
+fn plays(
+    decoder: &TreeDecoder,
+    archetype: &Archetype,
+    (grid, table_rows): (Option<&Grid>, Option<&HashSet<String>>),
+    actions: &[CageAction],
+    task: &str,
+) -> bool {
+    let Some(&(_, index)) = grid.and_then(|grid| {
+        grid.tasks
+            .iter()
+            .find(|(id, _)| decoder.name(*id) == task)
+    }) else {
+        return false;
+    };
+    let Some(action) = actions.get(index as usize) else {
+        return false;
+    };
+    let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
+    let Some(variant) = action.variant(&has_tag) else {
+        return false;
+    };
+    let windows: Vec<&ProcWindow> = variant
+        .windows
+        .iter()
+        .chain(action.weapon_variant(&has_tag).iter().flat_map(|wv| wv.windows.iter()))
+        .collect();
+    !table_rows.is_some_and(|rows| strikes_outside_table(decoder, &windows, rows))
+}
+
+fn has_tag_named(decoder: &TreeDecoder, archetype: &Archetype, tag: &str) -> bool {
+    archetype
+        .default_tags
+        .iter()
+        .any(|own| decoder.name(*own) == tag)
+}
+
+/// The CAGE and navigation tasks of the tree at `root` (sub-trees not followed).
+fn named_tasks(decoder: &TreeDecoder, root: NodeId) -> HashSet<String> {
+    let mut tasks = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let kind = &decoder.node_at(id).kind;
+        if let Some(param) = kind.task()
+            && let Some(Value::Text(task)) = param.value
+        {
+            tasks.insert(decoder.name(task).to_owned());
+        }
+        stack.extend(kind.child());
+        if let Some(children) = kind.children() {
+            stack.extend_from_slice(decoder.child_list(children));
+        }
+    }
+    tasks
+}
+
+/// The [`TAGGED_SIBLINGS`] tree for `archetype`, when it can play every task of it.
+fn tagged_sibling(
+    decoder: &TreeDecoder,
+    archetype: &Archetype,
+    missing: &str,
+    own: (Option<&Grid>, Option<&HashSet<String>>),
+    actions: &[CageAction],
+) -> Option<u32> {
+    let slice = decoder.name(archetype.slice);
+    if boss_slice(slice) {
+        return None;
+    }
+    let (_, _, sibling) = TAGGED_SIBLINGS.iter().find(|(path, tag, _)| {
+        *path == missing && has_tag_named(decoder, archetype, tag)
+    })?;
+    let (index, root) = decoder.tree_by_path(sibling)?;
+    let tasks = named_tasks(decoder, root?);
+    tasks
+        .iter()
+        .all(|task| idle_or_frame_task(task) || plays(decoder, archetype, own, actions, task))
+        .then_some(index)
+}
+
+/// Undying: unbinds a batch tree ([`crate::reconstructed_trees::batch_tree`]) from each slice that
+/// is a named or boss fight, has no attack set for its tags, or cannot play a task of its set
+/// ([`plays`]), so [`fill_missing_trees`] gives it the stand-in. Returns those slices with the
+/// tasks they lack (or why).
+pub fn unbind_unresolved(
+    decoder: &TreeDecoder,
+    archetypes: &mut [Archetype],
+    grids: &[Grid],
+    actions: &[CageAction],
+    damage_tables: &[DamageTableRows],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let rows_of_table = rows_by_table(decoder, damage_tables);
+    let mut unresolved = BTreeMap::new();
+    for archetype in archetypes.iter_mut() {
+        let Some(reference) = archetype.trees.first() else {
+            continue;
+        };
+        if reference.tree.is_none() {
+            continue;
+        }
+        let Some(family) = crate::reconstructed_trees::batch_tree(decoder.name(reference.path))
+        else {
+            continue;
+        };
+        let slice = decoder.name(archetype.slice);
+        let mut lacking = BTreeSet::new();
+        if boss_slice(slice) {
+            lacking.insert("(named or boss slice)".to_owned());
+        } else if let Some(attacks) =
+            family.attacks_for(|tag| has_tag_named(decoder, archetype, tag))
+        {
+            let own = (
+                archetype.grid.and_then(|grid| grids.get(grid as usize)),
+                archetype
+                    .damage_table_id
+                    .and_then(|table| rows_of_table.get(&table)),
+            );
+            for attack in attacks {
+                for task in attack.tasks() {
+                    if !plays(decoder, archetype, own, actions, task) {
+                        lacking.insert(task.to_owned());
+                    }
+                }
+            }
+        } else {
+            lacking.insert("(no attack set for its tags)".to_owned());
+        }
+        if !lacking.is_empty() {
+            unresolved.insert(slice.to_owned(), lacking);
+            archetype.trees[0].tree = None;
+        }
+    }
+    unresolved
 }
 
 /// Attack tasks discovered from one archetype's grid for its default tags.
@@ -1411,6 +1646,8 @@ mod unit_tests {
             initial_effects: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
+            ammo: Vec::new(),
+            weapon_projectile: None,
         }
     }
 
@@ -1644,6 +1881,153 @@ mod unit_tests {
             archetypes[2].trees[0].tree.is_some(),
             "spider receives a grid-built stand-in tree"
         );
+    }
+
+    /// The boss check reads the file name: the world boss's heavy minion is no boss.
+    #[test]
+    fn a_minion_in_a_world_boss_folder_is_no_boss_slice() {
+        assert!(!boss_slice(
+            "slices/characters/worldboss/empress/wb_dynasty_heavy.dynamicslice"
+        ));
+        assert!(boss_slice(
+            "slices/characters/catacombs_underworld/underworld_catacombs_boss_green_warden.dynamicslice"
+        ));
+        assert!(boss_slice(
+            "slices/characters/wex_levelvariants_named/upyr_mindthief_carmilla_clone_00.dynamicslice"
+        ));
+    }
+
+    /// A grid holding `tasks` (every action of `list`, for any tags), and those actions.
+    fn grid_of(decoder: &mut TreeDecoder, tasks: &[&str]) -> (Grid, Vec<CageAction>) {
+        let mut actions = Vec::new();
+        let mut ids = Vec::new();
+        for (index, task) in tasks.iter().enumerate() {
+            let name = task.trim_end_matches("_CAGE_Task");
+            actions.push(make_action(decoder, "upyr/upyr.actionlist", name, WINDOW_DAMAGE, &[]));
+            ids.push((decoder.intern(task), index as u32));
+        }
+        ids.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("upyr/upyr.grid"),
+            animation_database: None,
+            tasks: ids,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        (grid, actions)
+    }
+
+    /// A batch tree stays on a slice that can play its set; a slice missing one task, a named
+    /// slice and a slice with no set of its tags go back to the stand-in.
+    #[test]
+    fn a_batch_tree_is_unbound_from_slices_that_cannot_play_its_attacks() {
+        let grunt = &crate::reconstructed_trees::BATCH_3[0];
+        let ghastly = &crate::reconstructed_trees::BATCH_3[1];
+        let mut decoder = TreeDecoder::default();
+        let fake_name = decoder.intern("Fake");
+        let fake = decoder
+            .intern_node(Node {
+                name: fake_name,
+                utility: 0.0,
+                interruptable: true,
+                kind: NodeKind::Fake {
+                    indefinitely: false,
+                },
+            })
+            .expect("fake node");
+        decoder.add_built_tree(grunt.path, fake, 1).expect("grunt");
+        decoder.add_built_tree(ghastly.path, fake, 1).expect("ghastly");
+        let tasks: Vec<&str> = grunt.sets[0]
+            .1
+            .iter()
+            .flat_map(|attack| attack.tasks())
+            .collect();
+        let (full, actions) = grid_of(&mut decoder, &tasks);
+        let (short, short_actions) = grid_of(&mut decoder, &tasks[1..]);
+        let mut actions = actions;
+        let offset = actions.len() as u32;
+        actions.extend(short_actions);
+        let mut short = short;
+        for (_, index) in &mut short.tasks {
+            *index += offset;
+        }
+        let grids = vec![full, short];
+        let mut archetypes = vec![
+            empty_archetype(&mut decoder, "upyr_thrall_grunt.dynamicslice", grunt.path, Some(0), &["Grunt"]),
+            empty_archetype(&mut decoder, "upyr_thrall_grunt_t2.dynamicslice", grunt.path, Some(1), &["Grunt"]),
+            empty_archetype(&mut decoder, "upyr_thrall_grunt_named_00.dynamicslice", grunt.path, Some(0), &["Grunt"]),
+            empty_archetype(&mut decoder, "lost_ghastly_unarmed.dynamicslice", ghastly.path, Some(0), &["Ghastly"]),
+        ];
+        for archetype in &mut archetypes {
+            let path = decoder.name(archetype.trees[0].path).to_owned();
+            archetype.trees[0].tree = decoder.tree_by_path(&path).map(|(index, _)| index);
+        }
+        let unresolved = unbind_unresolved(&decoder, &mut archetypes, &grids, &actions, &[]);
+        assert!(archetypes[0].trees[0].tree.is_some(), "the full grid plays the set");
+        assert!(archetypes[1..].iter().all(|archetype| archetype.trees[0].tree.is_none()));
+        let lacking = |slice: &str| unresolved[slice].iter().cloned().collect::<Vec<_>>();
+        assert_eq!(lacking("upyr_thrall_grunt_t2.dynamicslice"), [tasks[0]]);
+        assert_eq!(
+            lacking("upyr_thrall_grunt_named_00.dynamicslice"),
+            ["(named or boss slice)"]
+        );
+        assert_eq!(
+            lacking("lost_ghastly_unarmed.dynamicslice"),
+            ["(no attack set for its tags)"]
+        );
+        assert_eq!(unresolved.len(), 3);
+    }
+
+    /// The sulfur shaman takes the sand shaman's tree when its grid plays every task but the
+    /// alert; a shaman whose grid lacks the bolt, and the heavy (no listed tag), do not.
+    #[test]
+    fn a_tagged_sibling_binds_only_slices_of_its_tag_that_play_all_its_tasks() {
+        let (missing, tag, sibling) = TAGGED_SIBLINGS[0];
+        assert_eq!(tag, "Shaman");
+        let mut decoder = TreeDecoder::default();
+        let empty = decoder.intern("");
+        let mut leaves = Vec::new();
+        for task in ["Attack_Bolt_CAGE_Task", "Alert_Roar_CAGE_Task"] {
+            let task = decoder.intern(task);
+            let name = decoder.intern("Leaf");
+            leaves.push(
+                decoder
+                    .intern_node(Node {
+                        name,
+                        utility: 0.0,
+                        interruptable: true,
+                        kind: NodeKind::Cage(Box::new(cage_params(task, true, empty))),
+                    })
+                    .expect("leaf"),
+            );
+        }
+        let list = decoder.intern_children(leaves).expect("list");
+        let name = decoder.intern("Root");
+        let root = decoder
+            .intern_node(Node {
+                name,
+                utility: 0.0,
+                interruptable: true,
+                kind: NodeKind::Selector(list),
+            })
+            .expect("root");
+        decoder.add_built_tree(sibling, root, 3).expect("sibling");
+        let (bolt, actions) = grid_of(&mut decoder, &["Attack_Bolt_CAGE_Task"]);
+        let grids = vec![bolt];
+        let mut archetypes = vec![
+            empty_archetype(&mut decoder, "sulfur_shaman.dynamicslice", missing, Some(0), &["Shaman"]),
+            empty_archetype(&mut decoder, "sulfur_shaman_gridless.dynamicslice", missing, None, &["Shaman"]),
+            empty_archetype(&mut decoder, "sulfur_heavy.dynamicslice", missing, None, &["SandElementalHeavy"]),
+        ];
+        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions, &[])
+            .expect("fill");
+        assert_eq!(filled, 1);
+        assert_eq!(
+            archetypes[0].trees[0].tree,
+            decoder.tree_by_path(sibling).map(|(index, _)| index)
+        );
+        assert!(archetypes[1].trees[0].tree.is_none());
+        assert!(archetypes[2].trees[0].tree.is_none());
     }
 }
 

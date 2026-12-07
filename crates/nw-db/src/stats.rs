@@ -6,6 +6,7 @@
 
 use sqlx::PgPool;
 
+use crate::batch::insert_rows_then;
 use crate::error::DbError;
 
 /// The entity of a `Global` stat: global stats belong to no entity.
@@ -20,16 +21,6 @@ pub enum StatMerge {
     Greatest,
     /// The smaller of the two.
     Least,
-}
-
-impl StatMerge {
-    fn sql_name(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Greatest => "greatest",
-            Self::Least => "least",
-        }
-    }
 }
 
 /// One value to add to a stat.
@@ -98,32 +89,116 @@ pub struct StatValues {
     pub last_updated_ms: Option<u64>,
 }
 
-/// Adds `updates` in one transaction.
+/// The head of a multi-row stat upsert.
+const INSERT_STATS: &str = "INSERT INTO stat_value (namespace, stat_id, scope, entity_id, value) ";
+
+impl StatMerge {
+    /// The `ON CONFLICT` clause that joins a new value so.
+    const fn upsert(self) -> &'static str {
+        match self {
+            Self::Add => {
+                " ON CONFLICT (namespace, stat_id, entity_id) DO UPDATE SET \
+                 value = stat_value.value + EXCLUDED.value, \
+                 scope = EXCLUDED.scope, updated_at = now()"
+            }
+            Self::Greatest => {
+                " ON CONFLICT (namespace, stat_id, entity_id) DO UPDATE SET \
+                 value = GREATEST(stat_value.value, EXCLUDED.value), \
+                 scope = EXCLUDED.scope, updated_at = now()"
+            }
+            Self::Least => {
+                " ON CONFLICT (namespace, stat_id, entity_id) DO UPDATE SET \
+                 value = LEAST(stat_value.value, EXCLUDED.value), \
+                 scope = EXCLUDED.scope, updated_at = now()"
+            }
+        }
+    }
+
+    /// Two new values joined as PostgreSQL joins them one after the other (NaN is the largest
+    /// value there). Sums are exact for whole values below 2^53.
+    fn join(self, first: f64, second: f64) -> f64 {
+        match self {
+            Self::Add => first + second,
+            Self::Greatest if first.is_nan() || second.is_nan() => f64::NAN,
+            Self::Greatest => first.max(second),
+            Self::Least if first.is_nan() => second,
+            Self::Least if second.is_nan() => first,
+            Self::Least => first.min(second),
+        }
+    }
+}
+
+/// `updates` in rounds that each hold a stat at most once (an upsert may not change one row
+/// twice): the following updates of one stat with the same merge are joined into one, and a
+/// stat whose merge changes goes on in the next round. Rounds keep the order of each stat's
+/// updates.
+fn stat_rounds(updates: &[StatUpdate]) -> Vec<Vec<StatUpdate>> {
+    let mut runs: Vec<Vec<StatUpdate>> = Vec::new();
+    let mut index: std::collections::HashMap<(&str, &str, &str), usize> =
+        std::collections::HashMap::new();
+    for update in updates {
+        let key = (
+            update.namespace.as_str(),
+            update.stat_id.as_str(),
+            update.entity_id.as_str(),
+        );
+        let at = *index.entry(key).or_insert_with(|| {
+            runs.push(Vec::new());
+            runs.len() - 1
+        });
+        let run = &mut runs[at];
+        match run.last_mut() {
+            Some(last) if last.merge == update.merge => {
+                last.value = last.merge.join(last.value, update.value);
+                last.scope.clone_from(&update.scope);
+            }
+            _ => run.push(update.clone()),
+        }
+    }
+    let mut rounds = Vec::new();
+    for round in 0.. {
+        let next: Vec<StatUpdate> = runs
+            .iter()
+            .filter_map(|run| run.get(round).cloned())
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        rounds.push(next);
+    }
+    rounds
+}
+
+/// Adds `updates` in one transaction, in a few multi-row upserts (Undying t-10); the stored
+/// values are those of adding them one by one.
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Database`] when PostgreSQL fails; then no update is stored.
 pub async fn submit_stats(pool: &PgPool, updates: &[StatUpdate]) -> Result<(), DbError> {
+    let rounds = stat_rounds(updates);
     let mut transaction = pool.begin().await?;
-    for update in updates {
-        sqlx::query(
-            "INSERT INTO stat_value (namespace, stat_id, scope, entity_id, value) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (namespace, stat_id, entity_id) DO UPDATE SET \
-             value = CASE $6 \
-                 WHEN 'add' THEN stat_value.value + EXCLUDED.value \
-                 WHEN 'greatest' THEN GREATEST(stat_value.value, EXCLUDED.value) \
-                 ELSE LEAST(stat_value.value, EXCLUDED.value) END, \
-             scope = EXCLUDED.scope, updated_at = now()",
-        )
-        .bind(&update.namespace)
-        .bind(&update.stat_id)
-        .bind(&update.scope)
-        .bind(&update.entity_id)
-        .bind(update.value)
-        .bind(update.merge.sql_name())
-        .execute(&mut *transaction)
-        .await?;
+    for round in &rounds {
+        for merge in [StatMerge::Add, StatMerge::Greatest, StatMerge::Least] {
+            let rows: Vec<&StatUpdate> = round
+                .iter()
+                .filter(|update| update.merge == merge)
+                .collect();
+            insert_rows_then(
+                &mut transaction,
+                INSERT_STATS,
+                &rows,
+                merge.upsert(),
+                |row, update| {
+                    row.push_bind(&update.namespace)
+                        .push_bind(&update.stat_id)
+                        .push_bind(&update.scope)
+                        .push_bind(&update.entity_id)
+                        .push_bind(update.value);
+                },
+            )
+            .await?;
+        }
     }
     transaction.commit().await?;
     Ok(())
@@ -358,6 +433,65 @@ mod tests {
         assert!(global.last_updated_ms.is_some());
     }
 
+    /// The old upsert, one statement per update: the reference of the batched one.
+    async fn submit_stats_per_row(pool: &PgPool, updates: &[StatUpdate]) {
+        for update in updates {
+            sqlx::query(
+                "INSERT INTO stat_value (namespace, stat_id, scope, entity_id, value) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (namespace, stat_id, entity_id) DO UPDATE SET \
+                 value = CASE $6 \
+                     WHEN 'add' THEN stat_value.value + EXCLUDED.value \
+                     WHEN 'greatest' THEN GREATEST(stat_value.value, EXCLUDED.value) \
+                     ELSE LEAST(stat_value.value, EXCLUDED.value) END, \
+                 scope = EXCLUDED.scope, updated_at = now()",
+            )
+            .bind(&update.namespace)
+            .bind(&update.stat_id)
+            .bind(&update.scope)
+            .bind(&update.entity_id)
+            .bind(update.value)
+            .bind(match update.merge {
+                StatMerge::Add => "add",
+                StatMerge::Greatest => "greatest",
+                StatMerge::Least => "least",
+            })
+            .execute(pool)
+            .await
+            .expect("per-row upsert");
+        }
+    }
+
+    /// t-10: the batched upserts store what one upsert per update stores, in a fresh table and
+    /// over stored values (the second time).
+    #[tokio::test]
+    async fn batched_stats_store_the_values_of_one_upsert_per_update() {
+        use super::round_tests::mixed_updates;
+        let (per_row, batched) = with_test_schema(async |pool| {
+            GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
+            for _ in 0..2 {
+                submit_stats_per_row(pool, &mixed_updates("old")).await;
+                submit_stats(pool, &mixed_updates("new"))
+                    .await
+                    .expect("submit");
+            }
+            let rows = |namespace: &'static str| {
+                sqlx::query_as::<_, (String, String, String, f64)>(
+                    "SELECT stat_id, scope, entity_id, value FROM stat_value \
+                     WHERE namespace = $1 ORDER BY stat_id, entity_id",
+                )
+                .bind(namespace)
+                .fetch_all(pool)
+            };
+            let per_row = rows("old").await.expect("rows");
+            let batched = rows("new").await.expect("rows");
+            (per_row, batched)
+        })
+        .await;
+        assert_eq!(per_row.len(), 62);
+        assert_eq!(batched, per_row);
+    }
+
     #[tokio::test]
     async fn an_empty_board_has_no_rows() {
         let (page, stats) = with_test_schema(async |pool| {
@@ -386,5 +520,89 @@ mod tests {
             }
         );
         assert_eq!(stats, StatValues::default());
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    /// Updates of many stats, one whose merge changes, and one whose scope changes.
+    pub(super) fn mixed_updates(namespace: &str) -> Vec<StatUpdate> {
+        let at = |stat: &str, entity: &str, value: f64, merge: StatMerge| StatUpdate {
+            namespace: namespace.to_owned(),
+            stat_id: stat.to_owned(),
+            scope: "Character".to_owned(),
+            entity_id: entity.to_owned(),
+            value,
+            merge,
+        };
+        let mut updates = Vec::new();
+        for entity in 0..30 {
+            let entity = format!("e{entity}");
+            updates.push(at("top-kills", &entity, 1.0, StatMerge::Add));
+            updates.push(at("top-kills", &entity, 2.5, StatMerge::Add));
+            updates.push(at("min-clear", &entity, 120.0, StatMerge::Least));
+            updates.push(at("min-clear", &entity, 90.25, StatMerge::Least));
+        }
+        for (value, merge) in [
+            (3.0, StatMerge::Add),
+            (4.0, StatMerge::Add),
+            (10.0, StatMerge::Greatest),
+            (0.5, StatMerge::Add),
+            (2.0, StatMerge::Least),
+            (8.0, StatMerge::Least),
+            (1.0, StatMerge::Add),
+        ] {
+            updates.push(at("influence", "x", value, merge));
+        }
+        updates.push(StatUpdate {
+            scope: "Global".to_owned(),
+            ..at("influence", GLOBAL_ENTITY, 7.0, StatMerge::Greatest)
+        });
+        updates.push(at("influence", GLOBAL_ENTITY, 5.0, StatMerge::Greatest));
+        updates
+    }
+
+    #[test]
+    fn rounds_hold_a_stat_once_and_keep_its_order() {
+        let rounds = stat_rounds(&mixed_updates("pc"));
+        assert_eq!(rounds.len(), 5, "add, greatest, add, least, add");
+        for round in &rounds {
+            let mut keys: Vec<_> = round
+                .iter()
+                .map(|update| (&update.stat_id, &update.entity_id))
+                .collect();
+            let all = keys.len();
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), all, "a stat twice in one round");
+        }
+        let x: Vec<(f64, StatMerge)> = rounds
+            .iter()
+            .flatten()
+            .filter(|update| update.entity_id == "x")
+            .map(|update| (update.value, update.merge))
+            .collect();
+        assert_eq!(
+            x,
+            [
+                (7.0, StatMerge::Add),
+                (10.0, StatMerge::Greatest),
+                (0.5, StatMerge::Add),
+                (2.0, StatMerge::Least),
+                (1.0, StatMerge::Add),
+            ]
+        );
+        assert_eq!(rounds[0].len(), 62);
+        let global = rounds[0]
+            .iter()
+            .find(|update| update.entity_id == GLOBAL_ENTITY)
+            .expect("global");
+        assert_eq!((global.value, global.scope.as_str()), (7.0, "Character"));
+        assert!(StatMerge::Greatest.join(1.0, f64::NAN).is_nan());
+        assert_eq!(StatMerge::Least.join(f64::NAN, 3.0), 3.0);
+        assert_eq!(StatMerge::Add.join(0.5, 0.25), 0.75);
+        assert!(stat_rounds(&[]).is_empty());
     }
 }

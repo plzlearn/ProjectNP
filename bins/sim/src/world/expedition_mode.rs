@@ -1226,6 +1226,12 @@ impl SimWorld {
         }
     }
 
+    /// Undying: the level's own flow sent event `name` ([`super::depths`]): it ends its event
+    /// tasks.
+    pub(super) fn expedition_level_event(&mut self, name: &str) {
+        self.end_event_tasks(|event| matches!(event, TaskEvent::Level(level) if level == name));
+    }
+
     /// A player's gather of object `object` (a start object of an encounter or a gate of the
     /// level) ended: it ends the event tasks of its slice (module text).
     pub(super) fn expedition_object_used(&mut self, object: u64) {
@@ -2115,6 +2121,7 @@ pub(super) mod tests {
             game_mode: STARSTONE.to_owned(),
             phase: PHASE,
             return_level: "newworld_vitaeeterna".to_owned(),
+            return_layer: 1,
             return_position: StoredPoint::default(),
             activated_ns: 1,
             mutation_difficulty: None,
@@ -3027,6 +3034,29 @@ pub(super) mod tests {
         assert_eq!(tasks_of(&savage).0, 20);
     }
 
+    /// Undying (retail `EXP-The-Depths`, the June run): The Depths' level events end their
+    /// tasks: the way to Thorpe task 7, the core room's first visit task 10, the ring task 12,
+    /// the return to the core room task 17.
+    #[test]
+    fn the_depths_level_events_end_their_tasks() {
+        use super::super::depths::{CORE_CLEARED, CORE_RETURN, RING_DONE, SEARCH_THORPE};
+        let mut world = opened_expedition("DungeonRestlessShores01");
+        world.advance_expedition_tasks(5);
+        world.expedition_level_event(SEARCH_THORPE);
+        assert_eq!(tasks_of(&world).0, 7, "June: one event ends tasks 6 and 7");
+        world.advance_expedition_tasks(9);
+        world.expedition_level_event(CORE_CLEARED);
+        assert_eq!(tasks_of(&world).0, 10);
+        world.advance_expedition_tasks(11);
+        world.expedition_level_event(RING_DONE);
+        assert_eq!(tasks_of(&world).0, 12);
+        world.advance_expedition_tasks(16);
+        world.expedition_level_event(RING_DONE);
+        assert_eq!(tasks_of(&world).0, 16, "a past event ends nothing");
+        world.expedition_level_event(CORE_RETURN);
+        assert_eq!(tasks_of(&world).0, 17);
+    }
+
     /// Retail Starstone (runs 3, 30, 43): a player's gather of the azoth shrine (a start object
     /// of its slice) ends task 20; a gather of an object that is neither a start object nor a
     /// gate changes nothing.
@@ -3313,5 +3343,68 @@ pub(super) mod tests {
         world.server_ms += 250;
         world.tick_expedition_mode();
         assert!(world.take_mutation_effects().is_empty(), "no target left");
+    }
+
+    /// The run's end gives every player the expedition's difficulty progression: rank 1 after a
+    /// normal run (retail: 18 of 18 runs of a player without it), the next difficulty after a
+    /// mutated one, at most its top; the client offers the difficulties up to that rank.
+    #[test]
+    fn a_run_end_raises_the_difficulty_progression_the_client_offers_by() {
+        const RANKS: &str = "DungeonCutlass00DifficultyExp23";
+        const TOP: i64 = 3;
+        // The test catalog has difficulty 3 only: a top of 5 shows the next difficulty.
+        const HIGHER_TOP: i64 = 5;
+        let world_of = |top: i64| {
+            let mut mode = crate::world::instances::tests::mode(
+                CUTLASS_KEYS,
+                "NW_Dungeon_CutlassKeys_00",
+                InstanceKind::Expedition,
+            );
+            mode.crc = lowercase_crc32(CUTLASS_KEYS);
+            mode.mutable = true;
+            mode.difficulty_progression = Some(RANKS.to_owned());
+            let content = PlayerContent {
+                instances: InstanceCatalog::build([mode.clone()]),
+                mutations: nw_content::mutations::test_catalog::catalog(),
+                progression: nw_content::progression::Progression::default().with_progressions([
+                    nw_content::progression::ProgressionSource {
+                        id: RANKS.to_owned(),
+                        max_level: top,
+                        auto_rank_up: true,
+                        ranks: (0..=top).map(|rank| (rank, 1)).collect(),
+                    },
+                ]),
+                ..content()
+            };
+            (opened_with(mode.clone(), content), mode)
+        };
+        let rank = |world: &SimWorld, entity: Entity, mode: &InstanceMode| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            world.difficulty_rank(player, mode)
+        };
+
+        let (mut world, mode) = world_of(TOP);
+        let normal = arrive_in(
+            &mut world,
+            71,
+            InstanceStay {
+                game_mode: CUTLASS_KEYS.to_owned(),
+                ..stay()
+            },
+        );
+        assert_eq!(rank(&world, normal, &mode), Some(0), "no entry: no difficulty");
+        world.raise_difficulty_progression();
+        assert_eq!(rank(&world, normal, &mode), Some(1));
+        world.raise_difficulty_progression();
+        assert_eq!(rank(&world, normal, &mode), Some(1), "a second end changes nothing");
+
+        let (mut world, mode) = world_of(HIGHER_TOP);
+        let mutated = arrive_mutated(&mut world, 72, 3);
+        world.raise_difficulty_progression();
+        assert_eq!(rank(&world, mutated, &mode), Some(4), "the next difficulty");
+        let (mut world, mode) = world_of(TOP);
+        let top = arrive_mutated(&mut world, 73, 3);
+        world.raise_difficulty_progression();
+        assert_eq!(rank(&world, top, &mode), Some(3), "at most the top");
     }
 }

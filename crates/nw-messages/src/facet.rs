@@ -104,10 +104,16 @@ pub const LEFT_GAME_MODE_QUEUE_TYPE_INDEX: u64 = 4970;
 pub const EQUIP_ITEM_FAIL_TYPE_INDEX: u64 = 3626;
 /// Type index of `ActionListComponentClientFacet_AFKWarning`.
 pub const AFK_WARNING_TYPE_INDEX: u64 = 2139;
-/// The 1790 word retail sends when a mob picks the player and no homing target is set.
+/// The 1790 word retail sends when no homing target is set.
 pub const NO_HOMING_OVERRIDE: u32 = u32::MAX;
-/// The last 4970 word: 1 in all 2,207 retail bodies (meaning Unknown).
+/// The last 4970 word: the client's `eMatchmakingRemovedReason`. 1 (`Canceled`) in 2,345 of
+/// 2,365 retail bodies, 5 (`IsInFFA`) in the other 20 (all at an FFA zone entry; Undying scan of
+/// the 1,217 ledgers, 2026-12-06).
 pub const LEFT_QUEUE_ONCE: u32 = 1;
+/// The 4970 reason `MatchmakingFailed` (Inferred: fifth of the client's reason names, after
+/// `NoEntry`, `Canceled`, `MatchFound`, `NotEnoughAccepted`; `IsInFFA` sixth). The client's social
+/// screen shows `@ui_outpost_rush_signup_failtryagain` for it.
+pub const MATCHMAKING_FAILED: u32 = 4;
 /// The 4970 game mode of a level arrival that left no named queue (retail newchar 2026-09-18 and
 /// every open world arrival: 0).
 pub const NO_GAME_MODE: u32 = 0;
@@ -1765,8 +1771,9 @@ impl BodyCodec for StartWhisperMsg {
     }
 }
 
-/// 1790: clear the homing override when a mob picks the player (retail newchar 2026-09-18:
-/// sent with the 2415, a zero target and [`NO_HOMING_OVERRIDE`]).
+/// 1790: set or clear the homing override (clear: a zero target and [`NO_HOMING_OVERRIDE`],
+/// 2,933 of 2,961 retail bodies to the player). Retail newchar 2026-09-18 had one with a 2415,
+/// but 786 of 841 ledgers with a 2415 hold no 1790; its trigger is Unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HomingOverrideMsg {
     /// The header (the player's `HomingComponent`).
@@ -1782,7 +1789,7 @@ pub struct HomingOverrideMsg {
 }
 
 impl HomingOverrideMsg {
-    /// The clear retail sends to player `player` when a mob picks it.
+    /// The clear form for player `player`.
     pub fn clear(player: u64) -> Self {
         Self {
             header: FacetHeader::of(component::HOMING, player),
@@ -1843,6 +1850,15 @@ impl LeftGameModeQueueMsg {
             FacetHeader::of(component::GAME_MODE_PARTICIPANT, player),
             NO_GAME_MODE,
         )
+    }
+
+    /// Undying: the queue of game mode `game_mode` refused the player ([`MATCHMAKING_FAILED`]).
+    pub const fn failed(header: FacetHeader, game_mode: u32) -> Self {
+        Self {
+            header,
+            game_mode,
+            left: MATCHMAKING_FAILED,
+        }
     }
 
     /// The answer with `header` to a leave of the queue of game mode `game_mode`.

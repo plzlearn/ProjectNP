@@ -63,6 +63,8 @@ const PERFORMANCE_ASSET: AssetId = AssetId {
     ],
     sub_id: 2,
 };
+/// The potency of a game event's effect (retail celebration: 1.0).
+const EVENT_EFFECT_POTENCY: f64 = 1.0;
 /// The components of a performance's group besides its state.
 const CARD_COMPONENT: u64 = 0;
 const POSITION_COMPONENT: u64 = 1;
@@ -529,9 +531,15 @@ impl SimWorld {
         }
         match call {
             MusicClientMsg::CreatePerformance { .. } => {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.slayer.performing();
+                }
                 self.create_performance(entity, number, now_ms);
             }
             MusicClientMsg::LeavePerformance { .. } => {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.slayer.performance_over();
+                }
                 self.leave_performance(entity, number, now_ms);
             }
             MusicClientMsg::SetSong { song, .. } => {
@@ -1051,6 +1059,7 @@ impl SimWorld {
         // counts for the quest: the picked reward's event of the grade is the reward itself.
         for event in events {
             self.fire_game_event(number, &event, now_ms);
+            self.event_status_effect(number, &event);
         }
         if let Some(at) = self
             .player_by_number(number)
@@ -1058,6 +1067,34 @@ impl SimWorld {
             .map(|body| body.motion.position())
         {
             self.quest_event(number, Event::SongPerformed { song: &song.id, at }, now_ms);
+        }
+    }
+
+    /// Game event `event` puts its `StatusEffectId` on player `number`, after the held effects
+    /// of its `RemoveStatusEffectCategories` end. Retail at the results: the Amazing grade's
+    /// `MusicPerformance_Amazing_Celebration` (local, 3 s) and the picked reward's buff
+    /// (lightweight, ends at its `BaseDuration`); a new buff ended the old one
+    /// (`20261010-113829-464` 134.328 s and 223.289 s, `Hive_music_abort` 108.144 s).
+    fn event_status_effect(&mut self, number: u64, event: &str) {
+        let content = Arc::clone(&self.content);
+        let Some(grant) = content.event_grants.get(event) else {
+            return;
+        };
+        let Some(id) = grant.status_effect.as_deref() else {
+            return;
+        };
+        let server_ms = self.server_ms;
+        if let Some(mut player) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+        {
+            let rules = &content.status_effects;
+            player
+                .status_effects
+                .remove_categories(rules, &grant.remove_categories);
+            player
+                .status_effects
+                .add_by_id(rules, id, EVENT_EFFECT_POTENCY, number, server_ms);
         }
     }
 
@@ -1397,5 +1434,105 @@ mod tests {
             MemberState::PerformancePlayer(PerformancePlayerState::NONE),
             "the retail new character's first body"
         );
+    }
+
+    /// The client rows of retail `20261010-113829-464`: rewards `MusicBuff_05` (134.328 s)
+    /// and `MusicBuff_07` (223.289 s), each at Amazing; the second ended the first.
+    mod event_effects {
+        use nw_content::rewards::{EventGrant, EventGrants};
+        use nw_content::status_effects::StatusEffectRules;
+        use nw_formats::objectstream::lowercase_crc32;
+
+        use super::*;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+
+        const CELEBRATION: &str = "MusicPerformance_Amazing_Celebration";
+        const YIELD_BUFF: &str = "MusicBuff_GatheringYield_T4_Amazing";
+        const SPEED_BUFF: &str = "MusicBuff_GatheringSpeed_T4_Amazing";
+        const AMAZING_RESULT: &str = "MusicPerformance_Amazing_Result";
+        const YIELD_REWARD: &str = "MusicReward_Amazing_Buff_05";
+        const SPEED_REWARD: &str = "MusicReward_Amazing_Buff_07";
+        /// `BaseDuration` of the rows (s); retail ends: 3 s, 3600 s, 5400 s after the results.
+        const CELEBRATION_S: f64 = 3.0;
+        const YIELD_S: f64 = 3600.0;
+        const SPEED_S: f64 = 5400.0;
+
+        fn effect(
+            id: &str,
+            duration_s: f64,
+            category: Option<&str>,
+        ) -> nw_content::generated::StatusEffectData {
+            serde_json::from_value(serde_json::json!({
+                "status_id": id, "base_duration": duration_s, "stack_max": 1,
+                "effect_categories": category,
+            }))
+            .expect("effect row")
+        }
+
+        fn grant(effect: &str, remove: &[&str]) -> EventGrant {
+            EventGrant {
+                status_effect: Some(effect.to_owned()),
+                remove_categories: remove.iter().map(|c| c.to_lowercase()).collect(),
+                ..EventGrant::default()
+            }
+        }
+
+        fn world() -> (SimWorld, Entity) {
+            let mut world = world_with_spawns(Vec::new());
+            let content = Arc::make_mut(&mut world.content);
+            content.status_effects = StatusEffectRules::from_tables(&nw_content::Tables {
+                status_effect_data: vec![nw_content::table::Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![
+                        effect(CELEBRATION, CELEBRATION_S, None),
+                        effect(YIELD_BUFF, YIELD_S, Some("MusicBuff")),
+                        effect(SPEED_BUFF, SPEED_S, Some("MusicBuff")),
+                    ],
+                }],
+                ..nw_content::Tables::default()
+            });
+            content.event_grants = EventGrants::build([
+                (AMAZING_RESULT.to_owned(), grant(CELEBRATION, &[])),
+                (YIELD_REWARD.to_owned(), grant(YIELD_BUFF, &["MusicBuff"])),
+                (SPEED_REWARD.to_owned(), grant(SPEED_BUFF, &["MusicBuff"])),
+            ]);
+            world
+                .admit(&admit_at(PERFORMER, 0.0, true), NOW, SERVER_TIME)
+                .expect("admit");
+            let entity = world.player_by_number(PERFORMER).expect("player");
+            (world, entity)
+        }
+
+        fn ends(world: &SimWorld, entity: Entity, id: &str) -> Option<u64> {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .ends_ms(lowercase_crc32(id))
+        }
+
+        #[test]
+        fn the_grade_and_reward_events_put_their_retail_effects_on_the_performer() {
+            let (mut world, entity) = world();
+            let start = world.server_ms;
+            world.event_status_effect(PERFORMER, AMAZING_RESULT);
+            world.event_status_effect(PERFORMER, YIELD_REWARD);
+            assert_eq!(ends(&world, entity, CELEBRATION), Some(start + 3_000));
+            assert_eq!(ends(&world, entity, YIELD_BUFF), Some(start + 3_600_000));
+            world.event_status_effect(PERFORMER, SPEED_REWARD);
+            assert_eq!(ends(&world, entity, SPEED_BUFF), Some(start + 5_400_000));
+            assert_eq!(
+                ends(&world, entity, YIELD_BUFF),
+                None,
+                "a new music buff ends the old"
+            );
+            world.event_status_effect(PERFORMER, "MusicReward_None");
+            assert!(
+                ends(&world, entity, SPEED_BUFF).is_some(),
+                "an event without an effect"
+            );
+        }
     }
 }

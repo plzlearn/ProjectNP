@@ -228,6 +228,9 @@ pub(super) struct ScriptView {
     pub(super) living: Vec<Position>,
     /// The places of every player, living or dead.
     pub(super) everyone: Vec<Position>,
+    /// Undying (T389): `everyone` by x, for the open world's encounters ([`NearBox`]); empty:
+    /// each encounter looks at every player.
+    pub(super) by_x: Vec<Position>,
     /// Some player is in the instance (living or dead).
     pub(super) present: bool,
     /// The encounter events the mobs' trees sent: (mob, event id).
@@ -281,7 +284,13 @@ struct StageRun {
     child: usize,
     /// Which of its objectives are done.
     done: Vec<bool>,
+    /// Undying (T158): its long-running line was written.
+    slow_logged: bool,
 }
+
+/// Undying (T158): a stage still running this long after its start writes one line of what
+/// holds it (a world boss setup wave ran 25 min with 5 bots; not reproduced in sim tests).
+const SLOW_STAGE_LOG_MS: u64 = 600_000;
 
 /// Where an encounter is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -514,6 +523,14 @@ struct EncounterRun {
     no_own_areas: bool,
     /// It runs in the open world (set at each of its ticks there).
     open_world: bool,
+    /// Undying (dng-amrine): it starts when a living player comes into its volume, also with
+    /// `m_autoActivate` ([`DungeonRun::start_on_approach`]; set at each tick).
+    on_approach: bool,
+    /// Undying (dng-amrine): the switches whose use starts it, all of them ([`SWITCH_STARTS`]);
+    /// cleared by a reset, so after a wipe it starts on approach.
+    starts_on: Option<&'static [&'static str]>,
+    /// Its switches were used.
+    switched: bool,
     /// Its mobs took its defended objects as their attack objectives in its last tick
     /// ([`aim_at_defended`]).
     aimed: bool,
@@ -563,7 +580,106 @@ pub(crate) struct DungeonRun {
     /// The encounters of an instance's script that never start ([`never_starts`]): they stay
     /// idle and the run ends without them. All false in the open world.
     dormant: Vec<bool>,
+    /// Undying (T389): a box around each open world encounter's volume ([`NearBox`]), by index;
+    /// empty for an instance.
+    near_boxes: Vec<Option<NearBox>>,
+    /// Undying: The Depths' own flow ([`super::depths`]); `None` elsewhere.
+    depths: Option<Box<super::depths::DepthsFlow>>,
+    /// Stages that end when a living player enters a trigger area ([`AREA_WAITS`]):
+    /// (encounter, stage, area).
+    area_waits: Vec<(usize, usize, String)>,
+    /// Undying (dng-amrine): its auto-activated encounters start on a player's approach
+    /// ([`DungeonRun::start_on_approach`]).
+    on_approach: bool,
+    /// Undying (dng-amrine): the gate switches used so far ([`DungeonRun::switch_used`]).
+    switches_used: std::collections::BTreeSet<String>,
 }
+
+/// Undying (Starstone): stages whose only objective in the data is `WaitForParent` but which
+/// retail ends when a living player enters a trigger area of the level script: (script slice
+/// end, encounter, stage, area). Observed: `EncounterBoss` `Intro 0 - Wait` of
+/// `DungeonShatteredObelisk` ended and `Intro 1 - Play` started at 820.502 s of
+/// `EXP-Starstone-Barrows` (post 1566049684898713680), the player 18 m from the centre of the
+/// 19 m `AreaBossStartup` sphere (30 m encounter volume entered earlier); the same order in
+/// `starstone_barrows_group_run_2`. Bug before: the stage ran beside the others to the boss's
+/// death, so `Intro 1 - Play` started with the instance.
+const AREA_WAITS: [(&str, &str, &str, &str); 1] = [(
+    "shatteredobeliskdungeon.dynamicslice",
+    "EncounterBoss",
+    "Intro 0 - Wait",
+    "AreaBossStartup",
+)];
+
+/// The end of the event a stage of [`AREA_WAITS`] waits for, after the area's name.
+const AREA_EVENT_SUFFIX: &str = "_Entered";
+
+/// Gives the stages of [`AREA_WAITS`] in `script` their area's event as their objective; returns
+/// them: (encounter, stage, area).
+fn area_waits(script: &mut LevelScript) -> Vec<(usize, usize, String)> {
+    let mut waits = Vec::new();
+    for (slice_end, name, stage_name, area) in AREA_WAITS {
+        if !script.script_slice.ends_with(slice_end) || script.trigger_area(area).is_none() {
+            continue;
+        }
+        for (index, encounter) in script.encounters.iter_mut().enumerate() {
+            if encounter.name != name {
+                continue;
+            }
+            for (stage, def) in encounter.stages.iter_mut().enumerate() {
+                if def.name != stage_name {
+                    continue;
+                }
+                for objective in &mut def.objectives {
+                    if objective.kind == ObjectiveSpec::WaitForParent {
+                        objective.kind = ObjectiveSpec::EncounterEvent {
+                            event: format!("{area}{AREA_EVENT_SUFFIX}"),
+                        };
+                    }
+                }
+                waits.push((index, stage, area.to_owned()));
+            }
+        }
+    }
+    waits
+}
+
+/// The start of the names of a level script's mutation encounters.
+const MUTATION_ENCOUNTER_MARK: &str = "MutEncounter";
+
+/// Undying (Starstone): `script` without its mutation encounters (`MutEncounterSimon`,
+/// `MutEncounterForeman`, `MutEncounterExit`, `MutEncounterOptional`) unless the run is
+/// `mutated`. Observed: none of their mobs and no root of their slices in the normal retail runs
+/// (`EXP-Starstone-Barrows`, `starstone_barrows_group_run` and `_2`, `HiveNormaleStarstone`);
+/// their tasks (8 to 12) are mutated-only. Inferred: a mutated run runs them (no mutated
+/// Starstone capture). Bug before: every run spawned their named mobs.
+pub(super) fn for_mutation(mut script: LevelScript, mutated: bool) -> LevelScript {
+    if !mutated {
+        script
+            .encounters
+            .retain(|encounter| !encounter.name.starts_with(MUTATION_ENCOUNTER_MARK));
+    }
+    script
+}
+
+/// Undying (dng-amrine): (level, encounter, switches): the expedition encounters that start once
+/// all their switches are used, not at a player's approach. Observed (retail
+/// `EXP-Amrine-Excavation`, `content-tool dungeon-trace`): the vestibule went in progress at the
+/// vestibule glyph's use (150.4 s) with the player within 30 m since 135 s; the grunt and bridge
+/// at the last of the three bridge glyphs (3 at 174.8, 2 at 180.7, 1 at 184.0 s; in progress
+/// 185.3 / 189.1 s); the chamber and boss at the spectral shrine's (225.2 s). The mined gate
+/// rules tie the same switches to those stage starts.
+const SWITCH_STARTS: &[(&str, &str, &[&str])] = &[
+    ("nw_dungeon_windsward_00", "EncounterVestibule", &["PressureGlyphVestibule"]),
+    ("nw_dungeon_windsward_00", "EncounterGrunt", BRIDGE_GLYPH),
+    ("nw_dungeon_windsward_00", "EncounterBridge", BRIDGE_GLYPH),
+    ("nw_dungeon_windsward_00", "EncounterChamber", &["SpectralShrine"]),
+    ("nw_dungeon_windsward_00", "EncounterBoss", &["SpectralShrine"]),
+];
+/// Undying (dng-amrine2): Amrine's bridge-head glyph, the last of the three in both retail runs
+/// (`EXP-Amrine-Excavation` 184.0 s, `EXP-Amrine Excavation` 202.3 s, the grunt in progress
+/// 0.1 to 1.3 s later). It alone starts the bridge, so a short group can pass; the other two
+/// plates latch for their look only.
+const BRIDGE_GLYPH: &[&str] = &["PressureGlyph"];
 
 /// Whether `encounter` never starts by itself: the first stage it runs (its first top stage, or
 /// that stage's first child, and so on) spawns nothing and waits only for `InvasionWave`
@@ -823,6 +939,7 @@ impl DungeonRun {
     /// The run of `script` for instance `instance`: every encounter idle.
     pub(super) fn new(instance: Uuid, mut script: LevelScript) -> Self {
         let held_by = wave_order(&mut script);
+        let area_waits = area_waits(&mut script);
         let dormant = script.encounters.iter().map(never_starts).collect();
         let encounters = script
             .encounters
@@ -833,6 +950,7 @@ impl DungeonRun {
             })
             .collect();
         let (groups, group_of) = spawn_groups(&script, &[]);
+        let depths = super::depths::DepthsFlow::of(&script).map(Box::new);
         Self {
             instance,
             script,
@@ -846,11 +964,50 @@ impl DungeonRun {
             wins: std::collections::BTreeSet::new(),
             held_by,
             dormant,
+            near_boxes: Vec::new(),
+            depths,
+            area_waits,
+            on_approach: false,
+            switches_used: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Undying (dng-amrine): an expedition's encounters with `m_autoActivate` start when a
+    /// living player comes within their volume, not with the instance. Observed (retail Amrine
+    /// `EXP-Amrine-Excavation`, `EXP-Amrine Excavation`, `amrine_group_run_truegrave_hiveshadow_graphx`:
+    /// player places beside each mob's first card): the vestibule's named ghost came 26 to 40 m
+    /// from the player, as the player walked into the vestibule (150.5 / 157.3 / 716.4 s, the
+    /// player seen within the 100 m view for a minute before); the foreman ghost 5 to 13 m
+    /// (228.2 / 265.1 s); a retail task ends at the vestibule's start mid-run (runs 2, 29, 38).
+    /// Bug before: every encounter started at the instance's open, so the vestibule and chamber
+    /// starts ended tasks 5 to 10 at once, the bosses' intro limit ran out unseen, and gates
+    /// that open on a stage's start opened at once.
+    pub(super) fn start_on_approach(&mut self) {
+        self.on_approach = true;
+        for (encounter, run) in self.script.encounters.iter().zip(&mut self.encounters) {
+            run.starts_on = SWITCH_STARTS
+                .iter()
+                .find(|(level, name, _)| *level == self.script.level && *name == encounter.name)
+                .map(|(_, _, switch)| *switch);
+        }
+    }
+
+    /// Undying (dng-amrine): a player used the gate switch `switch` ([`SWITCH_STARTS`]).
+    pub(super) fn switch_used(&mut self, switch: &str) {
+        self.switches_used.insert(switch.to_owned());
+        for run in &mut self.encounters {
+            if let Some(names) = run.starts_on
+                && names.iter().any(|name| *name == switch)
+                && names.iter().all(|name| self.switches_used.contains(*name))
+            {
+                run.switched = true;
+            }
         }
     }
 
     /// Whether encounter `index` does not run now: it waits for the encounter before it in its
-    /// script's wave order ([`wave_order`]), or it never starts ([`never_starts`]).
+    /// script's wave order ([`wave_order`]), or it never starts ([`never_starts`]), or The
+    /// Depths' flow holds it ([`super::depths`]).
     pub(super) fn held(&self, index: usize) -> bool {
         self.dormant.get(index).copied().unwrap_or_default()
             || self
@@ -860,6 +1017,24 @@ impl DungeonRun {
                 .flatten()
                 .and_then(|before| self.encounters.get(before))
                 .is_some_and(|before| before.status != EncounterStatus::Done)
+            || self.depths.as_ref().is_some_and(|flow| flow.waits(index))
+    }
+
+    /// Undying: players used the gate switches `names` ([`super::depths`]).
+    pub(super) fn note_switches(&mut self, names: &[String]) {
+        if let Some(flow) = &mut self.depths {
+            flow.note_switches(names);
+        }
+    }
+
+    /// Undying: The Depths' flow's gate events and level events since the last take.
+    pub(super) fn take_depths_events(
+        &mut self,
+    ) -> (Vec<super::gates::ScriptEvent>, Vec<&'static str>) {
+        self.depths
+            .as_mut()
+            .map(|flow| flow.take_events())
+            .unwrap_or_default()
     }
 
     /// Players `players` were at the end of encounter `index`: it counts as won for them.
@@ -942,12 +1117,39 @@ impl DungeonRun {
             .collect();
         let (groups, group_of) = spawn_groups(&script, &can_end);
         let dormant = vec![false; script.encounters.len()];
+        let near_boxes = script
+            .encounters
+            .iter()
+            .map(|encounter| NearBox::of(encounter, rules.near_m))
+            .collect();
         Self {
             open_world: Some(rules),
+            near_boxes,
             groups,
             group_of,
             dormant,
             ..Self::new(Uuid::nil(), script)
+        }
+    }
+
+    /// The events of [`AREA_WAITS`] for their running stages with a living player in the area.
+    fn send_area_events(&mut self, view: &ScriptView, now_ms: u64) {
+        for (index, stage, area) in &self.area_waits {
+            let Some(run) = self.encounters.get_mut(*index) else {
+                continue;
+            };
+            if run.stages.get(*stage).map(|stage| stage.status) != Some(StageStatus::Running) {
+                continue;
+            }
+            let Some(volume) = self.script.trigger_area(area) else {
+                continue;
+            };
+            if view.living.iter().any(|at| {
+                volume.contains([at.x, at.y, at.z])
+                    || volume.contains([at.x, at.y, at.z + BODY_MIDDLE_M])
+            }) {
+                run.events.push((format!("{area}{AREA_EVENT_SUFFIX}"), now_ms));
+            }
         }
     }
 
@@ -1232,7 +1434,8 @@ impl DungeonRun {
 
     /// The encounter events that the running intro stages (a name that holds
     /// [`INTRO_STAGE_MARK`]) of the encounter that spawned mob `mob` wait for, each with its
-    /// stage's start: what the boss sends at the end of its intro.
+    /// stage's start: what the boss sends at the end of its intro. Not the area events of
+    /// [`AREA_WAITS`]: a player sends those.
     pub(super) fn awaited_intro_events(&self, mob: u64) -> Vec<(String, u64)> {
         let Some((encounter, run)) = self.encounter_of_mob(mob) else {
             return Vec::new();
@@ -1255,6 +1458,12 @@ impl DungeonRun {
                         }
                         _ => None,
                     })
+            })
+            .filter(|(event, _)| {
+                !self
+                    .area_waits
+                    .iter()
+                    .any(|(_, _, area)| *event == format!("{area}{AREA_EVENT_SUFFIX}"))
             })
             .collect()
     }
@@ -1279,12 +1488,30 @@ impl DungeonRun {
     ) -> Vec<ScriptOutcome> {
         let mut outcomes = Vec::new();
         let mut done_now: Vec<usize> = Vec::new();
+        self.send_area_events(view, now_ms);
+        // Undying: The Depths' flow releases and restarts encounters.
+        if let Some(mut flow) = self.depths.take() {
+            let reruns = flow.step(self, &view.living, now_ms, &mut |below| host.pick(below));
+            for index in reruns {
+                if let Some(run) = self.encounters.get_mut(index) {
+                    reset(run, host, now_ms);
+                }
+            }
+            self.depths = Some(flow);
+        }
         for (index, encounter) in self.script.encounters.iter().enumerate() {
             let group = self.group_of.get(index).copied().flatten();
             let chosen = group
                 .and_then(|group| self.groups.get(group))
                 .is_none_or(|group| group.choice() == Some(index));
             let held = self.held(index);
+            // Undying: one the Depths' flow releases starts at its release, not on approach.
+            let on_approach = self.on_approach
+                && !self
+                    .depths
+                    .as_ref()
+                    .is_some_and(|flow| flow.starts_at_release(index));
+            let near_box = self.near_boxes.get(index).copied().flatten();
             let run = &mut self.encounters[index];
             let shown = owned.get(index).copied().unwrap_or(true) && chosen && !held;
             // The state before the tick, for the debug lines of its changes (only when they
@@ -1301,7 +1528,8 @@ impl DungeonRun {
                 }
                 if let Some(rules) = self.open_world {
                     let was_done = run.status == EncounterStatus::Done;
-                    let runs = open_world_step(encounter, run, host, view, rules, now_ms);
+                    let runs =
+                        open_world_step(encounter, near_box, run, host, view, rules, now_ms);
                     if was_done
                         && run.status == EncounterStatus::Idle
                         && let Some(group) = group.and_then(|group| self.groups.get_mut(group))
@@ -1316,6 +1544,7 @@ impl DungeonRun {
                 let events_before = run.entity_events.len();
                 let mobs_before = run.mobs.len();
                 run.open_world = self.open_world.is_some();
+                run.on_approach = on_approach;
                 tick_encounter(encounter, run, host, view, now_ms);
                 let defended = aim_at_defended(run, host);
                 if let Some(rules) = self.open_world
@@ -1405,6 +1634,85 @@ fn position([x, y, z]: [f32; 3]) -> Position {
     Position { x, y, z }
 }
 
+/// Undying (T389): a box that holds every place where [`detects`] finds a player for one open
+/// world encounter: the box of its detection volume (down by [`BODY_MIDDLE_M`] for the middle of
+/// a body), or the square of its radius; [`NEAR_BOX_MARGIN_M`] wider. An open world of 1,188
+/// encounters tested every player against every volume each tick (perf lab 2026-12-03, 150
+/// players: 4 % of the sim's time); with the players by x each encounter tests only those in
+/// its box's x range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct NearBox {
+    from: [f32; 3],
+    to: [f32; 3],
+}
+
+/// Undying (T389): how much wider than its volume an encounter's [`NearBox`] is, in metres, so
+/// that rounding in the volume's own test never finds a player outside the box.
+const NEAR_BOX_MARGIN_M: f32 = 0.01;
+
+impl NearBox {
+    /// The box of `encounter`, which detects within `radius_m` when it has no volume; `None`
+    /// when its volume gives no finite box (each player is tested then).
+    fn of(encounter: &Encounter, radius_m: f32) -> Option<Self> {
+        let (from, to) = match &encounter.detector {
+            Some(detector) => {
+                let bounds =
+                    nw_world::collision_index::shape_bounds(&detector.shape, &detector.place);
+                let (min, max) = (bounds.min(), bounds.max());
+                (
+                    [min[0], min[1], min[2] - BODY_MIDDLE_M],
+                    [max[0], max[1], max[2]],
+                )
+            }
+            None => {
+                let [x, y, _] = encounter.position;
+                (
+                    [x - radius_m, y - radius_m, f32::NEG_INFINITY],
+                    [x + radius_m, y + radius_m, f32::INFINITY],
+                )
+            }
+        };
+        let finite = from[..2].iter().chain(&to[..2]).all(|value| value.is_finite());
+        (finite && from.iter().zip(&to).all(|(from, to)| from <= to)).then(|| Self {
+            from: from.map(|value| value - NEAR_BOX_MARGIN_M),
+            to: to.map(|value| value + NEAR_BOX_MARGIN_M),
+        })
+    }
+
+    fn holds(&self, at: Position) -> bool {
+        [at.x, at.y, at.z]
+            .iter()
+            .zip(self.from.iter().zip(&self.to))
+            .all(|(value, (from, to))| value >= from && value <= to)
+    }
+}
+
+/// Undying (T389): whether [`detects`] finds a player of `view` for `encounter` (as a test of
+/// every player), looking only at the players in `near_box`'s x range when `view` has them by x.
+fn near_any(
+    encounter: &Encounter,
+    near_box: Option<NearBox>,
+    view: &ScriptView,
+    radius_m: f32,
+) -> bool {
+    let Some(near_box) = near_box else {
+        return view
+            .everyone
+            .iter()
+            .any(|player| detects(encounter, *player, radius_m));
+    };
+    let players = if view.by_x.len() == view.everyone.len() {
+        let from = view.by_x.partition_point(|player| player.x < near_box.from[0]);
+        let to = view.by_x.partition_point(|player| player.x <= near_box.to[0]);
+        view.by_x.get(from..to).unwrap_or_default()
+    } else {
+        &view.everyone
+    };
+    players
+        .iter()
+        .any(|player| near_box.holds(*player) && detects(encounter, *player, radius_m))
+}
+
 /// Whether a player at `at` is in `encounter`'s detection volume; an encounter without one
 /// (or of a shape not read) detects within `radius_m` of its place.
 ///
@@ -1481,16 +1789,14 @@ impl EncounterState {
 /// [`OpenWorldRules::respawn_ms`] after its end.
 fn open_world_step(
     encounter: &Encounter,
+    near_box: Option<NearBox>,
     run: &mut EncounterRun,
     host: &mut impl ScriptHost,
     view: &ScriptView,
     rules: OpenWorldRules,
     now_ms: u64,
 ) -> bool {
-    let near = view
-        .everyone
-        .iter()
-        .any(|player| detects(encounter, *player, rules.near_m));
+    let near = near_any(encounter, near_box, view, rules.near_m);
     match run.status {
         EncounterStatus::Idle => near && starts_when_enabled(encounter),
         EncounterStatus::Done => {
@@ -1693,11 +1999,17 @@ fn tick_encounter(
             .iter()
             .any(|(event, _)| event.eq_ignore_ascii_case(&encounter.reset_event));
     if run.status == EncounterStatus::Idle {
-        if encounter.auto_activate {
+        // One its switch starts waits for that switch only.
+        let starts = if run.starts_on.is_some() {
+            run.switched
+        } else {
+            run.engaged || !run.on_approach
+        };
+        if encounter.auto_activate && starts {
             run.status = EncounterStatus::Due(
                 now_ms.saturating_add(u64::from(encounter.auto_activate_delay_ms)),
             );
-        } else if run.engaged {
+        } else if run.engaged && run.starts_on.is_none() {
             run.status = EncounterStatus::Due(now_ms);
         }
     }
@@ -2040,6 +2352,7 @@ fn start_stage(
             .collect(),
         child: 0,
         done: vec![false; def.objectives.len()],
+        slow_logged: false,
     };
     run_actions(encounter, run, host, &def.start_actions, stage, now_ms);
 }
@@ -2053,6 +2366,55 @@ fn waits_for_parent(encounter: &Encounter, stage: usize) -> bool {
                 .iter()
                 .all(|objective| objective.kind == ObjectiveSpec::WaitForParent)
     })
+}
+
+/// Undying (T348): whether `stage` is a top user wave of mobs that only waits for its parent
+/// and is not the last top stage: it ends when its mobs are all made and dead, as an
+/// `InvasionWave` objective without a limit. Its parent is the encounter, which waits for no
+/// stage, so `WaitForParent` alone would end it at once. Read in the data (build 25810808):
+/// `EncounterOstium01`/`02` of `DungeonReekwater00` run `Wave_01`, `Wave_02`, `Wave_03` (user
+/// waves, mob spawns 0 to 4 s apart, only `WaitForParent`) and then a 1 s `Cleanup`. Inferred:
+/// retail runs the waves one after the other (no capture of the room). Kept as before: the
+/// setup stages of `QuestMedea` (no user waves: they spawn the boss and go on) and a last top
+/// stage (`EncounterLastWalk02A` `Cleanup` spawns the closet's deactivator).
+fn waits_for_its_mobs(encounter: &Encounter, stage: usize) -> bool {
+    let Some(def) = encounter.stages.get(stage) else {
+        return false;
+    };
+    def.user_wave
+        && def.children.is_empty()
+        && !def.spawns.is_empty()
+        && waits_for_parent(encounter, stage)
+        && encounter.top_stages.contains(&stage)
+        && encounter.top_stages.last() != Some(&stage)
+        && def.spawns.iter().all(|spawn| {
+            encounter.targets.get(spawn.target).is_some_and(|target| {
+                !target.slices.is_empty() && target.slices.iter().all(|slice| slice.mob.is_some())
+            })
+        })
+}
+
+/// Whether every spawn of `stage` was made (its delayed spawns, its area comebacks and its
+/// randomizer picks).
+fn spawned_all(run: &EncounterRun, stage: usize) -> bool {
+    run.stages[stage].due.is_empty()
+        && !run.refills.iter().any(|refill| refill.stage == stage)
+        && !run
+            .picked
+            .iter()
+            .any(|picked| picked.stage == stage && picked.due_ms.is_some())
+}
+
+/// Undying (T348): whether the wave of `stage` is cleared: all its spawns made and all its mobs
+/// dead. A wave whose spawns made no mob (a vitals id the sim cannot spawn) counts as cleared
+/// once its spawns are all due, so a legitimately empty wave never holds its encounter.
+fn wave_cleared(run: &EncounterRun, stage: usize) -> bool {
+    spawned_all(run, stage)
+        && run
+            .mobs
+            .iter()
+            .filter(|mob| mob.stage == stage)
+            .all(|mob| mob.died_ms.is_some())
 }
 
 /// Whether failure objective `objective` holds stage `def` open until its time limit: a stage
@@ -2137,6 +2499,10 @@ fn step_stage(
         });
     let ended = if own {
         own_done && (children_ended || def.child_stages_optional)
+    } else if waits_for_its_mobs(encounter, stage) {
+        // Undying (T348): such a wave ended at once, dropped its later spawns, and its
+        // encounter was done 1 s after the instance opened.
+        wave_cleared(run, stage)
     } else {
         children_ended
     };
@@ -2144,7 +2510,47 @@ fn step_stage(
         end_stage(encounter, run, host, stage, now_ms);
         return StageStatus::Done;
     }
+    log_slow_stage(encounter, run, stage, def, now_ms);
     StageStatus::Running
+}
+
+/// Undying (T158): one info line for a stage still running [`SLOW_STAGE_LOG_MS`] after its
+/// start: its live mobs, spawns not made yet and objectives not done.
+fn log_slow_stage(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    stage: usize,
+    def: &Stage,
+    now_ms: u64,
+) {
+    let stage_run = &run.stages[stage];
+    if stage_run.slow_logged || now_ms.saturating_sub(stage_run.started_ms) < SLOW_STAGE_LOG_MS {
+        return;
+    }
+    let alive: Vec<u64> = run
+        .mobs
+        .iter()
+        .filter(|mob| mob.stage == stage && mob.died_ms.is_none())
+        .map(|mob| mob.entity)
+        .collect();
+    let open: Vec<String> = def
+        .objectives
+        .iter()
+        .zip(&stage_run.done)
+        .filter(|(_, done)| !**done)
+        .map(|(objective, _)| format!("{:?}", objective.kind))
+        .collect();
+    tracing::info!(
+        encounter = %encounter.name,
+        stage = %def.name,
+        minutes = now_ms.saturating_sub(stage_run.started_ms) / 60_000,
+        alive = ?alive,
+        due = stage_run.due.len(),
+        children_left = def.children.len().saturating_sub(stage_run.child),
+        open = ?open,
+        "encounter stage still running"
+    );
+    run.stages[stage].slow_logged = true;
 }
 
 /// Ends stage `stage` and every stage under it that still runs, with their end actions.
@@ -3198,15 +3604,11 @@ fn objective_met(
         }
         ObjectiveSpec::WaitForParent => false,
         ObjectiveSpec::InvasionWave => {
-            let spawned_all = run.stages[stage].due.is_empty()
-                && !run.refills.iter().any(|refill| refill.stage == stage)
-                && !run
-                    .picked
-                    .iter()
-                    .any(|picked| picked.stage == stage && picked.due_ms.is_some());
             let own: Vec<&EncounterMob> =
                 run.mobs.iter().filter(|mob| mob.stage == stage).collect();
-            spawned_all && !own.is_empty() && own.iter().all(|mob| mob.died_ms.is_some())
+            spawned_all(run, stage)
+                && !own.is_empty()
+                && own.iter().all(|mob| mob.died_ms.is_some())
         }
     }
 }
@@ -3302,6 +3704,19 @@ struct SimHost<'a> {
     world: &'a mut SimWorld,
     /// The mobs take the instance's mutation (an instance's script).
     mutated: bool,
+}
+
+/// The `Boss_Phase` fact of mob `entity`'s tree.
+fn tree_boss_phase(world: &SimWorld, entity: u64) -> Option<u32> {
+    let key = world.mobs.ai().data().key(BOSS_PHASE_KEY)?;
+    let value = world.mobs.tree(entity)?.brain().fact(key)?.as_number()?;
+    // A phase is a small whole number.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a phase"
+    )]
+    Some(value.max(0.0) as u32)
 }
 
 impl ScriptHost for SimHost<'_> {
@@ -3471,24 +3886,9 @@ impl ScriptHost for SimHost<'_> {
     }
 
     fn boss_phase(&self, entity: u64) -> Option<u32> {
-        if let Some(phase) = self.world.boss_phases.get(&entity) {
-            return Some(*phase);
-        }
-        let key = self.world.mobs.ai().data().key(BOSS_PHASE_KEY)?;
-        let value = self
-            .world
-            .mobs
-            .tree(entity)?
-            .brain()
-            .fact(key)?
-            .as_number()?;
-        // A phase is a small whole number.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a phase"
-        )]
-        Some(value.max(0.0) as u32)
+        // The higher of the card's phase and the tree's fact: either may run ahead.
+        let card = self.world.boss_phases.get(&entity).copied();
+        card.max(tree_boss_phase(self.world, entity))
     }
 
     fn being_gathered(&self, entity: u64) -> bool {
@@ -3532,6 +3932,10 @@ impl SimWorld {
         let daily = running
             .as_ref()
             .is_some_and(|(_, game_mode)| self.daily_trial_player(game_mode));
+        let mutated = self
+            .instance_run
+            .as_ref()
+            .is_some_and(|run| run.mutation().is_some());
         let current = self
             .dungeon_run
             .as_ref()
@@ -3552,11 +3956,18 @@ impl SimWorld {
             if running.is_some() && self.catacomb_run().is_none() && self.world_events.is_none() {
                 self.encounter_objects = EncounterObjects::build(&self.content.encounter_objects);
             }
+            let expedition = self
+                .instance_run
+                .as_ref()
+                .is_some_and(|run| run.expedition().is_some());
             self.dungeon_run = running.and_then(|(instance, game_mode)| {
                 // A catacombs run's script is made from its layout ([`super::catacombs`]).
                 let script = match self.catacomb_run() {
                     Some(catacomb) => catacomb.script().clone(),
-                    None => self.content.dungeon_scripts.game_mode(&game_mode)?.clone(),
+                    None => for_mutation(
+                        self.content.dungeon_scripts.game_mode(&game_mode)?.clone(),
+                        mutated,
+                    ),
                 };
                 tracing::info!(
                     %instance,
@@ -3565,7 +3976,11 @@ impl SimWorld {
                     chests = script.chests.len(),
                     "dungeon script"
                 );
-                Some(DungeonRun::of_trial(instance, script, daily))
+                let mut run = DungeonRun::of_trial(instance, script, daily);
+                if expedition {
+                    run.start_on_approach();
+                }
+                Some(run)
             });
             self.encounter_roots = self.dungeon_run.as_ref().map_or_else(
                 super::encounter_roots::EncounterRoots::default,
@@ -3590,6 +4005,25 @@ impl SimWorld {
             .catacomb_run()
             .map(super::catacombs::CatacombRun::owned_encounters)
             .unwrap_or_default();
+        // Undying (dng-amrine2): a plate a player stands on is used, as a switch's gather.
+        let plates = self
+            .dungeon_gates
+            .as_mut()
+            .map(|gates| gates.plates_stepped(&view.living))
+            .unwrap_or_default();
+        for number in plates {
+            self.expedition_object_used(number);
+            let used = self
+                .dungeon_gates
+                .as_mut()
+                .and_then(|gates| gates.switch_used(number));
+            if let Some(name) = used {
+                run.switch_used(&name);
+            }
+        }
+        if let Some(gates) = &self.dungeon_gates {
+            run.note_switches(gates.switches_pending());
+        }
         let host = &mut SimHost {
             world: self,
             mutated: true,
@@ -3597,8 +4031,13 @@ impl SimWorld {
         let outcomes = run.tick(host, &view, &owned, now_ms);
         let owned = vec![true; run.script.encounters.len()];
         self.show_encounters(&mut run, &owned, now_ms);
+        let (gate_events, level_events) = run.take_depths_events();
+        self.push_gate_events(gate_events);
         self.tick_gates(&run, now_ms);
         self.expedition_encounter_events(&run);
+        for name in level_events {
+            self.expedition_level_event(name);
+        }
         // An expedition ends at its last boss's task, not when every encounter of its level
         // script is done ([`SimWorld::expedition_reached_end`]).
         if !run.completed && self.expedition_reached_end() {
@@ -3642,9 +4081,20 @@ impl SimWorld {
     fn instance_run_ended(&mut self, run: &DungeonRun, why: &str, now_ms: u64) {
         tracing::info!(instance = %run.instance, why, "instance run ended");
         self.complete_mutated_instance(now_ms);
+        self.raise_difficulty_progression();
         self.complete_expedition_run(now_ms);
         self.game_mode_completed(now_ms);
         self.soul_trial_ended(now_ms);
+        // Undying earn store: every player there earns once per expedition run.
+        if self
+            .instance_run
+            .as_ref()
+            .is_some_and(|run| run.expedition().is_some())
+        {
+            let everyone = self.earn_everyone();
+            let marks = self.content.shop.earn.dungeon_marks;
+            self.earn_event(&everyone, "dungeon", marks, "completing the expedition");
+        }
     }
 
     /// The places of the players, for a script's view.
@@ -3713,6 +4163,9 @@ impl SimWorld {
             ..ScriptView::default()
         };
         self.see_players(&mut view);
+        // Undying (T389): the players by x, so each encounter looks only at those near its box.
+        view.by_x.clone_from(&view.everyone);
+        view.by_x.sort_by(|a, b| a.x.total_cmp(&b.x));
         let owned = self.runs_here(&run, self.unix_now_ms());
         run.note_event_players(|at, radius_m| self.player_numbers_within(position(at), radius_m));
         let host = &mut SimHost {
@@ -3728,11 +4181,15 @@ impl SimWorld {
                 if let Some((at, radius_m, event)) = run.rewards_of(index) {
                     let event = event.to_owned();
                     self.reward_encounter(position(at), radius_m, &event, now_ms);
+                    let kind = nw_bus::EventCreditKind::Reward;
+                    self.credit_event_across(position(at), radius_m, &event, kind);
                 }
                 if let Some((at, radius_m, event)) = run.success_event_of(index) {
                     let event = event.to_owned();
                     let took_part = run.took_part(index);
                     self.encounter_succeeded(position(at), radius_m, &took_part, &event, now_ms);
+                    let kind = nw_bus::EventCreditKind::Success;
+                    self.credit_event_across(position(at), radius_m, &event, kind);
                 }
                 let encounter = &run.script.encounters[index];
                 let at_end = self
@@ -3742,6 +4199,8 @@ impl SimWorld {
             }
         }
         self.show_encounters(&mut run, &owned, now_ms);
+        let points = super::breach_map::breach_points(&run, &owned);
+        self.territories.set_map_points(points);
         self.world_events = Some(run);
     }
 
@@ -3773,6 +4232,11 @@ impl SimWorld {
     /// out on it.
     fn show_encounters(&mut self, run: &mut DungeonRun, owned: &[bool], now_ms: u64) {
         for (index, owned) in owned.iter().enumerate() {
+            // Undying (loop3): only an encounter with a root shows; the others built their
+            // statuses each tick for nothing.
+            if !self.encounter_roots.has(index) {
+                continue;
+            }
             if let Some((manager, stages)) = run.client_status(index) {
                 let shown = *owned && run.chosen(index);
                 self.encounter_roots.set(index, shown, manager, &stages);
@@ -3840,6 +4304,65 @@ impl SimWorld {
     fn reward_encounter(&mut self, at: Position, radius_m: f32, event: &str, now_ms: u64) {
         for number in self.player_numbers_within(at, radius_m) {
             self.fire_game_event(number, event, now_ms);
+        }
+    }
+
+    /// Undying (T354): the players of other sims whose ghosts stand within `radius_m` of `at`,
+    /// horizontally, get the encounter's event `event` on their own sim.
+    pub(super) fn credit_event_across(
+        &mut self,
+        at: Position,
+        radius_m: f32,
+        event: &str,
+        kind: nw_bus::EventCreditKind,
+    ) {
+        if self.cells.is_none() || self.is_tutorial() {
+            return;
+        }
+        for (sim, received) in &self.ghosts {
+            let players: Vec<u64> = received
+                .entities
+                .iter()
+                .filter(|ghost| {
+                    ghost.player.is_some() && ghost.position.horizontal_distance(at) <= radius_m
+                })
+                .map(|ghost| ghost.entity)
+                .collect();
+            if !players.is_empty() {
+                let credit = nw_bus::EventCredit {
+                    from: self.me.id.clone(),
+                    event: event.to_owned(),
+                    kind,
+                    players,
+                };
+                self.event_credits_out.push((sim.clone(), credit));
+            }
+        }
+    }
+
+    /// Undying (T354): the encounter events for other sims since the last call.
+    pub fn take_event_credits(&mut self) -> Vec<(nw_bus::BusId, nw_bus::EventCredit)> {
+        std::mem::take(&mut self.event_credits_out)
+    }
+
+    /// Undying (T354): an open world encounter of another sim ended with players of this sim
+    /// in its area: each gets its reward game event or counts its success event for quests.
+    pub fn event_credit_in(&mut self, credit: &nw_bus::EventCredit, now_ms: u64) {
+        if credit.from == self.me.id {
+            return;
+        }
+        for &number in &credit.players {
+            if self.player_by_number(number).is_none() {
+                continue;
+            }
+            match credit.kind {
+                nw_bus::EventCreditKind::Reward => {
+                    self.fire_game_event(number, &credit.event, now_ms);
+                }
+                nw_bus::EventCreditKind::Success => {
+                    self.quest_event(number, Event::GameEvent(&credit.event), now_ms);
+                }
+            }
         }
     }
 
@@ -3952,6 +4475,8 @@ mod tests {
         open_areas: Vec<(u64, String)>,
         /// Each mob `engage` gave a target, with that player.
         engaged: Vec<(u64, u64)>,
+        /// Undying: `spawn` makes no mob (a vitals id the sim cannot spawn).
+        refuse_spawns: bool,
     }
 
     impl ScriptHost for Host {
@@ -3961,6 +4486,9 @@ mod tests {
             at: [f32; 3],
             _waypoints: Option<&PatrolPath>,
         ) -> Option<u64> {
+            if self.refuse_spawns {
+                return None;
+            }
             self.next += 1;
             self.health.insert(self.next, 100);
             self.spawned.push((mob.vitals_id.clone(), at));
@@ -4239,6 +4767,12 @@ mod tests {
         ScriptView {
             living: players.iter().map(|at| position(*at)).collect(),
             everyone: players.iter().map(|at| position(*at)).collect(),
+            // Undying (T389): the players by x, as the open world tick gives them.
+            by_x: {
+                let mut by_x: Vec<Position> = players.iter().map(|at| position(*at)).collect();
+                by_x.sort_by(|a, b| a.x.total_cmp(&b.x));
+                by_x
+            },
             present: true,
             events: Vec::new(),
         }
@@ -5865,6 +6399,7 @@ mod tests {
         );
         world.server_ms = NIGHT_MS;
         assert_eq!(world.runs_here(&run, NIGHT_MS), [true, true]);
+        assert!(!world.encounter_roots.has(0) && !world.encounter_roots.has(usize::MAX));
     }
 
     /// A world boss encounter whose spawner names a schedule waits while the schedule is
@@ -6340,6 +6875,38 @@ mod tests {
             1,
             "the group picked its next choice"
         );
+    }
+
+    #[test]
+    fn a_standing_breach_is_a_map_point_until_its_success() {
+        use crate::world::breach_map::breach_points;
+        let monolith = Encounter {
+            slice: "slices/darkness/events/minor/minor_monolith/enc_darkness_minor_monolith_00.dynamicslice"
+                .to_owned(),
+            ..breach(PLACE, 2)
+        };
+        let mut run =
+            DungeonRun::of_open_world(script(vec![monolith]), open_rules(), &|_| false);
+        let points = breach_points(&run, &[]);
+        assert_eq!(points.len(), 1, "the group's choice stands with no player near");
+        let point = points[0];
+        assert_eq!((point.kind, point.number, point.flag), (8001, 2, 0));
+        assert!(
+            (point.x - PLACE[0]).abs() < f32::EPSILON && (point.y - PLACE[1]).abs() < f32::EPSILON
+        );
+        assert!(breach_points(&run, &[false]).is_empty(), "another sim runs it");
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(host.spawned.len(), 2, "the breach started");
+        assert_eq!(breach_points(&run, &[]), points, "a running breach keeps its point");
+        host.kill(SWARMER_DT2);
+        let outcomes = run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        assert!(outcomes.contains(&ScriptOutcome::EncounterDone(0)));
+        assert!(breach_points(&run, &[]).is_empty(), "a won breach leaves the map");
+        run.tick(&mut host, &view(&[]), &[], T0 + 3);
+        run.tick(&mut host, &view(&[]), &[], T0 + 3 + open_rules().respawn_ms);
+        assert_eq!(breach_points(&run, &[]), points, "back after its respawn time");
     }
 
     #[test]
@@ -6956,6 +7523,104 @@ mod tests {
         for now_ms in (from_ms..=to_ms).step_by(TICK_MS) {
             run.tick(host, &view(&[PLACE]), &[], now_ms);
         }
+    }
+
+    /// Undying (T348): the shape of `EncounterOstium01` (`DungeonReekwater00`): top user waves
+    /// that only wait for their parent, with spawns 2 s apart, then a 1 s cleanup. Bug before:
+    /// every wave ended in its first tick, the later spawns were dropped and the encounter was
+    /// done 1 s after the instance opened (bot run 2026-12-02 09:21:14-15). Now each wave waits
+    /// for all its spawns and their deaths.
+    #[test]
+    fn a_top_user_wave_that_waits_for_its_parent_ends_with_its_mobs() {
+        const SECOND_S: u32 = 2;
+        let wave = |name: &str, target: usize| Stage {
+            name: name.to_owned(),
+            user_wave: true,
+            spawns: vec![
+                Spawn {
+                    target,
+                    count: 1,
+                    ..Spawn::default()
+                },
+                Spawn {
+                    target,
+                    delay_s: SECOND_S,
+                    count: 1,
+                    ..Spawn::default()
+                },
+            ],
+            objectives: vec![objective(ObjectiveSpec::WaitForParent, 0, false)],
+            ..Stage::default()
+        };
+        let cleanup = Stage {
+            name: "Cleanup".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, 1, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            name: "EncounterOstium01".to_owned(),
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0, 1, 2],
+            stages: vec![wave("Wave_01", BOSS), wave("Wave_02", ADDS), cleanup],
+            targets: vec![target(BOSS_VITALS), target(ADD_VITALS)],
+            ..Encounter::default()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        tick_through(&mut run, &mut host, T0, T0 + 5_000);
+        assert!(!run.encounter_done(0), "not done while Wave_01 lives");
+        assert_eq!(stage_status(&run, 0), StageStatus::Running);
+        let first: Vec<&str> = host.spawned.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(first, [BOSS_VITALS, BOSS_VITALS], "the 2 s spawn is made");
+        host.kill(BOSS_VITALS);
+        tick_through(&mut run, &mut host, T0 + 5_100, T0 + 9_000);
+        assert_eq!(stage_status(&run, 0), StageStatus::Done);
+        assert!(!run.encounter_done(0), "Wave_02 runs");
+        assert_eq!(host.spawned.len(), 4, "both Wave_02 spawns are made");
+        host.kill(ADD_VITALS);
+        tick_through(&mut run, &mut host, T0 + 9_100, T0 + 12_000);
+        assert!(run.encounter_done(0), "done after the last wave and the cleanup");
+    }
+
+    /// Undying (T348): a wave of that shape whose spawns make no mob is cleared once they are
+    /// all due, so an empty wave does not hold its encounter forever.
+    #[test]
+    fn a_top_user_wave_whose_spawns_make_no_mob_is_cleared() {
+        let wave = Stage {
+            name: "Wave_01".to_owned(),
+            user_wave: true,
+            spawns: vec![Spawn {
+                target: 0,
+                delay_s: 1,
+                count: 1,
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(ObjectiveSpec::WaitForParent, 0, false)],
+            ..Stage::default()
+        };
+        let cleanup = Stage {
+            name: "Cleanup".to_owned(),
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, 1, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0, 1],
+            stages: vec![wave, cleanup],
+            targets: vec![target(BOSS_VITALS)],
+            ..Encounter::default()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host {
+            refuse_spawns: true,
+            ..Host::default()
+        };
+        tick_through(&mut run, &mut host, T0, T0 + 4_000);
+        assert!(host.spawned.is_empty());
+        assert!(run.encounter_done(0));
     }
 
     /// The Reekwater skeleton closet: its randomizer picks one spawner once, the picked crawler
@@ -7831,5 +8496,363 @@ mod tests {
             run.success_event_of(0).map(|(_, _, event)| event),
             Some(SOUL_EVENT)
         );
+    }
+
+    /// Undying (Starstone): the real `DungeonShatteredObelisk` script, a normal run: no mutation
+    /// encounter; the boss's `Intro 0 - Wait` holds until a living player is in
+    /// `AreaBossStartup`, then `Intro 1 - Play` waits for `Intro_Complete` and `Phase 1 - Wait`
+    /// follows (retail order, `EXP-Starstone-Barrows` 820.502 s); a walk that kills every mob
+    /// ends every encounter and completes the run.
+    #[test]
+    fn the_real_starstone_script_holds_the_boss_intro_for_the_startup_area_and_completes() {
+        use nw_content::layout::repo_layout;
+        use nw_world::dungeon_scripts::DungeonScripts;
+        const BOSS: &str = "AncientGuardian_Heavy_Boss_Named_DG_Everfall_00";
+        const STEP_MS: u64 = 1_000;
+        const WALK_ROUNDS: usize = 40;
+        let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
+        let full = scripts
+            .game_mode("DungeonShatteredObelisk")
+            .expect("Starstone")
+            .clone();
+        let mutation_count = full
+            .encounters
+            .iter()
+            .filter(|encounter| encounter.name.starts_with(MUTATION_ENCOUNTER_MARK))
+            .count();
+        assert_eq!(mutation_count, 4);
+        assert_eq!(
+            for_mutation(full.clone(), true).encounters.len(),
+            full.encounters.len()
+        );
+        let script = for_mutation(full.clone(), false);
+        assert_eq!(
+            script.encounters.len() + mutation_count,
+            full.encounters.len()
+        );
+        let mut run = DungeonRun::of_trial(Uuid::nil(), script, false);
+        let boss_encounter = run
+            .script
+            .encounters
+            .iter()
+            .position(|encounter| encounter.name == "EncounterBoss")
+            .expect("boss encounter");
+        let status = |run: &DungeonRun, name: &str| {
+            let index = run.script.encounters[boss_encounter]
+                .stages
+                .iter()
+                .position(|stage| stage.name == name)
+                .expect(name);
+            run.encounters[boss_encounter].stages[index].status
+        };
+        let far = [852.0, 577.0, 311.0];
+        let startup = [375.0, 576.0, 335.0];
+        let mut host = Host::default();
+        let mut now = T0;
+        let mut outcomes = Vec::new();
+        let mut tick =
+            |run: &mut DungeonRun, host: &mut Host, at: [f32; 3], events: Vec<(u64, String)>| {
+                now += STEP_MS;
+                let seen = ScriptView {
+                    events,
+                    ..view(&[at])
+                };
+                run.tick(host, &seen, &[], now)
+            };
+        for _ in 0..3 {
+            outcomes.extend(tick(&mut run, &mut host, far, Vec::new()));
+        }
+        assert_eq!(status(&run, "Intro 0 - Wait"), StageStatus::Running);
+        assert_eq!(status(&run, "Intro 1 - Play"), StageStatus::Pending);
+        let boss = host
+            .spawned
+            .iter()
+            .position(|(vitals, _)| vitals == BOSS)
+            .map(|index| u64::try_from(index).expect("index") + 1)
+            .expect("boss spawned");
+        assert_eq!(run.boss_intro_over(boss), Some(false));
+        assert!(run.awaited_intro_events(boss).is_empty(), "no boss event ends the wait");
+        outcomes.extend(tick(&mut run, &mut host, startup, Vec::new()));
+        outcomes.extend(tick(&mut run, &mut host, startup, Vec::new()));
+        assert_eq!(status(&run, "Intro 0 - Wait"), StageStatus::Done);
+        assert_eq!(status(&run, "Intro 1 - Play"), StageStatus::Running);
+        let awaited: Vec<String> = run
+            .awaited_intro_events(boss)
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
+        assert_eq!(awaited, ["Intro_Complete"]);
+        outcomes.extend(tick(
+            &mut run,
+            &mut host,
+            startup,
+            vec![(boss, "Intro_Complete".to_owned())],
+        ));
+        outcomes.extend(tick(&mut run, &mut host, startup, Vec::new()));
+        assert_eq!(status(&run, "Intro 1 - Play"), StageStatus::Done);
+        assert_eq!(status(&run, "Phase 1 - Wait"), StageStatus::Running);
+        assert_eq!(run.boss_intro_over(boss), Some(true));
+        outcomes.extend(tick(
+            &mut run,
+            &mut host,
+            startup,
+            vec![(boss, "Phase2".to_owned())],
+        ));
+        host.phase.insert(boss, 2);
+        outcomes.extend(tick(&mut run, &mut host, startup, Vec::new()));
+        assert_eq!(status(&run, "Phase 1 - Wait"), StageStatus::Done);
+        // The walk: each encounter's place in turn, every mob killed.
+        let places: Vec<[f32; 3]> = run
+            .script
+            .encounters
+            .iter()
+            .map(|encounter| encounter.position)
+            .collect();
+        for _ in 0..WALK_ROUNDS {
+            for at in &places {
+                outcomes.extend(tick(&mut run, &mut host, *at, Vec::new()));
+                for health in host.health.values_mut() {
+                    *health = 0;
+                }
+                outcomes.extend(tick(&mut run, &mut host, *at, Vec::new()));
+            }
+            if outcomes.contains(&ScriptOutcome::Completed) {
+                break;
+            }
+        }
+        let left: Vec<&str> = run
+            .script
+            .encounters
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !run.encounter_done(*index))
+            .map(|(_, encounter)| encounter.name.as_str())
+            .collect();
+        assert!(
+            outcomes.contains(&ScriptOutcome::EncounterDone(boss_encounter)),
+            "left {left:?}"
+        );
+        assert!(outcomes.contains(&ScriptOutcome::Completed), "left {left:?}");
+    }
+
+    /// Undying (T389): an encounter finds a player through its box and the players by x exactly
+    /// when the test of every player finds one, for every kind of volume, turned and moved, and for
+    /// an encounter without one.
+    #[test]
+    fn the_near_box_finds_the_same_players_as_the_test_of_every_player() {
+        const RADIUS_M: f32 = 12.0;
+        const SPAN_M: f32 = 60.0;
+        let turned = |deg: f32, at: [f32; 3]| {
+            // A turn about an axis tilted 45 degrees from up.
+            let half = deg.to_radians() / 2.0;
+            let side = half.sin() * std::f32::consts::FRAC_1_SQRT_2;
+            nw_world::collision::place_of([0.0, side, side, half.cos()], 1.0, at)
+        };
+        let volume = |shape, place| Encounter {
+            detector: Some(nw_world::dungeon_scripts::Detector { shape, place }),
+            ..Encounter::default()
+        };
+        let encounters = [
+            volume(
+                Geometry::Box {
+                    half_extents: [8.0, 3.0, 2.0],
+                },
+                turned(30.0, [10.0, -5.0, 2.0]),
+            ),
+            volume(Geometry::Sphere { radius: 9.0 }, turned(0.0, [-12.0, 8.0, 0.0])),
+            volume(
+                Geometry::Cylinder {
+                    from: [0.0, 0.0, -3.0],
+                    to: [0.0, 0.0, 3.0],
+                    radius: 7.0,
+                },
+                turned(50.0, [0.0, 0.0, -1.0]),
+            ),
+            volume(
+                Geometry::Capsule {
+                    from: [-6.0, 0.0, 0.0],
+                    to: [6.0, 0.0, 0.0],
+                    radius: 2.5,
+                },
+                turned(120.0, [20.0, 20.0, 1.0]),
+            ),
+            Encounter {
+                position: [-20.0, -20.0, 0.0],
+                ..Encounter::default()
+            },
+        ];
+        let mut seed = 0x2545_f491_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 40) as f32 / (1_u64 << 24) as f32 * 2.0 * SPAN_M - SPAN_M
+        };
+        let players: Vec<Position> = (0..3000)
+            .map(|_| Position {
+                x: next() / 2.0,
+                y: next() / 2.0,
+                z: next() / 8.0,
+            })
+            .collect();
+        let mut found = 0;
+        for encounter in &encounters {
+            let near_box = NearBox::of(encounter, RADIUS_M);
+            assert!(near_box.is_some(), "every kind of volume has a box");
+            for player in &players {
+                let view = ScriptView {
+                    everyone: vec![*player],
+                    by_x: vec![*player],
+                    ..ScriptView::default()
+                };
+                let all = detects(encounter, *player, RADIUS_M);
+                assert_eq!(near_any(encounter, near_box, &view, RADIUS_M), all, "{player:?}");
+                found += usize::from(all);
+            }
+            for group in players.chunks(25) {
+                let mut by_x = group.to_vec();
+                by_x.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let view = ScriptView {
+                    everyone: group.to_vec(),
+                    by_x,
+                    ..ScriptView::default()
+                };
+                let all = group.iter().any(|player| detects(encounter, *player, RADIUS_M));
+                assert_eq!(near_any(encounter, near_box, &view, RADIUS_M), all);
+            }
+        }
+        assert!(found > 100, "the players met the volumes ({found} times)");
+    }
+
+    /// Undying (dng-amrine): the real Amrine script, walked as a retail group walks it
+    /// (`EXP-Amrine-Excavation`: entry, entrance waves, vestibule, light bridge with the grunt and
+    /// the bridge brute, the foreman's chamber, the boss): no encounter starts before the group
+    /// comes or before its switch's use ([`SWITCH_STARTS`]), and each ends in the retail order.
+    #[test]
+    fn the_real_amrine_runs_its_encounters_in_the_order_a_group_walks_it() {
+        use nw_content::layout::repo_layout;
+        use nw_world::dungeon_scripts::DungeonScripts;
+        use super::super::encounter_roots::STATUS_SUCCEEDED;
+        /// Places of the walk (retail player places beside each encounter's start).
+        const ENTRY: [f32; 3] = [645.0, 663.0, 151.8];
+        const ENTRANCE: [f32; 3] = [790.0, 671.0, 133.5];
+        const BELOW_VESTIBULE: [f32; 3] = [855.0, 665.0, 133.0];
+        const VESTIBULE: [f32; 3] = [859.0, 604.0, 141.0];
+        const PLATE: [f32; 3] = [856.0, 674.0, 141.0];
+        const LIGHT_BRIDGE: [f32; 3] = [855.0, 700.0, 141.0];
+        const CHAMBER: [f32; 3] = [862.0, 800.0, 143.0];
+        const CHECKPOINT: [f32; 3] = [911.0, 836.0, 142.0];
+        const BOSS_ARENA: [f32; 3] = [889.0, 903.0, 141.0];
+        let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
+        let script = scripts
+            .game_mode("DungeonAmrine")
+            .expect("DungeonAmrine")
+            .clone();
+        let names: Vec<String> = script.encounters.iter().map(|e| e.name.clone()).collect();
+        let index = |name: &str| names.iter().position(|n| n == name).expect(name);
+        let mut run = DungeonRun::of_trial(Uuid::nil(), script, false);
+        run.start_on_approach();
+        let mut host = Host::default();
+        let mut now = T0;
+        let mut done: Vec<String> = Vec::new();
+        macro_rules! step {
+            ($at:expr, $ticks:expr) => {
+                for _ in 0..$ticks {
+                    now += 100;
+                    for outcome in run.tick(&mut host, &view(&[$at]), &[], now) {
+                        if let ScriptOutcome::EncounterDone(i) = outcome {
+                            done.push(names[i].clone());
+                        }
+                    }
+                }
+            };
+        }
+        let kill_all = |host: &mut Host| host.health.values_mut().for_each(|h| *h = 0);
+        step!(ENTRY, 50);
+        assert!(host.spawned.is_empty(), "nothing starts at the entry: {:?}", host.spawned);
+        step!(BELOW_VESTIBULE, 10);
+        assert!(host.spawned.is_empty(), "nothing on the way: {:?}", host.spawned);
+        step!(ENTRANCE, 10);
+        assert_eq!(host.spawned.len(), 5, "the entrance's first wave");
+        kill_all(&mut host);
+        step!(ENTRANCE, 20);
+        assert_eq!(host.spawned.len(), 9, "its second wave");
+        assert!(
+            host.spawned.iter().any(|(id, _)| id == "Ghost_Plagued_Named_DG_Windsward_00"),
+            "with the named plagued ghost"
+        );
+        kill_all(&mut host);
+        step!(ENTRANCE, 20);
+        assert_eq!(done, ["EncounterEntrance"]);
+        step!(BELOW_VESTIBULE, 20);
+        assert_eq!(
+            run.client_status(index("EncounterVestibule")).map(|(m, _)| m),
+            Some(super::super::encounter_roots::STATUS_NOT_STARTED),
+            "the vestibule waits for the group"
+        );
+        step!(VESTIBULE, 30);
+        assert_eq!(host.spawned.len(), 9, "the vestibule waits for its glyph");
+        run.switch_used("PressureGlyphVestibule");
+        step!(VESTIBULE, 10);
+        assert_eq!(host.spawned.len(), 15, "the vestibule's six");
+        assert!(host.spawned.iter().any(|(id, _)| id == "Ghost_Charred_Named_DG_Windsward_00"));
+        kill_all(&mut host);
+        step!(VESTIBULE, 20);
+        assert_eq!(done.last().map(String::as_str), Some("EncounterVestibule"));
+        step!(PLATE, 10);
+        step!(LIGHT_BRIDGE, 10);
+        assert_eq!(host.spawned.len(), 15, "the bridge waits for its glyph");
+        run.switch_used("PressureGlyph3");
+        step!(LIGHT_BRIDGE, 10);
+        assert_eq!(host.spawned.len(), 15, "the side glyphs do not start it");
+        run.switch_used("PressureGlyph");
+        step!(LIGHT_BRIDGE, 10);
+        assert!(host.spawned.iter().any(|(id, _)| id == "Withered_Grunt_Named_DG_Windsward_00"));
+        assert_eq!(host.spawned.len(), 21, "the grunt's four and the bridge's two");
+        kill_all(&mut host);
+        step!(LIGHT_BRIDGE, 50);
+        let mut both = done[2..].to_vec();
+        both.sort();
+        assert_eq!(both, ["EncounterBridge", "EncounterGrunt"]);
+        step!(CHAMBER, 40);
+        assert!(!host.spawned.iter().any(|(id, _)| id == "Ghost_Shackled_Named_05"));
+        run.switch_used("SpectralShrine");
+        step!(CHAMBER, 40);
+        assert!(host.spawned.iter().any(|(id, _)| id == "Ghost_Shackled_Named_05"), "the foreman");
+        // The boss stands since the shrine: the chamber only.
+        for (entity, (id, _)) in (1_u64..).zip(&host.spawned) {
+            if id != BOSS_VITALS
+                && let Some(health) = host.health.get_mut(&entity)
+            {
+                *health = 0;
+            }
+        }
+        step!(CHAMBER, 20);
+        assert_eq!(done.last().map(String::as_str), Some("EncounterChamber"));
+        step!(CHECKPOINT, 20);
+        let boss = index("EncounterBoss");
+        assert_ne!(
+            run.client_status(boss).expect("boss").1[3],
+            STATUS_SUCCEEDED,
+            "Phase 0 Wait waits for the group at its arena"
+        );
+        step!(BOSS_ARENA, 10);
+        let (_, boss_at) = host
+            .spawned
+            .iter()
+            .find(|(id, _)| id == BOSS_VITALS)
+            .cloned()
+            .expect("the boss spawned");
+        assert!((boss_at[0] - 886.1).abs() < 0.5 && (boss_at[1] - 906.0).abs() < 0.5);
+        let stages = run.client_status(boss).expect("boss").1;
+        assert_eq!(stages[3], STATUS_SUCCEEDED, "Phase 0 Wait ends with the group there");
+        step!(BOSS_ARENA, 210);
+        assert_eq!(
+            run.client_status(boss).expect("boss").1[2],
+            STATUS_SUCCEEDED,
+            "the 20 s intro"
+        );
+        kill_all(&mut host);
+        step!(BOSS_ARENA, 20);
+        assert_eq!(done.last().map(String::as_str), Some("EncounterBoss"));
+        assert_eq!(done.len(), 6, "{done:?}");
     }
 }

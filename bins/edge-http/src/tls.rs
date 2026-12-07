@@ -24,7 +24,7 @@ pub use nw_login::certificate::CertificateError as TlsError;
 /// one reaches players at once.
 pub const MIRROR_VALID_DAYS: u32 = 825;
 /// Subject common name of the mirror certificate.
-const MIRROR_COMMON_NAME: &str = "Blighted AWS mirror";
+const MIRROR_COMMON_NAME: &str = "Project Undying AWS mirror";
 /// Protocols offered in ALPN, as `axum-server` offers them.
 const ALPN_PROTOCOLS: [&[u8]; 2] = [b"h2", b"http/1.1"];
 

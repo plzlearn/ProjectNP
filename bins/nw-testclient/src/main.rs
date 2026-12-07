@@ -271,6 +271,10 @@ enum Command {
         /// (`nw_testclient::gm_help`).
         #[arg(long)]
         game_master: bool,
+        /// Undying (T390): the accounts are bot accounts of `[hunt]` or `[swarm]` (game
+        /// master rank already), with the password of `NW_SECRET_TESTCLIENT_SWARM_PASSWORD`.
+        #[arg(long)]
+        bot_accounts: bool,
     },
     /// Game master bots check one of the server's systems through the client's calls
     /// (`nw_testclient::systems`): saves, the economy, the trading post, social, character
@@ -473,8 +477,12 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             minutes,
             duel,
             game_master,
+            bot_accounts,
         } => {
-            let first = own(&config)?;
+            let mut first = own(&config)?;
+            if bot_accounts {
+                first.password = secret(SWARM_PASSWORD_ENV)?;
+            }
             let bots = accounts
                 .iter()
                 .map(|account| PlaySettings {
@@ -565,6 +573,10 @@ async fn swarm(
     )
     .await;
     println!("{}", report.summary());
+    // Undying (T353): every bot's numbers, not only the worst one's.
+    println!("{}", report.per_bot());
+    // Undying: the delays by kind, to tell a late change from a late sight.
+    println!("{}", report.sync_kinds());
     Ok(print_end(
         report.error_kinds(),
         errors_before,

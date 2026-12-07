@@ -268,10 +268,72 @@ pub fn store_table(tables: &Tables, text: &BTreeMap<String, String>) -> StoreTab
         .iter()
         .flat_map(|table| &table.rows)
         .collect();
+    // Season screen (owner, 2026-12-06): no season pass is sold.
+    let names = reward_names(tables);
+    let earn = crate::earn_store::earn_store(&rows, &product_rows, text, None, &names);
+    let table = store_table_of(&rows, text, &mount_names, &products);
     StoreTable {
         tokens: sold_tokens(&rows, &product_rows, text),
-        ..store_table_of(&rows, text, &mount_names, &products)
+        cosmetics: crate::earn_store::free_cosmetics(table.cosmetics.clone(), &earn.locked),
+        locked: earn.locked,
+        offers: earn.offers,
+        unlisted: earn.unlisted,
+        ..table
     }
+}
+
+/// The products of `tables` the earn store does not sell, by product type.
+pub fn unsold_products(tables: &Tables, text: &BTreeMap<String, String>) -> BTreeMap<String, usize> {
+    let rows: Vec<&EntitlementData> = tables
+        .entitlement_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .collect();
+    let products: Vec<&StoreProductData> = tables
+        .store_product_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .collect();
+    // Season screen (owner, 2026-12-06): no season pass is sold.
+    crate::earn_store::earn_store(&rows, &products, text, None, &reward_names(tables))
+        .unsold_products
+}
+
+/// The name key (lowercase, no `@`) of each lowercase reward id an entitlement may name: items,
+/// mounts, emotes and camp skins (through their item).
+fn reward_names(tables: &Tables) -> HashMap<String, String> {
+    let key = |name: &str| name.trim_start_matches('@').to_ascii_lowercase();
+    let mut names: HashMap<String, String> = tables
+        .master_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| Some((row.item_id.to_ascii_lowercase(), key(row.name.as_deref()?))))
+        .collect();
+    let camps: Vec<(String, String)> = tables
+        .camp_skin_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let name = names.get(&row.item_id.to_ascii_lowercase())?.clone();
+            Some((row.camp_skin_id.to_ascii_lowercase(), name))
+        })
+        .collect();
+    names.extend(camps);
+    names.extend(
+        tables
+            .mount_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.mount_id.to_ascii_lowercase(), key(&row.display_name))),
+    );
+    names.extend(
+        tables
+            .emote_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.unique_tag_id.to_ascii_lowercase(), key(&row.display_name))),
+    );
+    names
 }
 
 /// The tokens of [`SOLD_TOKENS`] that the game data has: an enabled consumable entitlement of
@@ -372,6 +434,8 @@ pub fn store_table_of(
                 )
             })
             .collect(),
+        cosmetics: crate::cosmetics::cosmetics_of(rows, text),
+        ..StoreTable::default()
     }
 }
 

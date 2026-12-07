@@ -148,6 +148,13 @@ pub struct RewardMods {
     pub azoth: f64,
     /// `LootTags`: the tags its holder's loot rolls hold (`ToolMoteFire`, `EtherealMining`).
     pub loot_tags: Vec<String>,
+    /// Undying (T125): `XPIncreases`: (lowercase kind, share added to its experience gains);
+    /// `BlessedXP` `General=1.0`, the bard buffs `Group=0.04` to `Group=0.15`.
+    pub experience: Vec<(String, f64)>,
+    /// Undying (T125): `GameEventTypeTradeskillExpMod`: (lowercase `GameEventType`, share added
+    /// to the progression its game events give); `Status_Mount_ModifyRidingObjectiveXP_*`
+    /// `RidingObjectiveCompletion:0.5` to `:1.5`.
+    pub event_type_progression: Vec<(String, f64)>,
 }
 
 impl RewardMods {
@@ -190,6 +197,10 @@ impl RewardMods {
         ));
         Self {
             progression,
+            experience: experience_shares(row.xp_increases.as_deref()),
+            event_type_progression: progression_shares(
+                row.game_event_type_tradeskill_exp_mod.as_deref(),
+            ),
             gather_yield: by_skill(
                 &GATHER_YIELD_COLUMNS,
                 &[
@@ -263,6 +274,39 @@ impl RewardMods {
     pub fn instant_gather_chance(&self, tradeskill: &str) -> f64 {
         share_of(&self.instant_gather, tradeskill)
     }
+
+    /// Undying (T125): the share it adds to experience gains of `XPIncreases` kind `kind` (any
+    /// case: [`GENERAL_EXPERIENCE`], `Group`, `Gathering`).
+    pub fn experience_share(&self, kind: &str) -> f64 {
+        share_of(&self.experience, kind)
+    }
+
+    /// Undying (T125): the share it adds to the progression of game events of type
+    /// `event_type` (any case).
+    pub fn event_type_share(&self, event_type: &str) -> f64 {
+        share_of(&self.event_type_progression, event_type)
+    }
+}
+
+/// Undying (T125): the `XPIncreases` kind of character experience gains.
+pub const GENERAL_EXPERIENCE: &str = "General";
+/// Separates the entries of an `XPIncreases` cell (`General=0.5+Gathering=0.5`).
+const EXPERIENCE_SEPARATOR: char = '+';
+/// Separates a kind from its share in an `XPIncreases` entry.
+const EXPERIENCE_SHARE_SEPARATOR: char = '=';
+
+/// Undying (T125): the (lowercase kind, share) entries of an `XPIncreases` cell; `0` and an
+/// entry without a number are left out.
+fn experience_shares(cell: Option<&str>) -> Vec<(String, f64)> {
+    cell.unwrap_or_default()
+        .split(EXPERIENCE_SEPARATOR)
+        .filter_map(|entry| {
+            let (kind, share) = entry.split_once(EXPERIENCE_SHARE_SEPARATOR)?;
+            let kind = kind.trim();
+            let share: f64 = share.trim().parse().ok()?;
+            (!kind.is_empty() && share != 0.0).then(|| (kind.to_lowercase(), share))
+        })
+        .collect()
 }
 
 /// The sum of the values of `values` (lowercase keys) for `key` (any case).
@@ -1305,6 +1349,25 @@ mod tests {
     /// A `StatusEffectData` row of the cells `cells` (JSON names), the others empty.
     fn data_row(cells: serde_json::Value) -> StatusEffectData {
         serde_json::from_value(cells).expect("a status effect row")
+    }
+
+    /// Undying (T125): build 25810808 `affixTestAllStats`, `BlessedXP` and
+    /// `Status_Mount_ModifyRidingObjectiveXP_Small` cells.
+    #[test]
+    fn the_experience_columns_give_kind_and_event_type_shares() {
+        let row = data_row(serde_json::json!({
+            "status_id": "Test_Experience",
+            "xp_increases": "General=0.5+Gathering=0.5",
+            "game_event_type_tradeskill_exp_mod": "RidingObjectiveCompletion:0.5",
+        }));
+        let mods = EffectSourceRow::of(&row).rewards;
+        assert_eq!(mods.experience_share(GENERAL_EXPERIENCE), 0.5);
+        assert_eq!(mods.experience_share("gathering"), 0.5);
+        assert_eq!(mods.experience_share("Group"), 0.0);
+        assert_eq!(mods.event_type_share("ridingobjectivecompletion"), 0.5);
+        assert_eq!(mods.event_type_share("Other"), 0.0);
+        assert!(experience_shares(Some("0")).is_empty(), "the zero cells");
+        assert_eq!(experience_shares(Some("General=1.0")), [("general".to_owned(), 1.0)]);
     }
 
     #[test]

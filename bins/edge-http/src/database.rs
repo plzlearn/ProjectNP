@@ -86,6 +86,9 @@ mod tests {
         let database = DatabaseConfig {
             url: "postgres://nw@127.0.0.1:5432/World-1".to_owned(),
             max_connections: MAX_CONNECTIONS,
+            acquire_timeout_ms: None,
+            acquire_slow_threshold_ms: None,
+            min_connections: None,
         };
         assert!(matches!(
             ensure_database(&database, "pw").await,

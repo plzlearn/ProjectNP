@@ -70,6 +70,7 @@ impl SimWorld {
             |item_id: &str| item_class.is_some_and(|class| content.is_of_ui_class(item_id, class));
         let repairable = |item_id: &str| rolls.item(item_id).is_some_and(|row| row.repairable);
         let parts_progression = content.progression.categorical(REPAIR_PARTS_PROGRESSION);
+        let rate = self.combat.rates.repair_cost;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -103,6 +104,7 @@ impl SimWorld {
                 coins: total.coins.saturating_add(cost.coins),
                 parts: total.parts.saturating_add(cost.parts),
             });
+        let cost = scaled_cost(cost, rate);
         let parts_held = parts_progression.map_or(0, |parts| player.masteries.experience(parts));
         if player.coins < cost.coins || parts_held < cost.parts {
             tracing::debug!(
@@ -218,6 +220,22 @@ impl SimWorld {
         {
             gear.wear_slot(slot_id, amount);
         }
+    }
+}
+
+/// Undying (T079): `cost` times the server's repair cost rate `rate`, rounded up so a cut rate
+/// still costs something; 0 makes it free.
+fn scaled_cost(cost: RepairCost, rate: f64) -> RepairCost {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a repair of a few thousand coins at a rate of at least 0"
+    )]
+    let scale = |value: f64| (value * rate.max(0.0)).ceil() as u64;
+    RepairCost {
+        coins: scale(cost.coins as f64),
+        parts: u32::try_from(scale(f64::from(cost.parts))).unwrap_or(u32::MAX),
     }
 }
 
@@ -422,6 +440,26 @@ mod tests {
         assert_eq!(player(&world, entity).coins, 8);
         // ceil(45 × 0.1 × 0.25 ÷ 3.75) = 1 part.
         assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS - 1);
+    }
+
+    /// Undying (T079): a repair cost rate of 0 repairs for nothing; 2 costs twice the coins.
+    #[test]
+    fn the_repair_cost_rate_scales_the_coins_and_parts() {
+        let (mut world, entity) = world(REPAIR_PARTS_PROGRESSION, PARTS);
+        world.combat.rates.repair_cost = 0.0;
+        world.wear_at_death(entity, false);
+        let repair_all = ItemRepairMsg::RepairAllEquipment { header: header() };
+        world.repair_call(&connection(1), repair_all);
+        assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
+        assert_eq!(player(&world, entity).coins, 0, "no coins needed");
+        assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS);
+        world.combat.rates.repair_cost = 2.0;
+        world.wear_at_death(entity, false);
+        world.world.get_mut::<Player>(entity).expect("player").coins = 10;
+        world.repair_call(&connection(1), repair_all);
+        assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
+        assert_eq!(player(&world, entity).coins, 6, "twice the 2 coins");
+        assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS - 2);
     }
 
     #[test]

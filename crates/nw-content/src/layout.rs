@@ -377,6 +377,8 @@ content_files! {
     INVASION_FORTS: BuildFile = "invasion-forts", Wars, "invasion-forts.json", Scope::Build, Pack;
     /// The Outpost Rush structures.
     OUTPOST_STRUCTURES: BuildFile = "outpost-structures", Wars, "outpost-structures.json", Scope::Build, Pack;
+    /// The emote texts of the client languages besides English.
+    EMOTE_TEXTS: BuildFile = "emote-texts", GameData, "emote-texts.json", Scope::Build, Install;
     /// The notes of every music sheet.
     MUSIC_CHARTS: BuildFile = "music-charts", Activities, "music-charts.json", Scope::Build, Install;
     /// The nodes of every mount race, rally, tour and time trial.
@@ -448,6 +450,8 @@ pub enum Step {
     ClaimPlots,
     /// `music-charts`.
     MusicCharts,
+    /// `emote-texts`.
+    EmoteTexts,
     /// `camp-slices`.
     CampSlices,
     /// `quick-courses`.
@@ -554,7 +558,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 23] = [
+pub const STEPS: [StepSpec; 24] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -663,6 +667,13 @@ pub const STEPS: [StepSpec; 23] = [
         &[],
     ),
     install_step(
+        Step::EmoteTexts,
+        "emote-texts",
+        StepLevels::None,
+        &[StepFile::Build(EMOTE_TEXTS)],
+        &[],
+    ),
+    install_step(
         Step::CampSlices,
         "camp-slices",
         StepLevels::None,
@@ -731,7 +742,10 @@ pub const STEPS: [StepSpec; 23] = [
         command: "ai-data",
         levels: StepLevels::None,
         outputs: &[StepFile::Build(AI_DATA)],
-        inputs: &[StepFile::Build(CREATURE_ANIMATIONS)],
+        inputs: &[
+            StepFile::Build(CREATURE_ANIMATIONS),
+            StepFile::Build(BUNDLE),
+        ],
         needs_game_dir: true,
         needs_server_pak: true,
     },

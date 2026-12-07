@@ -9,8 +9,8 @@
 
 use nw_bus::{
     GroupEntityDelivery, GroupEntityView, GroupFinderEntityDelivery, GroupFinderEntityView,
-    OwnStateDelivery, PlayerVitals, RaidEntityDelivery, SocialDeliveries, SocialInput,
-    SocialStateKind,
+    OwnStateDelivery, PlayerPosition, PlayerVitals, RaidEntityDelivery, SocialDeliveries,
+    SocialInput, SocialStateKind,
 };
 use nw_messages::payload::{BundleGroup, BundleMember, MemberState};
 use nw_messages::social::group_data::{
@@ -24,6 +24,8 @@ use nw_messages::social::states::{
     CHAT_STATE_COMPONENT, CHAT_STATE_TYPE_INDEX, GROUPS_STATE_COMPONENT, GROUPS_STATE_TYPE_INDEX,
     GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX,
 };
+use nw_messages::social::SocialPush;
+use nw_messages::social::players::{ONLINE_STATE_CHANGE_TYPE_INDEX, PlayerPush};
 use nw_messages::title_choice::{SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX};
 use nw_messages::wire::RAW_ID_LEN;
 use uuid::Uuid;
@@ -31,6 +33,25 @@ use uuid::Uuid;
 use super::attack::Vitals;
 use super::slots::Slot;
 use super::{Player, SimWorld};
+
+/// Time between two positions of a grouped player to the social service, ms (retail: a
+/// member's relative position child changes every 800 to 850 ms while it moves, 239,822 of
+/// 399,253 changes, 85 % within 750 to 900 ms; dots1 scan).
+const POSITION_EVERY_MS: u64 = 800;
+/// A position goes again only after a move of this many metres from the last one: one step of
+/// the relative child (`RELATIVE_RANGE_M / 127`, 0.39 m).
+const POSITION_MOVE_M: f32 = 0.39;
+
+/// Whether a grouped player at `at` is due a position at `now` (server ms) after `sent`.
+fn position_due(sent: Option<(u64, [f32; 3])>, now: u64, at: [f32; 3]) -> bool {
+    let Some((when, last)) = sent else {
+        return true;
+    };
+    let moved = (at[0] - last[0])
+        .hypot(at[1] - last[1])
+        .hypot(at[2] - last[2]);
+    now.saturating_sub(when) >= POSITION_EVERY_MS && moved >= POSITION_MOVE_M
+}
 
 /// The entity numbers of the players' group entities: from the top of the mob numbers (below
 /// `1 << 35`) to the musical performances.
@@ -57,27 +78,27 @@ struct GroupEntity {
     number: u64,
     group: Uuid,
     state: GroupDataState,
-    /// The state changed since the client got it.
-    changed: bool,
+    /// What the client has of the state; `None` before its first body.
+    sent: Option<GroupDataState>,
 }
 
 impl GroupEntity {
     /// The bundle group of this entity in `slot`: the group data and, in a new slot, the spawn
-    /// card; a known slot gets the data after a change only.
+    /// card; a known slot gets the data after a change only, a move as its position alone.
     fn bundle_group(&mut self, slot: Slot) -> Option<BundleGroup> {
-        if !slot.new && !self.changed {
-            return None;
-        }
-        self.changed = false;
+        let state = match &self.sent {
+            Some(sent) if !slot.new => self.state.change_from(sent)?,
+            _ => self.state.clone(),
+        };
+        self.sent = Some(self.state.clone());
         Some(BundleGroup {
             interest: u64::from(slot.interest),
-            members: group_entity_members(*self.group.as_bytes(), self.state.clone(), slot.new),
+            members: group_entity_members(*self.group.as_bytes(), state, slot.new),
         })
     }
 
     /// Takes `state` as the entity's state.
     fn update(&mut self, state: GroupDataState) {
-        self.changed |= self.state != state;
         self.state = state;
     }
 }
@@ -162,8 +183,15 @@ pub(super) struct PlayerSocial {
     groups_seen: u64,
     /// The vitals last told to the social service.
     vitals_sent: Option<(u8, u8, bool)>,
+    /// The position last told to the social service and when (server ms).
+    position_sent: Option<(u64, [f32; 3])>,
     /// The company the player is in, from its company state (`guildId`; all zero is none).
     company: Option<[u8; RAW_ID_LEN]>,
+    /// The group and raid others see it in, from its groups state.
+    shown_group: super::replica::ShownGroup,
+    /// The online states its client was told of others (4128): the presence of its 4140
+    /// answers for players on other sims. One entry per friend or group/company member.
+    online_seen: std::collections::HashMap<Uuid, u8>,
 }
 
 impl PlayerSocial {
@@ -199,6 +227,16 @@ impl PlayerSocial {
     /// The raid id of the raid the player is in; `None` when it is in none.
     pub(super) fn raid_id(&self) -> Option<u64> {
         self.raid.as_ref().and_then(|raid| raid.state.raid_id)
+    }
+
+    /// The online states the player's client was told of others.
+    pub(super) const fn online_seen(&self) -> &std::collections::HashMap<Uuid, u8> {
+        &self.online_seen
+    }
+
+    /// The group and raid others see the player in.
+    pub(super) const fn shown_group(&self) -> super::replica::ShownGroup {
+        self.shown_group
     }
 
     /// The company the player is in; `None` when it is in none.
@@ -266,7 +304,7 @@ impl PlayerSocial {
                     number,
                     group: view.group,
                     state,
-                    changed: true,
+                    sent: None,
                 });
             }
         }
@@ -333,7 +371,7 @@ impl PlayerSocial {
                         number,
                         group: group_view.group,
                         state: group_state,
-                        changed: true,
+                        sent: None,
                     });
                 }
             }
@@ -369,6 +407,7 @@ impl SimWorld {
     /// invite answers into the war moves ([`SimWorld::raid_invites_answered`]). A player that is
     /// not here is skipped.
     pub fn apply_social_states(&mut self, deliveries: &SocialDeliveries) {
+        self.note_online_states(&deliveries.deliveries);
         if !deliveries.upkeep_answers.is_empty() {
             self.upkeep_answered(&deliveries.upkeep_answers);
         }
@@ -381,6 +420,9 @@ impl SimWorld {
         if !deliveries.raid_invite_answers.is_empty() {
             self.raid_invites_answered(&deliveries.raid_invite_answers);
         }
+        if !deliveries.group_finder_starts.is_empty() {
+            self.group_finder_started(&deliveries.group_finder_starts);
+        }
         for delivery in &deliveries.own_states {
             self.apply_own_state(delivery);
         }
@@ -388,6 +430,12 @@ impl SimWorld {
             let Some(entity) = self.player_of_character(delivery.character) else {
                 continue;
             };
+            // Undying: the group entity the client's party view needs.
+            tracing::debug!(
+                character = %delivery.character,
+                group = ?delivery.view.as_ref().map(|view| view.group),
+                "group entity delivered"
+            );
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 player.social.set_group_entity(delivery);
             }
@@ -410,6 +458,31 @@ impl SimWorld {
         }
     }
 
+    /// Keeps the online states relayed to this sim's players (4128), for their 4140 answers.
+    fn note_online_states(&mut self, deliveries: &[nw_bus::SocialDelivery]) {
+        for delivery in deliveries {
+            if delivery.type_index != ONLINE_STATE_CHANGE_TYPE_INDEX {
+                continue;
+            }
+            let Some(Ok(SocialPush::Player(PlayerPush::OnlineState { character, state }))) =
+                SocialPush::decode_args(delivery.type_index, &delivery.args)
+            else {
+                continue;
+            };
+            let Ok(about) = Uuid::parse_str(&character) else {
+                continue;
+            };
+            for recipient in &delivery.recipients {
+                let Some(entity) = self.player_of_character(*recipient) else {
+                    continue;
+                };
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    player.social.online_seen.insert(about, state);
+                }
+            }
+        }
+    }
+
     fn apply_own_state(&mut self, delivery: &OwnStateDelivery) {
         let (component, class) = member_of(delivery.kind);
         let state = match MemberState::decode(class, &delivery.body) {
@@ -422,11 +495,20 @@ impl SimWorld {
         let Some(entity) = self.player_of_character(delivery.character) else {
             return;
         };
+        // Undying: the groups state (group id, invites), to follow a real client's party flow.
+        if let MemberState::Groups(groups) = &state {
+            tracing::debug!(character = %delivery.character, ?groups, "groups state delivered");
+        }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             if let MemberState::Guilds(guilds) = &state
                 && let Some(company) = guilds.guild_id
             {
                 player.social.company = (company != NO_COMPANY).then_some(company);
+            }
+            if let MemberState::Groups(groups) = &state {
+                let shown = &mut player.social.shown_group;
+                shown.group = groups.group_id.unwrap_or(shown.group);
+                shown.raid = groups.raid_id.unwrap_or(shown.raid);
             }
             player.extra_members.push(BundleMember { component, state });
         }
@@ -439,6 +521,44 @@ impl SimWorld {
                 .get::<Player>(*entity)
                 .is_some_and(|player| player.character == character)
         })
+    }
+
+    /// The positions of this sim's grouped players for the social service (their group entity
+    /// shows them): a player that moved [`POSITION_MOVE_M`] goes again after
+    /// [`POSITION_EVERY_MS`] (retail interval, module doc). Per tick one check per player, an
+    /// input only for a grouped one that is due.
+    pub fn social_positions(&mut self) -> Vec<SocialInput> {
+        let now = self.server_ms;
+        let entities: Vec<bevy_ecs::entity::Entity> =
+            self.by_connection.values().copied().collect();
+        let mut inputs = Vec::new();
+        for entity in entities {
+            let Some(at) = self
+                .world
+                .get::<super::Body>(entity)
+                .map(|body| body.motion.position())
+            else {
+                continue;
+            };
+            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+                continue;
+            };
+            let social = &mut player.social;
+            if social.group_entity.is_none() && social.raid.is_none() {
+                social.position_sent = None;
+                continue;
+            }
+            let at = [at.x, at.y, at.z];
+            if !position_due(social.position_sent, now, at) {
+                continue;
+            }
+            social.position_sent = Some((now, at));
+            inputs.push(SocialInput::Position(PlayerPosition {
+                character: player.character,
+                at,
+            }));
+        }
+        inputs
     }
 
     /// The health and life changes of this sim's players since the last call, for the social
@@ -512,6 +632,9 @@ mod tests {
             raid_assistant: false,
             faction: 0,
             level: 1,
+            ping: None,
+            position: None,
+            relative: None,
         };
         let state = GroupDataState::whole(*Uuid::from_u128(GROUP).as_bytes(), &[member]);
         let mut writer = Writer::new();
@@ -627,6 +750,97 @@ mod tests {
             ..SocialDeliveries::default()
         });
         assert_eq!(side(&mut world).group_entity_number(), None);
+    }
+
+    #[test]
+    fn a_grouped_player_tells_its_position_at_the_retail_interval() {
+        let (mut world, character) = admitted();
+        assert!(world.social_positions().is_empty(), "not grouped");
+        world.apply_social_states(&SocialDeliveries {
+            group_entities: vec![GroupEntityDelivery {
+                character,
+                view: Some(entity_view(character, FULL_PERCENT)),
+            }],
+            ..SocialDeliveries::default()
+        });
+        let first = world.social_positions();
+        let [SocialInput::Position(position)] = first.as_slice() else {
+            panic!("one position: {first:?}");
+        };
+        assert_eq!(position.character, character);
+        assert!(world.social_positions().is_empty(), "not due yet");
+        world.server_ms += POSITION_EVERY_MS;
+        assert!(
+            world.social_positions().is_empty(),
+            "due, but it did not move"
+        );
+        let at = [1.0, 2.0, 3.0];
+        assert!(!position_due(
+            Some((0, at)),
+            POSITION_EVERY_MS - 1,
+            [9.0, 2.0, 3.0]
+        ));
+        assert!(position_due(
+            Some((0, at)),
+            POSITION_EVERY_MS,
+            [9.0, 2.0, 3.0]
+        ));
+        assert!(!position_due(Some((0, at)), POSITION_EVERY_MS, at));
+        assert!(position_due(None, 0, at));
+    }
+
+    #[test]
+    fn a_move_goes_to_the_client_as_the_position_child_alone() {
+        let (mut world, character) = admitted();
+        let deliver = |world: &mut SimWorld, position| {
+            let mut view = entity_view(character, FULL_PERCENT);
+            let mut state = group_state_of(character, &view).expect("reads");
+            state.places[0].position_absolute = position;
+            let mut writer = Writer::new();
+            state.write(&mut writer).expect("writes");
+            view.body = writer.finish();
+            world.apply_social_states(&SocialDeliveries {
+                group_entities: vec![GroupEntityDelivery {
+                    character,
+                    view: Some(view),
+                }],
+                ..SocialDeliveries::default()
+            });
+        };
+        let here = nw_messages::social::group_data::absolute_position(1.0, 2.0, 3.0);
+        let there = nw_messages::social::group_data::absolute_position(5.0, 2.0, 3.0);
+        deliver(&mut world, here);
+        let number = side(&mut world).group_entity_number().expect("an entity");
+        let new = Slot {
+            interest: INTEREST,
+            new: true,
+        };
+        let known = Slot {
+            interest: INTEREST,
+            new: false,
+        };
+        side(&mut world)
+            .entity_group(number, new)
+            .expect("the card");
+        deliver(&mut world, there);
+        let change = side(&mut world)
+            .entity_group(number, known)
+            .expect("the move");
+        let MemberState::GroupData(state) = &change.members[0].state else {
+            panic!("group data");
+        };
+        let mut only = GroupDataState::default();
+        only.places[0].position_absolute = there;
+        assert_eq!(**state, only);
+        assert!(side(&mut world).entity_group(number, known).is_none());
+        let card = side(&mut world)
+            .entity_group(number, new)
+            .expect("a new slot");
+        let MemberState::GroupData(state) = &card.members[0].state else {
+            panic!("group data");
+        };
+        assert_eq!(state.places[0].position_absolute, there);
+        assert!(state.group_id.is_some(), "a new slot gets the whole state");
     }
 
     /// A raid entity view of a raid of `members` with one other group of `character`.

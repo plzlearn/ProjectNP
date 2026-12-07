@@ -32,6 +32,11 @@ impl SimWorld {
                 call_type,
                 "GM call refused: no game master rank"
             );
+            // Undying (T270): the permission ask changes nothing and a GM client sends it at
+            // its start, also while its rank is not read yet: no flag.
+            if matches!(call, GmClientMsg::RequestGmPermissions { .. }) {
+                return;
+            }
             self.note_suspect(
                 entity,
                 Suspect::GmCall,
@@ -218,6 +223,18 @@ mod tests {
             ]
         );
         assert_eq!(rows[1].detail["seen"]["call_type"], call.type_index());
+    }
+
+    /// Undying (T270): a player's permission ask is no flag.
+    #[test]
+    fn a_players_permission_ask_is_no_flag() {
+        let mut world = world();
+        world.gm_call(
+            &connection(PLAYER),
+            GmClientMsg::RequestGmPermissions { header: HEADER },
+            NOW,
+        );
+        assert!(world.take_audit_rows(NOW).is_empty());
     }
 
     #[test]

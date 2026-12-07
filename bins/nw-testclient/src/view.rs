@@ -253,6 +253,10 @@ impl OwnView {
 pub struct SyncView {
     own: OwnView,
     slots: EntitySlots,
+    /// Undying (T359): 4299 messages for this bot's deaths.
+    deaths: u64,
+    /// Undying (T359): the bot's own newest vitals said it is dead ([`CombatView::own_dead`]).
+    own_dead: bool,
 }
 
 /// One message as a [`SyncView`] read it.
@@ -264,6 +268,10 @@ pub struct SyncRead {
     pub blocks: Vec<(u64, bool)>,
     /// The own player's states it carried, in order ([`crate::crossing_state`]).
     pub own_states: Vec<MemberState>,
+    /// Undying (T353): the message is a bundle, with the own place or not.
+    pub bundle: bool,
+    /// Undying: the other entities with an update in the bundle.
+    pub present: Vec<u64>,
 }
 
 impl SyncView {
@@ -277,9 +285,26 @@ impl SyncView {
         let own_position = self.own.apply(&read);
         let mut blocks = Vec::new();
         let mut own_states = Vec::new();
+        let mut present = Vec::new();
+        let is_bundle = matches!(read, Read::Bundle(_));
+        // Undying (T359): its own deaths, as the hunt bot counts them.
+        if let Read::Combat {
+            event: CombatEvent::Died { player },
+            ..
+        } = &read
+            && player.is_some_and(|number| self.own.is_own(number))
+        {
+            self.deaths += 1;
+        }
         if let Read::Bundle(bundle) = &mut read {
             for gone in self.slots.resolve(bundle) {
                 release_raw_id(self.own.holder, gone);
+            }
+            // Undying (T359): a saved dead player logs in at no health and gets no 4299.
+            for update in bundle.updates.iter().filter(|update| update.is_local_player()) {
+                if let Some(dead) = vitals_dead(update) {
+                    self.own_dead = dead;
+                }
             }
             own_states.extend(
                 bundle
@@ -292,6 +317,7 @@ impl SyncView {
                 let Some(entity) = update.entity.filter(|entity| !self.own.is_own(*entity)) else {
                     continue;
                 };
+                present.push(entity);
                 blocks.extend(
                     update
                         .members
@@ -309,6 +335,8 @@ impl SyncView {
             own_position,
             blocks,
             own_states,
+            bundle: is_bundle,
+            present,
         })
     }
 
@@ -320,6 +348,16 @@ impl SyncView {
     /// The own number when the first time sync request is due ([`OwnView::time_sync_due`]).
     pub fn time_sync_due(&mut self) -> Option<u64> {
         self.own.time_sync_due()
+    }
+
+    /// Undying (T359): 4299 messages for this bot's deaths.
+    pub const fn deaths(&self) -> u64 {
+        self.deaths
+    }
+
+    /// Undying (T359): whether the bot's own newest vitals say it is dead.
+    pub const fn own_dead(&self) -> bool {
+        self.own_dead
     }
 }
 
@@ -382,7 +420,26 @@ pub struct CombatView {
     /// The bot's own fishing steps seen, by sequence (each listing repeats the steps the client
     /// has not acknowledged yet).
     fishing: Vec<StateTransition>,
+    /// Undying (T390): the slayer starts seen since the last [`CombatView::take_slayer_seen`]:
+    /// the player (`None`: the bot itself) and the start.
+    slayer_seen: Vec<(Option<u64>, crate::combat_ledger::SlayerStart)>,
+    /// Undying (T390): the 3601s of the bot's own hits taken since the last
+    /// [`CombatView::take_taken_seen`]: the attacker and the damage.
+    taken_seen: Vec<(Option<u64>, f32)>,
+    /// Undying (T390): the newest FullBody entry of each mob in view
+    /// ([`crate::combat_ledger::mob_entry`]).
+    mob_entries: BTreeMap<u64, (u16, u64, u64)>,
+    /// Undying (T390): the new mob entries since the last [`CombatView::take_mob_entries_seen`]:
+    /// the mob, its entry and where it is.
+    mob_entries_seen: Vec<MobEntrySeen>,
+    /// Undying (T390): the cards seen since the last [`CombatView::take_cards_seen`]: the
+    /// entity (when the card names one) and its slice asset.
+    cards_seen: Vec<(Option<u64>, [u8; ASSET_ID_LEN])>,
 }
+
+/// Undying (T390): a new FullBody entry of a mob in view: the mob, its entry (state number,
+/// fragment, action) and where the mob is.
+pub type MobEntrySeen = (u64, (u16, u64, u64), Option<WorldPosition>);
 
 /// Adds the steps of a fishing listing `listed` that `seen` does not hold yet (a later
 /// sequence than its last).
@@ -417,6 +474,11 @@ impl CombatView {
                         self.own_dead = dead;
                     }
                     for member in &update.members {
+                        if let MemberState::Alc(alc) = &member.state {
+                            for start in crate::combat_ledger::slayer_starts(alc) {
+                                self.slayer_seen.push((None, start));
+                            }
+                        }
                         if let (BAG_COMPONENT, MemberState::Container(container)) =
                             (member.component, &member.state)
                             && let Some(items) = &container.items
@@ -463,6 +525,9 @@ impl CombatView {
                     .iter()
                     .filter(|update| !update.is_local_player())
                 {
+                    if let Some(asset) = update.card.and_then(|card| card.asset) {
+                        self.cards_seen.push((update.entity, asset.id));
+                    }
                     if let Some((asset, gde_ref)) =
                         update.card.and_then(|card| card.asset.zip(card.gde_ref))
                     {
@@ -482,6 +547,15 @@ impl CombatView {
                     let Some(entity) = update.entity else {
                         continue;
                     };
+                    if !self.mobs.contains_key(&entity) && !is_mob_card(update) {
+                        for member in &update.members {
+                            if let MemberState::Alc(alc) = &member.state {
+                                for start in crate::combat_ledger::slayer_starts(alc) {
+                                    self.slayer_seen.push((Some(entity), start));
+                                }
+                            }
+                        }
+                    }
                     match vitals_invulnerability(update) {
                         Some(0) => {
                             self.invulnerable.remove(&entity);
@@ -497,6 +571,21 @@ impl CombatView {
                         self.mob_cards += 1;
                         if let Some(vitals) = creature_vitals_id(update) {
                             self.mob_vitals.insert(entity, vitals);
+                        }
+                    }
+                    // Undying (T390): each new FullBody entry of a mob, for the combat ledger.
+                    if let Some(place) = self.mobs.get(&entity).copied() {
+                        for member in &update.members {
+                            if let MemberState::Alc(alc) = &member.state
+                                && let Some(entry) = crate::combat_ledger::mob_entry(alc)
+                                && self.mob_entries.insert(entity, entry) != Some(entry)
+                            {
+                                self.mob_entries_seen.push((
+                                    entity,
+                                    entry,
+                                    update.position.or(place),
+                                ));
+                            }
                         }
                     }
                     if died(update) {
@@ -532,6 +621,7 @@ impl CombatView {
                     let (hits, taken) = self.hits_from.entry(attacker).or_default();
                     *hits += 1;
                     *taken += damage;
+                    self.taken_seen.push((Some(attacker), damage));
                 }
                 let (counter, number) = match event {
                     CombatEvent::Dealt { attacker } => (&mut self.hits_dealt, attacker),
@@ -557,6 +647,27 @@ impl CombatView {
             Read::Skipped | Read::Other { .. } => {}
         }
         Ok(own_position)
+    }
+
+    /// Undying (T390): the slayer starts seen since the last call, oldest first.
+    pub fn take_slayer_seen(&mut self) -> Vec<(Option<u64>, crate::combat_ledger::SlayerStart)> {
+        std::mem::take(&mut self.slayer_seen)
+    }
+
+    /// Undying (T390): the cards seen since the last call, oldest first: the entity and its
+    /// slice asset.
+    pub fn take_cards_seen(&mut self) -> Vec<(Option<u64>, [u8; ASSET_ID_LEN])> {
+        std::mem::take(&mut self.cards_seen)
+    }
+
+    /// Undying (T390): the new FullBody entries of mobs since the last call, oldest first.
+    pub fn take_mob_entries_seen(&mut self) -> Vec<MobEntrySeen> {
+        std::mem::take(&mut self.mob_entries_seen)
+    }
+
+    /// Undying (T390): the bot's own hits taken since the last call, oldest first.
+    pub fn take_taken_seen(&mut self) -> Vec<(Option<u64>, f32)> {
+        std::mem::take(&mut self.taken_seen)
     }
 
     /// The bot's own fishing steps seen, oldest first.
@@ -607,6 +718,11 @@ impl CombatView {
     /// The bundles read so far.
     pub const fn bundles(&self) -> u64 {
         self.bundles
+    }
+
+    /// Undying (T353): the own entity number, once the entry message named it.
+    pub const fn own_number(&self) -> Option<u64> {
+        self.own.own_number()
     }
 
     /// The mob cards read so far.
@@ -822,6 +938,9 @@ pub struct WorldView {
     raid: Option<u64>,
     /// The invites to the own player's group, from the last full list of the own groups state.
     inbound_invites: Vec<[u8; RAW_ID_LEN]>,
+    /// The own company id from the own company state (all zero for none); `None` before a
+    /// state named it.
+    company: Option<[u8; RAW_ID_LEN]>,
     /// The own queue and game modes, from the own game mode participant state.
     matchmaking: Matchmaking,
     /// The state of each game mode entity seen, by entity number.
@@ -1113,6 +1232,7 @@ impl WorldView {
                     if entity.is_some() && entity == own {
                         self.read_own_tasks(update);
                         self.read_own_groups(update);
+                        self.read_own_company(update);
                         self.read_own_matchmaking(update);
                         self.read_own_invite(update);
                         self.read_own_faction(update);
@@ -1340,6 +1460,22 @@ impl WorldView {
     /// The own queue and game modes.
     pub const fn matchmaking(&self) -> &Matchmaking {
         &self.matchmaking
+    }
+
+    /// Keeps the own company id from the own company state in `update`, when it names one.
+    fn read_own_company(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            if let MemberState::Guilds(state) = &member.state
+                && let Some(company) = state.guild_id
+            {
+                self.company = Some(company);
+            }
+        }
+    }
+
+    /// The own company id (all zero for none), once the own company state named one.
+    pub const fn own_company(&self) -> Option<[u8; RAW_ID_LEN]> {
+        self.company
     }
 
     /// The own group, once the own groups state names one.
@@ -1786,6 +1922,20 @@ mod tests {
         assert_eq!(view.mobs().count(), 0, "a bag is no mob");
     }
 
+    /// Undying (T390): each card is seen once, with its entity and asset (the combat ledger's
+    /// `card` lines: a mob shot's projectile entity among them).
+    #[test]
+    fn a_card_is_seen_once_with_its_entity_and_asset() {
+        let mut view = combat_view();
+        view.read(&mob_bundle(0, Vec::new(), vec![mob_at(MOB, 2.0, true)]))
+            .expect("read");
+        assert_eq!(
+            view.take_cards_seen(),
+            vec![(Some(MOB), self_named_asset(MOB).id)]
+        );
+        assert!(view.take_cards_seen().is_empty(), "taken");
+    }
+
     #[test]
     fn a_creature_card_with_its_vitals_is_a_mob() {
         let mut view = combat_view();
@@ -1833,6 +1983,24 @@ mod tests {
         view.read(&own_vitals(2, MAX_HEALTH)).expect("read");
         assert!(!view.own_dead(), "respawned at full health");
         assert_eq!(view.deaths(), 0, "no 4299");
+        // Undying (T359): the swarm's view reads the same.
+        let mut sync = SyncView::default();
+        for message in login() {
+            sync.read(&message).expect("read");
+        }
+        assert!(!sync.own_dead(), "no vitals yet");
+        sync.read(&own_vitals(0, 0)).expect("read");
+        assert!(sync.own_dead(), "logged in at no health");
+        sync.read(&mob_bundle(1, Vec::new(), Vec::new()))
+            .expect("read");
+        assert!(sync.own_dead(), "a bundle without own vitals keeps it");
+        sync.read(&own_vitals(2, MAX_HEALTH)).expect("read");
+        assert!(!sync.own_dead(), "respawned at full health");
+        for death in [DeathRecapMsg::of(OWN), DeathRecapMsg::of(OTHER)] {
+            sync.read(&received(LOGIN_CHANNEL, &ServerMessage::DeathRecap(death)))
+                .expect("read");
+        }
+        assert_eq!(sync.deaths(), 1, "only its own 4299");
     }
 
     #[test]
@@ -2050,6 +2218,32 @@ mod tests {
         );
     }
 
+    /// Undying (T390): the combat ledger lines of a view (a hunt bot's or a play bot's, a duel
+    /// too) name the 3601 it took and the 2071 it got, each once.
+    #[test]
+    fn a_view_gives_its_ledger_lines_of_hits_taken_and_dealt_once() {
+        let mut view = combat_view();
+        for message in [
+            ServerMessage::DamageDealt(DamageDealtMsg::hit(OWN, MOB, HIT, false)),
+            ServerMessage::OnDamage(melee_sample(OWN, MOB, HIT)),
+        ] {
+            view.read(&received(LOGIN_CHANNEL, &message)).expect("read");
+        }
+        let mut dealt_noted = 0;
+        assert_eq!(
+            crate::combat_ledger::view_lines(&mut view, &mut dealt_noted),
+            vec![format!("taken\t{MOB}\t{HIT}"), "dealt".to_owned()]
+        );
+        assert!(
+            crate::combat_ledger::view_lines(&mut view, &mut dealt_noted).is_empty(),
+            "each once"
+        );
+        assert_eq!(
+            crate::combat_ledger::record_lines(7, true, false),
+            vec!["press\t7".to_owned()]
+        );
+    }
+
     #[test]
     fn the_own_tasks_name_the_instances_that_list_them() {
         // Live 2026-11-21: missions of one template share their task ids, and a task is listed
@@ -2093,6 +2287,36 @@ mod tests {
             "in list order, each once"
         );
         assert!(view.instances_listing(&[UNKNOWN]).is_empty());
+    }
+
+    #[test]
+    fn the_own_company_state_names_the_company() {
+        use nw_messages::social::states::GuildsState;
+        const COMPANY: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        let update = |state: GuildsState| SlotUpdate {
+            interest: LOCAL_PLAYER_INTEREST,
+            entity: Some(OWN),
+            card: None,
+            position: None,
+            members: vec![BundleMember {
+                component: 0,
+                state: MemberState::Guilds(Box::new(state)),
+            }],
+        };
+        let mut view = WorldView::default();
+        assert_eq!(view.own_company(), None);
+        view.read_own_company(&update(GuildsState::new_character()));
+        assert_eq!(view.own_company(), None, "a state without the id names none");
+        view.read_own_company(&update(GuildsState {
+            guild_id: Some([0; RAW_ID_LEN]),
+            ..GuildsState::default()
+        }));
+        assert_eq!(view.own_company(), Some([0; RAW_ID_LEN]), "in no company");
+        view.read_own_company(&update(GuildsState {
+            guild_id: Some(COMPANY),
+            ..GuildsState::default()
+        }));
+        assert_eq!(view.own_company(), Some(COMPANY));
     }
 
     #[test]

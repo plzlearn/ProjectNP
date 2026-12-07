@@ -773,6 +773,7 @@ impl SimWorld {
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
+            layer: nw_bus::FIRST_LAYER,
         };
         self.admit(&admit, *now_ms, *now_ms)
             .map_err(|error| format!("the character was not admitted: {error}"))?;
@@ -6962,6 +6963,8 @@ mod tests {
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),
                     weapon_animation_database: None,
+                    reactions: Vec::new(),
+                    blocked_reactions: Vec::new(),
                 },
             ])
             .expect("creatures");

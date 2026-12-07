@@ -315,7 +315,7 @@ pub(super) struct Wedge {
 
 /// Whether the capsule `a_body` standing at `a` and the capsule `b_body` standing at `b` overlap
 /// in height, within [`STEP_SLACK_M`].
-fn heights_overlap(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -> bool {
+pub(super) fn heights_overlap(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -> bool {
     b.z < a.z + a_body.height_m + STEP_SLACK_M && a.z < b.z + b_body.height_m + STEP_SLACK_M
 }
 

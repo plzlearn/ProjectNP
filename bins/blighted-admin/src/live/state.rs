@@ -647,6 +647,7 @@ mod tests {
             max_players: 1000,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            layer: 1,
         }
     }
 
@@ -928,6 +929,7 @@ mod tests {
                 rows: 1,
                 sims: vec![slot("sim-a"), slot("sim-b")],
                 owners: vec![Some(0), Some(1)],
+                layer: 1,
             },
             NOW,
         );
@@ -957,6 +959,7 @@ mod tests {
             rows: 1,
             sims: Vec::new(),
             owners: vec![None, None],
+            layer: 1,
         };
         state.table(table.clone(), NOW);
         state.table(table, NOW);

@@ -362,6 +362,11 @@ impl Default for PlayerFishing {
 }
 
 impl PlayerFishing {
+    /// Undying: a sim border carries the newest record read: the taker reads none twice.
+    pub(super) const fn continue_from(&mut self, input_counter: Option<u16>) {
+        self.last_counter = input_counter;
+    }
+
     /// The fishing of a player whose client expects step `next_sequence` next (a handoff's;
     /// 0 for a join).
     pub(super) fn continuing(next_sequence: u16, bait: Option<String>) -> Self {
@@ -378,6 +383,11 @@ impl PlayerFishing {
     /// The sequence of the next step.
     pub(super) const fn next_sequence(&self) -> u16 {
         self.steps.next
+    }
+
+    /// Undying: a cast, a bite or a fight runs: a crossing waits for its end.
+    pub(super) const fn crossing_busy(&self) -> bool {
+        !matches!(self.phase, Phase::Unequipped | Phase::Equipped)
     }
 
     /// Whether the pole is out or coming out: the attack key fishes.

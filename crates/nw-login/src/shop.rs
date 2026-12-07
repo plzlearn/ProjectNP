@@ -14,6 +14,10 @@
 //! slot, and a sync is accepted. The shapes, the `ETag` and the `304` follow the retail replies
 //! (`Loadouts` capture: 368 offers, 69 of them mounts).
 //!
+//! While `[shop] all_cosmetics_free` is on, the entitlement list also holds every cosmetic of
+//! the store table ([`nw_protocol::cosmetics`], T075) after the account's own entries, in pages
+//! of 100 that the client walks with its `lastUpdateDate` cursor (Observed, retail).
+//!
 //! The persona of a path is the player's account id (`PersonaId` of the login). Inferred: the
 //! client sends no proof of its account to these routes that this server checks, so the
 //! entitlement list of an account answers whoever names its id; it holds only store mounts.
@@ -22,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -31,9 +35,10 @@ use axum::routing::{get, post};
 use data_encoding::BASE64;
 use nw_common::time::iso8601_millis;
 use nw_db::{AccountConsumable, AccountEntitlement, Wallet};
+use nw_protocol::cosmetics::DYE_PACK_BALANCE;
 use nw_protocol::store_api::{
-    STORE_CURRENCY, STORE_CURRENCY_NAME, StoreEntitlement, StoreMount, StoreTable, StoreToken,
-    TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
+    GEAR_SET_LOADOUT, STORE_CURRENCY, STORE_CURRENCY_NAME, StoreEntitlement, StoreMount,
+    StoreOffer, StoreTable, StoreToken, TRANSMOG_TOKEN, TRANSMOG_TOKENS_HELD,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -125,7 +130,7 @@ struct Catalog<'a> {
 struct Offer {
     is_refundable: bool,
     acquisition_count: u32,
-    entitlements: [OfferEntitlement; 1],
+    entitlements: Vec<OfferEntitlement>,
     items: [(); 0],
     end_date: Option<&'static str>,
     start_date: &'static str,
@@ -134,7 +139,7 @@ struct Offer {
     offer_type: &'static str,
     product_start_date: &'static str,
     product_end_date: Option<&'static str>,
-    metadata: Option<&'static str>,
+    metadata: Option<String>,
     name: String,
     #[serde(rename = "type")]
     kind: &'static str,
@@ -268,7 +273,7 @@ enum HeldAmount {
     /// A durable entitlement.
     #[serde(rename_all = "camelCase")]
     Instances {
-        instance_ids: [Instance; 1],
+        instance_ids: Vec<Instance>,
         total_amount: u32,
     },
     /// A balance. Everything of this server is free (nothing is bought with money).
@@ -299,7 +304,7 @@ impl HeldEntitlement {
             kind: DURABLE,
             alias: entitlement.entitlement.clone(),
             amount: HeldAmount::Instances {
-                instance_ids: [Instance {
+                instance_ids: vec![Instance {
                     id: instance.to_string(),
                     metadata: serde_json::Map::new(),
                 }],
@@ -323,6 +328,29 @@ impl HeldEntitlement {
                 STORE_START.to_owned()
             },
         )
+    }
+
+    /// The gear set entry of an account that bought `count` (retail: `Durable`, one instance
+    /// per purchase, `unlock_store_content` list), its instances derived from `account`.
+    fn gear_sets(name: &str, count: i64, account: Uuid, updated: String) -> Self {
+        let count = u32::try_from(count).unwrap_or_default();
+        Self {
+            name: name.to_owned(),
+            id: GEAR_SET_LOADOUT.to_owned(),
+            kind: DURABLE,
+            alias: GEAR_SET_LOADOUT.to_owned(),
+            amount: HeldAmount::Instances {
+                instance_ids: (1..=count)
+                    .map(|n| Instance {
+                        id: Uuid::from_u128(!account.as_u128() ^ u128::from(n)).to_string(),
+                        metadata: serde_json::Map::new(),
+                    })
+                    .collect(),
+                total_amount: count,
+            },
+            last_updated_date: updated,
+            external_items: [],
+        }
     }
 
     /// The transmog token entry.
@@ -488,13 +516,113 @@ impl<'a> OfferShape<'a> {
     }
 }
 
+/// The earn store offer `sold` at `price`, got `count` times (retail shape: its `type`
+/// metadata, an entitlement per grant; the gear set is `Durable`).
+fn earn_offer(sold: &StoreOffer, price: Price, count: u32) -> Offer {
+    let entitlements = sold
+        .grants
+        .iter()
+        .map(|grant| OfferEntitlement {
+            metadata: None,
+            duration: None,
+            name: grant.unlock.name.clone(),
+            id: grant.unlock.entitlement.clone(),
+            kind: if grant.consumable && grant.unlock.entitlement != GEAR_SET_LOADOUT {
+                CONSUMABLE
+            } else {
+                DURABLE
+            },
+            description: None,
+            alias: grant.unlock.entitlement.clone(),
+            amount: grant.amount,
+            external_items: [],
+        })
+        .collect();
+    let metadata = serde_json::json!({ "type": sold.kind }).to_string();
+    Offer {
+        entitlements,
+        metadata: Some(metadata),
+        name: sold.name.clone(),
+        description: sold.name.clone(),
+        alias: sold.product.clone(),
+        product_id: sold.offer.clone(),
+        offer_id: sold.offer.clone(),
+        max_acquisition_count: sold.max_acquisitions,
+        ..priced(price, count, STORE_START)
+    }
+}
+
+/// An offer got `count` times at `price`, from `start`, with nothing else filled in.
+fn priced(price: Price, count: u32, start: &'static str) -> Offer {
+    Offer {
+        is_refundable: false,
+        acquisition_count: count,
+        entitlements: Vec::new(),
+        items: [],
+        end_date: None,
+        start_date: start,
+        in_game_currency_prices: [InGamePrice {
+            sales_price_with_discount: price.cost,
+            discount_percentage: price.discount(),
+            original_price: price.listed,
+            currency_entitlement_alias: STORE_CURRENCY,
+            currency_entitlement_id: STORE_CURRENCY,
+            currency_entitlement_name: STORE_CURRENCY_NAME,
+        }],
+        virtual_currency_prices: [VirtualPrice {
+            currency_name: STORE_CURRENCY_NAME,
+            kind: CURRENCY_KIND,
+            sales_price_with_discount: price.cost,
+            discount_percentage: price.discount(),
+            original_price: price.listed,
+            currency_id: STORE_CURRENCY,
+            currency_alias: STORE_CURRENCY,
+        }],
+        offer_type: OFFER_TYPE,
+        product_start_date: start,
+        product_end_date: None,
+        metadata: None,
+        name: String::new(),
+        kind: PRODUCT_TYPE,
+        description: String::new(),
+        alias: String::new(),
+        product_id: String::new(),
+        offer_id: String::new(),
+        max_acquisition_count: ONE,
+        required_items: None,
+        external_offer_id: None,
+        price: None,
+    }
+}
+
+/// How often the account got `sold`: once when it holds every durable, else the purchases of
+/// its first consumable.
+fn acquisitions(sold: &StoreOffer, held: &[AccountEntitlement], consumables: &[AccountConsumable]) -> u32 {
+    if sold.is_durable() {
+        let all = sold.grants.iter().all(|grant| {
+            held.iter()
+                .any(|got| got.entitlement == grant.unlock.entitlement)
+        });
+        return u32::from(all);
+    }
+    sold.grants
+        .iter()
+        .find(|grant| grant.consumable)
+        .and_then(|grant| {
+            consumables
+                .iter()
+                .find(|got| got.entitlement == grant.unlock.entitlement)
+        })
+        .map_or(0, |got| u32::try_from(got.purchases).unwrap_or(u32::MAX))
+}
+
 /// The offer of `shape` at `price`, got `count` times.
 fn offer(shape: &OfferShape<'_>, price: Price, count: u32) -> Offer {
     let entitlement = shape.entitlement;
     Offer {
         is_refundable: false,
         acquisition_count: count,
-        entitlements: [OfferEntitlement {
+        entitlements: vec![OfferEntitlement {
             metadata: None,
             duration: None,
             name: entitlement.name.clone(),
@@ -528,7 +656,7 @@ fn offer(shape: &OfferShape<'_>, price: Price, count: u32) -> Offer {
         offer_type: OFFER_TYPE,
         product_start_date: shape.start,
         product_end_date: None,
-        metadata: shape.metadata,
+        metadata: shape.metadata.map(str::to_owned),
         name: shape.name.to_owned(),
         kind: PRODUCT_TYPE,
         description: shape.description.clone(),
@@ -663,6 +791,30 @@ async fn catalog<E: EntitlementStore>(
     tokio::time::sleep(CATALOG_REPLY_DELAY).await;
     let held = held_by(&shop, &path.persona).await?;
     let consumables = consumables_of(&shop, &path.persona).await?;
+    // Undying earn store: every offer of the table, at its flat price.
+    if !shop.table.offers.is_empty() {
+        let sold: &[StoreOffer] = if shop.settings.enabled {
+            &shop.table.offers
+        } else {
+            &[]
+        };
+        let offers: Vec<Offer> = sold
+            .iter()
+            .map(|sold| {
+                let price = Price {
+                    cost: shop.settings.offer_price(sold),
+                    listed: shop.settings.offer_list_price(sold),
+                };
+                earn_offer(sold, price, acquisitions(sold, &held, &consumables))
+            })
+            .collect();
+        return Ok(tagged_reply(&headers, |etag| Catalog {
+            currency_code: CURRENCY_CODE,
+            offers: &offers,
+            country_code: COUNTRY_CODE,
+            etag,
+        }));
+    }
     let (mounts, tokens) = if shop.settings.enabled {
         (shop.table.mounts.as_slice(), shop.table.tokens.as_slice())
     } else {
@@ -723,9 +875,83 @@ struct StorePath {
     alias: String,
 }
 
+/// The query of an entitlement page: the client's cursor, the `lastUpdatedDate` of the last
+/// entry of its previous page (Observed, `unlock_store_content`: 8 calls, each after the first
+/// naming the last date of the page before, which the next page started with).
+#[derive(Deserialize)]
+struct EntitlementsQuery {
+    #[serde(rename = "lastUpdateDate")]
+    last_update_date: Option<String>,
+}
+
+/// Entries of one entitlement page (Observed: 100 on every retail page but the last).
+const ENTITLEMENT_PAGE: usize = 100;
+/// Milliseconds between the dates of two granted cosmetics: each has its own, so the client's
+/// date cursor walks them.
+const COSMETIC_DATE_STEP_MS: i64 = 1_000;
+/// Unix ms of [`STORE_START`].
+const STORE_START_MS: i64 = 1_696_339_800_000;
+
+/// The entries of the cosmetics every account owns (`[shop] all_cosmetics_free`, T075), dated one
+/// [`COSMETIC_DATE_STEP_MS`] apart after `after_ms` (the latest date of the account's own
+/// entries, so the cosmetics come last and in date order, as retail's pages did). A dye pack is a
+/// balance; the rest one instance each, derived from `account`.
+fn cosmetic_entries(table: &StoreTable, account: Uuid, after_ms: i64) -> Vec<HeldEntitlement> {
+    table
+        .cosmetics
+        .iter()
+        .zip(1_i64..)
+        .map(|(cosmetic, step)| {
+            let updated = iso_time(after_ms.saturating_add(step * COSMETIC_DATE_STEP_MS));
+            if cosmetic.kind.is_balance() {
+                return HeldEntitlement::balance(
+                    &cosmetic.entitlement,
+                    &cosmetic.name,
+                    CONSUMABLE,
+                    DYE_PACK_BALANCE,
+                    updated,
+                );
+            }
+            let entitlement = StoreEntitlement {
+                entitlement: cosmetic.entitlement.clone(),
+                name: cosmetic.name.clone(),
+            };
+            let instance = Uuid::from_u128(account.as_u128() ^ u128::from(step.unsigned_abs()));
+            HeldEntitlement::of(&entitlement, instance, updated)
+        })
+        .collect()
+}
+
+/// One page of `own` (the account's own entries, all on the first page) and `cosmetics` (in
+/// date order) for the cursor `after` (none: the first page): the cosmetics dated `after` or
+/// later, as retail's next page began with its cursor's entry. Returns the page and whether more
+/// follow.
+fn entitlement_page(
+    own: Vec<HeldEntitlement>,
+    cosmetics: Vec<HeldEntitlement>,
+    after: Option<&str>,
+) -> (Vec<HeldEntitlement>, bool) {
+    let (mut page, rest): (Vec<HeldEntitlement>, Vec<HeldEntitlement>) = match after {
+        None => (own, cosmetics),
+        Some(after) => (
+            Vec::new(),
+            cosmetics
+                .into_iter()
+                .filter(|entry| entry.last_updated_date.as_str() >= after)
+                .collect(),
+        ),
+    };
+    // The first page holds at least one cosmetic, so its last date is a cosmetic's.
+    let room = ENTITLEMENT_PAGE.saturating_sub(page.len()).max(1);
+    let more = rest.len() > room;
+    page.extend(rest.into_iter().take(room));
+    (page, more)
+}
+
 async fn entitlements<E: EntitlementStore>(
     State(shop): State<ShopState<E>>,
     Path(path): Path<PlayerPath>,
+    Query(query): Query<EntitlementsQuery>,
 ) -> Result<Response, ApiError> {
     let held = held_by(&shop, &path.persona).await?;
     let wallet = wallet_of(&shop, &path.persona).await?;
@@ -737,20 +963,22 @@ async fn entitlements<E: EntitlementStore>(
         .iter()
         .map(|entitlement| HeldEntitlement::of(entitlement, account, STORE_START.to_owned()));
     let bought = held.iter().map(|got| {
-        let name = shop.table.mount_of(&got.entitlement).map_or_else(
-            || StoreEntitlement {
-                entitlement: got.entitlement.clone(),
-                name: got.entitlement.clone(),
-            },
-            |mount| mount.unlock.clone(),
-        );
+        let name = StoreEntitlement {
+            entitlement: got.entitlement.clone(),
+            name: shop.table.name_of(&got.entitlement).to_owned(),
+        };
         HeldEntitlement::of(&name, got.instance, iso_time(got.granted_at_ms))
     });
     let tokens = consumables.iter().map(|got| {
-        let name = shop
-            .table
-            .token_of(&got.entitlement)
-            .map_or(got.entitlement.as_str(), |token| token.token.name.as_str());
+        let name = shop.table.name_of(&got.entitlement);
+        if got.entitlement == GEAR_SET_LOADOUT {
+            return HeldEntitlement::gear_sets(
+                name,
+                got.amount,
+                account,
+                iso_time(got.updated_at_ms),
+            );
+        }
         HeldEntitlement::balance(
             &got.entitlement,
             name,
@@ -759,19 +987,41 @@ async fn entitlements<E: EntitlementStore>(
             iso_time(got.updated_at_ms),
         )
     });
+    // Bought transmog tokens are the account's count.
+    let tokens_bought = consumables
+        .iter()
+        .any(|got| got.entitlement == TRANSMOG_TOKEN);
+    let own: Vec<HeldEntitlement> = everyone
+        .chain([HeldEntitlement::wallet(wallet)])
+        .chain((!tokens_bought).then(HeldEntitlement::transmog_tokens))
+        .chain(bought)
+        .chain(tokens)
+        .collect();
+    // Undying earn store: the cosmetics nobody buys are every account's.
+    let cosmetics = if shop.settings.all_cosmetics_free || !shop.table.locked.is_empty() {
+        let latest = held
+            .iter()
+            .map(|got| got.granted_at_ms)
+            .chain(consumables.iter().map(|got| got.updated_at_ms))
+            .chain([wallet.updated_at_ms, STORE_START_MS])
+            .max()
+            .unwrap_or(STORE_START_MS);
+        cosmetic_entries(&shop.table, account, latest)
+    } else {
+        Vec::new()
+    };
+    let (page, more) = entitlement_page(own, cosmetics, query.last_update_date.as_deref());
+    // Retail named a token on every page but the last; the client's next call named the date.
+    let token = more
+        .then(|| page.last())
+        .flatten()
+        .map(|last| BASE64.encode(last.last_updated_date.as_bytes()));
     Ok((
         [(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE))],
         axum::Json(Entitlements {
-            has_more_results: false,
-            entitlements: everyone
-                .chain([
-                    HeldEntitlement::wallet(wallet),
-                    HeldEntitlement::transmog_tokens(),
-                ])
-                .chain(bought)
-                .chain(tokens)
-                .collect(),
-            pagination_token: None,
+            has_more_results: more,
+            entitlements: page,
+            pagination_token: token,
         }),
     )
         .into_response())
@@ -884,10 +1134,99 @@ mod tests {
                     entitlement: XPACK.to_owned(),
                     name: "Rise of the Angry Earth".to_owned(),
                 }],
+                cosmetics: Vec::new(),
+                locked: Vec::new(),
+                offers: Vec::new(),
+                unlisted: Vec::new(),
             }),
             settings: Arc::new(settings),
             entitlements,
         }
+    }
+
+    /// The test shop with `count` granted cosmetics: emotes, and a dye pack last.
+    fn shop_with_cosmetics(count: usize, settings: ShopConfig) -> ShopState<MemoryEntitlements> {
+        use nw_protocol::cosmetics::{Cosmetic, CosmeticKind};
+        let mut shop = shop_with(settings);
+        let mut table = (*shop.table).clone();
+        table.cosmetics = (0..count)
+            .map(|index| Cosmetic {
+                entitlement: format!("Ent_Emote_{index}"),
+                name: format!("Emote {index}"),
+                kind: if index + 1 == count {
+                    CosmeticKind::ItemDye
+                } else {
+                    CosmeticKind::Emote
+                },
+                rewards: vec![format!("Emote_{index}")],
+            })
+            .collect();
+        shop.table = Arc::new(table);
+        shop
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cosmetics_of_everyone_come_in_pages_the_date_cursor_walks() {
+        const COSMETICS: usize = 250;
+        let base = format!("{}/entitlements", player(&ACCOUNT.to_string()));
+        let mut ids = std::collections::BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let path = cursor.as_ref().map_or_else(
+                || base.clone(),
+                |date| format!("{base}?lastUpdateDate={}", date.replace(':', "%3A")),
+            );
+            let (status, _, body) = send_to(
+                shop_with_cosmetics(COSMETICS, ShopConfig::default()),
+                "GET",
+                &path,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let page: Value = serde_json::from_slice(&body).expect("json");
+            let entries = page["entitlements"].as_array().expect("entries");
+            assert!(entries.len() <= ENTITLEMENT_PAGE);
+            pages += 1;
+            for entry in entries {
+                ids.insert(entry["id"].as_str().expect("id").to_owned());
+            }
+            let more = page["hasMoreResults"].as_bool().expect("more");
+            assert_eq!(page["paginationToken"].is_null(), !more);
+            if !more {
+                let dye = entries.last().expect("the dye pack");
+                assert_eq!(dye["type"], CONSUMABLE);
+                assert_eq!(dye["amount"]["totalAmount"], DYE_PACK_BALANCE);
+                break;
+            }
+            let last = entries.last().expect("last")["lastUpdatedDate"]
+                .as_str()
+                .expect("date")
+                .to_owned();
+            assert_ne!(cursor.as_ref(), Some(&last), "the cursor moves");
+            cursor = Some(last);
+            assert!(pages < 10, "the pages end");
+        }
+        // The account's own 5 entries and every cosmetic, once each.
+        assert_eq!(ids.len(), 5 + COSMETICS);
+        assert_eq!(pages, 3);
+        let (_, _, body) = send_to(
+            shop_with_cosmetics(
+                COSMETICS,
+                ShopConfig {
+                    all_cosmetics_free: false,
+                    ..ShopConfig::default()
+                },
+            ),
+            "GET",
+            &base,
+            None,
+        )
+        .await;
+        let page: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(page["entitlements"].as_array().map(Vec::len), Some(5));
+        assert_eq!(page["hasMoreResults"], false, "off, no cosmetic is listed");
     }
 
     async fn send(method: &str, path: &str, etag: Option<&str>) -> (StatusCode, HeaderMap, Bytes) {
@@ -923,6 +1262,119 @@ mod tests {
         let (status, _, body) = send("GET", path, None).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         serde_json::from_slice(&body).expect("json")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_earn_store_sells_its_offers_at_flat_prices_and_lists_counts_once() {
+        use nw_protocol::cosmetics::{Cosmetic, CosmeticKind};
+        use nw_protocol::store_api::{OfferCategory, OfferGrant};
+
+        let grant = |entitlement: &str, consumable: bool| OfferGrant {
+            unlock: StoreEntitlement {
+                entitlement: entitlement.to_owned(),
+                name: format!("{entitlement} name"),
+            },
+            consumable,
+            amount: 1,
+        };
+        let cosmetic = |entitlement: &str, kind| Cosmetic {
+            entitlement: entitlement.to_owned(),
+            name: entitlement.to_owned(),
+            kind,
+            rewards: vec![entitlement.to_owned()],
+        };
+        let table = StoreTable {
+            offers: vec![
+                StoreOffer {
+                    offer: GEAR_SET_LOADOUT.to_owned(),
+                    product: GEAR_SET_LOADOUT.to_owned(),
+                    name: "Additional Gear Set Slot".to_owned(),
+                    kind: "Loadout".to_owned(),
+                    category: OfferCategory::GearSet,
+                    grants: vec![grant(GEAR_SET_LOADOUT, true)],
+                    max_acquisitions: 27,
+                    units: 1,
+                },
+                StoreOffer {
+                    offer: "Apparel_Runic".to_owned(),
+                    product: "Apparel_Runic".to_owned(),
+                    name: "Runic".to_owned(),
+                    kind: "Apparel Skin".to_owned(),
+                    category: OfferCategory::Skin,
+                    grants: vec![grant("Ent_Runic_Head", false), grant("Ent_Runic_Feet", false)],
+                    max_acquisitions: 1,
+                    units: 1,
+                },
+            ],
+            locked: vec![cosmetic("Ent_Runic_Head", CosmeticKind::ItemSkin)],
+            cosmetics: vec![cosmetic("Ent_Free_Wave", CosmeticKind::Emote)],
+            ..StoreTable::default()
+        };
+        let entitlements = MemoryEntitlements::default();
+        for (entitlement, instance) in [("Ent_Runic_Head", 1), ("Ent_Runic_Feet", 2)] {
+            entitlements.hold(
+                ACCOUNT,
+                AccountEntitlement {
+                    entitlement: entitlement.to_owned(),
+                    instance: Uuid::from_u128(instance),
+                    granted_at_ms: BOUGHT_MS,
+                },
+            );
+        }
+        for (entitlement, amount) in [(GEAR_SET_LOADOUT, 2), (TRANSMOG_TOKEN, 3)] {
+            entitlements.hold_consumable(
+                ACCOUNT,
+                AccountConsumable {
+                    entitlement: entitlement.to_owned(),
+                    amount,
+                    purchases: amount,
+                    updated_at_ms: BOUGHT_MS,
+                },
+            );
+        }
+        let shop = ShopState {
+            table: Arc::new(table),
+            settings: Arc::new(ShopConfig {
+                all_cosmetics_free: false,
+                ..ShopConfig::default()
+            }),
+            entitlements,
+        };
+        let base = player(&ACCOUNT.to_string());
+        let (_, _, body) =
+            send_to(shop.clone(), "GET", &format!("{base}/catalog?type=MTX"), None).await;
+        let catalog: Value = serde_json::from_slice(&body).expect("json");
+        let offers = catalog["offers"].as_array().expect("offers");
+        assert_eq!(offers.len(), 2);
+        let gear = &offers[0];
+        assert_eq!(gear["offerId"], GEAR_SET_LOADOUT);
+        assert_eq!(gear["metadata"], r#"{"type":"Loadout"}"#);
+        assert_eq!(gear["virtualCurrencyPrices"][0]["salesPriceWithDiscount"], 50);
+        assert_eq!(gear["acquisitionCount"], 2);
+        assert_eq!(gear["maxAcquisitionCount"], 27);
+        assert_eq!(gear["entitlements"][0]["type"], DURABLE, "retail: a durable");
+        let skin = &offers[1];
+        assert_eq!(skin["virtualCurrencyPrices"][0]["salesPriceWithDiscount"], 200);
+        assert_eq!(skin["entitlements"].as_array().map(Vec::len), Some(2));
+        assert_eq!(skin["acquisitionCount"], 1, "both pieces held");
+        let (_, _, body) = send_to(shop, "GET", &format!("{base}/entitlements"), None).await;
+        let page: Value = serde_json::from_slice(&body).expect("json");
+        let listed = page["entitlements"].as_array().expect("entitlements");
+        let of = |alias: &str| -> Vec<&Value> {
+            listed.iter().filter(|entry| entry["alias"] == alias).collect()
+        };
+        let [gear] = of(GEAR_SET_LOADOUT)[..] else {
+            panic!("one gear set entry");
+        };
+        assert_eq!(gear["type"], DURABLE);
+        assert_eq!(gear["amount"]["totalAmount"], 2);
+        assert_eq!(gear["amount"]["instanceIds"].as_array().map(Vec::len), Some(2));
+        let [tokens] = of(TRANSMOG_TOKEN)[..] else {
+            panic!("one transmog token entry");
+        };
+        assert_eq!(tokens["amount"]["totalAmount"], 3);
+        assert_eq!(of("Ent_Free_Wave").len(), 1, "a free cosmetic is listed");
+        assert_eq!(of("Ent_Runic_Head")[0]["name"], "Ent_Runic_Head name");
     }
 
     #[tokio::test(start_paused = true)]

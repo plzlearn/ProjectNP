@@ -11,7 +11,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use content_tool::ability_instances::build_ability_instances;
-use content_tool::ai_data::{AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_ENV, build_ai_data};
+use content_tool::ai_data::{
+    AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_ENV, ammo_prefabs, build_ai_data,
+};
 use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
@@ -36,6 +38,7 @@ use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
 use content_tool::dungeon_scripts::{DungeonScriptsReport, build_dungeon_scripts};
 use content_tool::effect_areas::{EffectAreasReport, build_effect_areas};
+use content_tool::emote_texts::build_emote_texts;
 use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::leaderboards::write_leaderboard_table;
@@ -56,6 +59,8 @@ use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
 use content_tool::source::GameSource;
 use content_tool::store::write_store_table;
+use content_tool::table_check::{Severity, check_tables};
+use content_tool::walk_map::{WalkMapPlan, run_walk_map};
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
@@ -67,8 +72,8 @@ use nw_content::creature_animations::write_rows;
 use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
-    DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
-    LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
+    DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, EMOTE_TEXTS, FTUE_ENTITIES,
+    FileRef, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
     OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
     QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, STEPS, STORE, Step,
     StepLevels, StepSpec, WATER, WATER_LEVELS,
@@ -110,6 +115,14 @@ const SHOWN_UNREAD_CARDS: usize = 20;
 const SHOWN_SKIPPED_MEMBERS: usize = 20;
 /// What `content status` shows when the manifest has no time for a file.
 const NO_TIME: &str = "-";
+/// Undying (walk map file): the level `walk-map` builds by default (the open world).
+const DEFAULT_WALK_MAP_LEVEL: &str = "newworld_vitaeeterna";
+/// How far around each spawn and patrol point `walk-map` builds by default, m.
+const DEFAULT_WALK_MAP_REACH_M: f32 = 40.0;
+/// The body radii `walk-map` builds by default, m.
+const DEFAULT_WALK_MAP_RADII: &str = "0.25,0.5,0.75,1";
+/// The threads of `walk-map` by default.
+const DEFAULT_WALK_MAP_THREADS: usize = 8;
 
 #[derive(Parser)]
 #[command(
@@ -232,6 +245,12 @@ enum Command {
         /// The `ledger.bin` file.
         ledger: PathBuf,
     },
+    /// Undying (dng-amrine): prints the level entity traffic of a ledger (cards, deaths, states
+    /// of non-mob entities, objectives, messages) as TSV lines.
+    DungeonTrace {
+        /// The `ledger.bin` file.
+        ledger: PathBuf,
+    },
     /// Builds the creature animation table from the game paks, for the creatures of the mob
     /// prefab table.
     CreatureAnimations,
@@ -248,6 +267,15 @@ enum Command {
         /// Output file.
         #[arg(long, default_value = DEFAULT_TRACE_PATH)]
         out: PathBuf,
+    },
+    /// Undying (movement study): prints the movement trace of one ledger (no positions unless
+    /// `--places`).
+    MoveTrace {
+        /// The ledger file.
+        ledger: PathBuf,
+        /// Print the own places too (`P` lines), for the sim's movement replay.
+        #[arg(long)]
+        places: bool,
     },
     /// Builds the player attack table (each weapon stance's basic attacks, dodge and item uses)
     /// from the game paks and the merged content bundle.
@@ -304,6 +332,9 @@ enum Command {
     },
     /// Writes the music chart file: the notes of every music sheet, from the game paks.
     MusicCharts,
+    /// Writes the emote text file: the emote texts of every client language besides English,
+    /// from the game paks.
+    EmoteTexts,
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
     /// every camp slice, from the game paks.
     CampSlices,
@@ -335,6 +366,44 @@ enum Command {
         #[command(subcommand)]
         action: RealmPackAction,
     },
+    /// Undying(T260): checks every JSON table of the content folder (JSON, loaders, unique ids,
+    /// references, positions, manifest sizes; with --pack the pack rows); prints a report and
+    /// fails when it found an error. Read only.
+    CheckTables {
+        /// A realm pack zip: each of its rows must still be in the folder's tables.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+    },
+    /// Undying (walk map file): judges the mob walk map of a level ahead of time around its mob
+    /// spawns and patrol paths and writes `levels/<level>/walk-map.bin` (the sim reads it at its
+    /// start; a cell outside it is judged live).
+    WalkMap {
+        /// The level.
+        #[arg(long, default_value = DEFAULT_WALK_MAP_LEVEL)]
+        level: String,
+        /// How far around each mob spawn and patrol point the map is built, m.
+        #[arg(long, default_value_t = DEFAULT_WALK_MAP_REACH_M)]
+        reach_m: f32,
+        /// The body radii, m (the walk map's body and the wider kinds of `walk_map_kinds.tsv`).
+        #[arg(long, value_delimiter = ',', default_value = DEFAULT_WALK_MAP_RADII)]
+        radii_m: Vec<f32>,
+        /// Threads.
+        #[arg(long, default_value_t = DEFAULT_WALK_MAP_THREADS)]
+        threads: usize,
+        /// Counts the tile columns only.
+        #[arg(long)]
+        count_only: bool,
+        /// Builds only this many tile columns, spread over the level, as a timing sample (not
+        /// written unless `--out` is given).
+        #[arg(long)]
+        sample: Option<usize>,
+        /// Builds only the tile columns inside this box: west,south,east,north, m.
+        #[arg(long, value_delimiter = ',')]
+        area_m: Option<Vec<f32>>,
+        /// Writes the file here instead of the level folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Worker of `mob-prefabs`: reads one ledger and prints its tally as JSON.
     #[command(name = "mob-prefabs-ledger", hide = true)]
     MobPrefabsLedger {
@@ -357,6 +426,7 @@ impl Command {
                 | Self::CaptureCheck { .. }
                 | Self::MapTiles { .. }
                 | Self::MobPrefabsLedger { .. }
+                | Self::MoveTrace { .. }
         )
     }
 }
@@ -696,6 +766,16 @@ fn run_step(
             );
             vec![FileRef::build(MUSIC_CHARTS)]
         }
+        Step::EmoteTexts => {
+            let report = build_emote_texts(&source()?, layout)?;
+            println!(
+                "{}: {} languages, {} texts",
+                report.path.display(),
+                report.languages,
+                report.texts
+            );
+            vec![FileRef::build(EMOTE_TEXTS)]
+        }
         Step::CampSlices => {
             let report = build_camp_slices(&source()?, layout)?;
             println!(
@@ -726,6 +806,14 @@ fn run_step(
                 report.tokens,
                 report.held_by_all
             );
+            println!("cosmetics every account owns: {:?}", report.cosmetics);
+            println!("entitlements left out: {:?}", report.left_out);
+            println!("earn store offers: {}", report.offers);
+            println!("offers by kind: {:?}", report.offers_by_kind);
+            println!("offers by price group: {:?}", report.offers_by_category);
+            println!("locked until bought: {:?}", report.locked);
+            println!("store entitlements with no product (stay free): {}", report.unlisted);
+            println!("products not sold: {:?}", report.unsold_products);
             vec![FileRef::build(STORE)]
         }
         Step::Leaderboards => {
@@ -781,8 +869,14 @@ fn run_step(
         Step::AiData => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
             let dir = game_dir(context.game_dir)?;
-            let (data, report) =
-                build_ai_data(&GameSource::open(dir)?, dir, context.server_pak, &creatures)?;
+            let ammo = ammo_prefabs(&ContentBundle::load(layout)?.tables);
+            let (data, report) = build_ai_data(
+                &GameSource::open(dir)?,
+                dir,
+                context.server_pak,
+                &creatures,
+                &ammo,
+            )?;
             let path = data.save(layout)?;
             let reloaded = nw_ai::AiData::load(layout)?;
             if reloaded != data {
@@ -872,6 +966,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
+        Command::EmoteTexts => with_build_levels(Step::EmoteTexts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
@@ -930,12 +1025,25 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             run_mob_prefabs(&roots, &layout, jobs, &global_args)?;
             record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY)?;
         }
+        Command::DungeonTrace { ledger } => {
+            let lines = content_tool::dungeon_trace::dungeon_trace(&read_ledger(&ledger)?);
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            for line in lines {
+                let _ = writeln!(stdout, "{line}");
+            }
+        }
         Command::FtueEntities { ledger } => {
             let out = layout.file(FTUE_ENTITIES);
             let scan = content_tool::ftue_entities::scan_ledger(&read_ledger(&ledger)?)?;
             write_table(&out, &scan.table)?;
             record(&layout, &[FileRef::build(FTUE_ENTITIES)], MADE_BY)?;
             print_ftue_entities(&scan, &out);
+        }
+        Command::MoveTrace { ledger, places } => {
+            print!(
+                "{}",
+                content_tool::move_trace::trace(&read_ledger(&ledger)?, places)
+            );
         }
         Command::AiTrace { ledger, out } => {
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
@@ -963,7 +1071,73 @@ fn run(cli: Cli) -> Result<(), ToolError> {
             record(&layout, &[FileRef::build(BREACH_TIERS)], MADE_BY)?;
             println!("{}: {} breach places", path.display(), tiers.tiers.len());
         }
+        Command::WalkMap {
+            level,
+            reach_m,
+            radii_m,
+            threads,
+            count_only,
+            sample,
+            area_m,
+            out,
+        } => {
+            let area_m = match area_m.as_deref() {
+                None => None,
+                Some(&[west, south, east, north]) => Some([west, south, east, north]),
+                Some(_) => {
+                    return Err(ToolError::WalkMap(
+                        "--area-m takes four values: west,south,east,north".to_owned(),
+                    ));
+                }
+            };
+            let plan = WalkMapPlan {
+                level,
+                reach_m,
+                radii_m,
+                threads,
+                sample,
+                area_m,
+                count_only,
+                out,
+            };
+            let report = run_walk_map(&layout, &plan)?;
+            println!(
+                "walk-map {}: {} spawn and patrol points, {} tile columns per radius ({} m around), {:?} radii, ground read in {:.1} s, judged in {:.1} s",
+                plan.level,
+                report.points,
+                report.columns,
+                plan.reach_m,
+                plan.radii_m,
+                report.load_s,
+                report.build_s
+            );
+            if let Some(size) = report.size {
+                println!(
+                    "walk-map: {} columns, {} layer tiles ({} of one answer), {} distinct tiles, {} bytes in memory, {} bytes on disk{}",
+                    size.columns,
+                    size.layer_tiles,
+                    size.uniform,
+                    size.tiles,
+                    size.bytes,
+                    report.file_bytes,
+                    report
+                        .path
+                        .map(|path| format!(" -> {}", path.display()))
+                        .unwrap_or_default()
+                );
+            }
+        }
         Command::RealmPack { action } => run_realm_pack(action, &layout)?,
+        Command::CheckTables { pack } => {
+            let report = check_tables(&layout, pack.as_deref());
+            for line in report.lines() {
+                println!("{line}");
+            }
+            let errors = report.count(Severity::Error);
+            if errors > 0 {
+                return Err(ToolError::TableCheck { errors });
+            }
+        }
         Command::MobPrefabsLedger { ledger, entry } => {
             let tally = scan_ledger(
                 &LedgerSource {
@@ -1257,6 +1431,13 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
     for (slice, tasks) in report.missing_tasks.iter().take(SHOWN_AI_GAPS) {
         println!("  {slice}: {tasks:?}");
     }
+    println!(
+        "slices left on the stand-in although a rebuilt tree names them: {}",
+        report.unresolved_rebuilt.len()
+    );
+    for (slice, tasks) in report.unresolved_rebuilt.iter().take(SHOWN_AI_GAPS) {
+        println!("  {slice}: {tasks:?}");
+    }
     println!("clips of Unknown length: {}", report.unknown_clips.len());
     for (clip, reason) in report.unknown_clips.iter().take(SHOWN_AI_GAPS) {
         println!("  {clip}: {reason}");
@@ -1269,6 +1450,10 @@ fn print_ai_data(report: &AiDataReport, out: &Path) {
     println!(
         "ranged attacks: {}, projectile slices of the mob ranged clips: {}, with an entity: {}",
         report.ranged_attacks, report.projectile_slices, report.projectile_entities
+    );
+    println!(
+        "archetypes that fire ammo or an ammo weapon: {}, ammo projectile slices: {}",
+        report.ammo_archetypes, report.ammo_projectiles
     );
     println!("files not used: {}", report.skipped.len());
     for (file, reason) in report.skipped.iter().take(SHOWN_AI_GAPS) {

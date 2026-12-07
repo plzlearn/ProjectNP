@@ -237,6 +237,7 @@ mod tests {
                     scale: PLAIN_SCALE,
                     difficulty_tier: None,
                     taken_by_type: Vec::new(),
+                    named: false,
                 },
             )],
             levels: vec![(

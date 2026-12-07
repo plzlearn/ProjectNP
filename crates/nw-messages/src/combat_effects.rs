@@ -5,10 +5,8 @@
 //!
 //! Every body starts with a facet header. After the header:
 //!
-//! - 2832 (hitscan effects, 77 bytes in every retail body): two positions (three big-endian
-//!   `f32` each), one `u32` id (meaning Unknown), 16 bytes (meaning Unknown), the shooter's
-//!   facet entity (`u64`), 8 bytes (meaning Unknown), a `u32` (0), a `u32` (`u32::MAX`), a
-//!   `u64` and one byte (0). See [`HitScanEffects`].
+//! - 2832 (hitscan effects, 81 bytes in all 5,658 retail bodies of 140 ledgers): see
+//!   [`HitScanEffects`].
 //! - 1924: one big-endian `u64`, the attacker (a facet entity in retail).
 //! - 2900, 38, 3034, 3031, 2863: the header alone.
 //! - 2909: a 16-byte id, a `u64`, a second 16-byte id and a `u64` (meanings Unknown).
@@ -55,62 +53,67 @@ pub const AUTHORITATIVE_PROJECTILE_FLAG: u8 = 1;
 /// The `GdeRef` length of a 327: the raw id and the facet entity.
 const PROJECTILE_REF_LEN: usize = RAW_ID_LEN + size_of::<u64>();
 
-/// Bytes after the header of every retail 2832.
-const HITSCAN_PAYLOAD_LEN: usize = 77;
-/// The `u32` at offset 60 of every retail 2832.
+/// Bytes after the header of every retail 2832 (5,658 of 5,658).
+const HITSCAN_PAYLOAD_LEN: usize = 81;
+/// The `u32` after the hit volume of every retail 2832.
 const HITSCAN_ZERO: u32 = 0;
-/// The `u32` at offset 64 of every retail 2832.
+/// The `u32` after it in every retail 2832.
 const HITSCAN_MAX: u32 = u32::MAX;
-/// The last byte of every retail 2832.
-const HITSCAN_LAST: u8 = 0;
+/// The `u32` after the ranged attack, the end of every retail 2832.
+const HITSCAN_TAIL_ZERO: u32 = 0;
+/// The facet entity of a shot that met no entity: `00000000ffffffff` (470 retail misses, all
+/// with a zero raw id and a zero hit volume).
+pub const HITSCAN_NO_TARGET: u64 = 0x0000_0000_ffff_ffff;
 
-/// 2832: the effect of an instant-hit shot.
+/// 2832 `PlayHitScanEffects`: one instant-hit shot of a mob, to the players that see it.
+///
+/// Layout after the header (big-endian): `from` and `to` (three `f32` each), the lowercase
+/// CRC-32 of the shooter's damage table and of its row, the `GdeRef` of the entity the shot
+/// met (16-byte raw id and facet entity; zeros and [`HITSCAN_NO_TARGET`] for none), an 8-byte
+/// hit volume id (0 on a miss), `u32` 0, `u32::MAX`, one byte ([`HitScanEffects::flags`]), the
+/// lowercase CRC-32 of the ranged attack and `u32` 0.
+/// Observed: `a92786f2 ff11c4d0 … 278cbc17` = `HumanBlunderbussDamageTable`, `Basic_Shot`,
+/// `Basic_Blunderbuss`; `a244e0e0 11831434 … 62982871` = `UndeadPistoleerDamageTable`,
+/// `Undead_1H_Ranged_Pistol_Hip_Shot`; `fd3110d0 6b7fd9f0 … 8a86b572` =
+/// `UndeadNavigatorDamageTable`, `Undead_Navigator_Pistol_Hip_Shot`, `HipFire`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HitScanEffects {
     /// Where the shot starts (metres).
     pub from: [f32; 3],
-    /// Where the shot lands (metres).
+    /// Where the shot ends (metres).
     pub to: [f32; 3],
-    /// An id after the positions (meaning Unknown).
-    pub second_id: u32,
-    /// Sixteen bytes of Unknown meaning.
-    pub unknown_16: [u8; RAW_ID_LEN],
-    /// The shooter's facet entity.
-    pub shooter: u64,
-    /// Eight bytes of Unknown meaning.
-    pub unknown_8: [u8; 8],
-    /// The `u64` before the last byte (meaning Unknown).
-    pub unknown_u64: u64,
+    /// Lowercase CRC-32 of the damage table.
+    pub damage_table: u32,
+    /// Lowercase CRC-32 of the damage table row.
+    pub damage_row: u32,
+    /// The raw id of the entity met (zeros for none).
+    pub hit_raw: [u8; RAW_ID_LEN],
+    /// The facet entity of the entity met ([`HITSCAN_NO_TARGET`] for none).
+    pub hit_entity: u64,
+    /// The hit volume id (0 on a miss; which bone each id is: Unknown).
+    pub hit_volume: u64,
+    /// High nibble 0 to 15, low nibble 0 or 7 in retail (meaning Unknown).
+    pub flags: u8,
+    /// Lowercase CRC-32 of the ranged attack.
+    pub ranged_attack: u32,
 }
 
 impl HitScanEffects {
-    /// The effects of a shot of `shooter` (a facet entity) from `from` to `to`, with the
-    /// unknown fields of the retail bodies.
-    pub fn shot(shooter: u64, from: [f32; 3], to: [f32; 3]) -> Self {
-        Self {
-            from,
-            to,
-            second_id: 0,
-            unknown_16: [0; RAW_ID_LEN],
-            shooter,
-            unknown_8: [0; 8],
-            unknown_u64: 0,
-        }
-    }
-
     fn write(&self, writer: &mut Writer) {
         for value in self.from.iter().chain(&self.to) {
             writer.f32(*value);
         }
         writer
-            .u32(self.second_id)
-            .bytes(&self.unknown_16)
-            .u64(self.shooter)
-            .bytes(&self.unknown_8)
+            .u32(self.damage_table)
+            .u32(self.damage_row)
+            .bytes(&self.hit_raw)
+            .u64(self.hit_entity)
+            .u64(self.hit_volume)
             .u32(HITSCAN_ZERO)
             .u32(HITSCAN_MAX)
-            .u64(self.unknown_u64)
-            .u8(HITSCAN_LAST);
+            .u8(self.flags)
+            .u32(self.ranged_attack)
+            .u32(HITSCAN_TAIL_ZERO);
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
@@ -119,21 +122,104 @@ impl HitScanEffects {
         };
         let from = position()?;
         let to = position()?;
+        let damage_table = reader.u32()?;
+        let damage_row = reader.u32()?;
+        let hit_raw = reader.raw_id()?;
+        let hit_entity = reader.u64()?;
+        let hit_volume = reader.u64()?;
+        let zero = reader.u32()?;
+        let max = reader.u32()?;
+        let flags = reader.u8()?;
+        let ranged_attack = reader.u32()?;
+        let tail = reader.u32()?;
+        if zero != HITSCAN_ZERO || max != HITSCAN_MAX || tail != HITSCAN_TAIL_ZERO {
+            return Err(MessageError::BadTag {
+                field: "hitscan fixed words",
+                tag: flags,
+            });
+        }
         Ok(Self {
             from,
             to,
-            second_id: reader.u32()?,
-            unknown_16: reader.raw_id()?,
-            shooter: reader.u64()?,
-            unknown_8: reader.array()?,
-            unknown_u64: {
-                reader.u32()?;
-                reader.u32()?;
-                let value = reader.u64()?;
-                reader.u8()?;
-                value
-            },
+            damage_table,
+            damage_row,
+            hit_raw,
+            hit_entity,
+            hit_volume,
+            flags,
+            ranged_attack,
         })
+    }
+}
+
+/// The `ActionListComponent` of a mob: the 2832 target less the shooter in 5,647 of 5,658
+/// retail bodies (musketeers, pistoleers, blunderbuss and navigator mobs, ghastly snipers).
+pub const MOB_ACTION_LIST: u64 = 0x0042_cec0_d97d_358e;
+/// The same of the shipwrecked ghost (`GhostShipwreckedDamageTable`, its 11 bodies).
+pub const GHOST_ACTION_LIST: u64 = 0xf07a_ab7a_16ec_bfed;
+/// Lowercase CRC-32 of `GhostShipwreckedDamageTable`.
+pub const GHOST_SHIPWRECKED_TABLE: u32 = 0xd988_2f20;
+/// A hit volume id of the player body: the one in retail hits on players of the most posts
+/// (10 posts; which bone: Unknown).
+pub const PLAYER_HIT_VOLUME: u64 = 0x56c4_c333_1515_6673;
+/// The flag byte sent: 0, one of the retail values (seen on hits and misses; meaning Unknown).
+pub const HITSCAN_FLAGS: u8 = 0;
+
+/// One instant-hit shot of mob `mob` that met player `hit` (`None`: nothing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MobHitScan {
+    /// The mob's entity number.
+    pub mob: u64,
+    /// Its `ActionListComponent` ([`MOB_ACTION_LIST`] or [`GHOST_ACTION_LIST`]).
+    pub mob_component: u64,
+    /// Where the shot starts.
+    pub from: [f32; 3],
+    /// Where it ends.
+    pub to: [f32; 3],
+    /// Lowercase CRC-32 of the damage table.
+    pub damage_table: u32,
+    /// Lowercase CRC-32 of the row.
+    pub damage_row: u32,
+    /// Lowercase CRC-32 of the ranged attack.
+    pub ranged_attack: u32,
+    /// The player entity number it met.
+    pub hit: Option<u64>,
+}
+
+impl MobHitScan {
+    /// The `ActionListComponent` of a mob of damage table `table` (lowercase CRC-32).
+    pub const fn component_of(table: u32) -> u64 {
+        if table == GHOST_SHIPWRECKED_TABLE {
+            GHOST_ACTION_LIST
+        } else {
+            MOB_ACTION_LIST
+        }
+    }
+
+    /// The 2832 of the shot.
+    pub fn message(&self) -> CombatEffectMsg {
+        let (hit_raw, hit_entity, hit_volume) = match self.hit {
+            Some(player) => (
+                crate::wire::raw_id_of_entity(player),
+                crate::facet::facet_entity(player),
+                PLAYER_HIT_VOLUME,
+            ),
+            None => ([0; RAW_ID_LEN], HITSCAN_NO_TARGET, 0),
+        };
+        CombatEffectMsg::HitScanEffects {
+            header: FacetHeader::of(self.mob_component, self.mob),
+            effects: HitScanEffects {
+                from: self.from,
+                to: self.to,
+                damage_table: self.damage_table,
+                damage_row: self.damage_row,
+                hit_raw,
+                hit_entity,
+                hit_volume,
+                flags: HITSCAN_FLAGS,
+                ranged_attack: self.ranged_attack,
+            },
+        }
     }
 }
 
@@ -427,11 +513,22 @@ pub const HITSCAN_BODY_LEN: usize = HITSCAN_PAYLOAD_LEN + 16;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facet::facet_entity;
     use crate::gear::tests::hex;
+    use crate::wire::raw_id_of_entity;
 
-    /// Retail `HiveDynastiHealer`: a hitscan effect, an immune text, a projectile spawn and a
-    /// damage-damageable, each with its header.
-    const HITSCAN: &str = "e2507c6d8633e1c4e20dadacacb6ac3645a714464583e680423592b94583d1e1423f37411923ca205af2839ccc74a944f3144ee35ec8a83366183964e34e14f344a974cc56c4c3331515667300000000ffffffff309079755300000000";
+    /// The six floats 1 to 6: retail positions are not kept in tests.
+    const POSITIONS: &str = "3f80000040000000404000004080000040a0000040c00000";
+    /// Retail `SQ-Smell-the-Future` record 10022 (first of 5 pellets): a blunderbuss mob's
+    /// miss; header and every byte after the positions as recorded.
+    const HITSCAN_MISS_HEAD: &str = "1e0abd40c6435c881dc7ee7fecc626fa";
+    const HITSCAN_MISS_TAIL: &str = "a92786f2ff11c4d00000000000000000000000000000000000000000ffffffff000000000000000000000000ffffffff20278cbc1700000000";
+    /// Retail `Playthrough_Part_07` record 38506: a musketeer's hit; the entity it met is
+    /// replaced by entity 7.
+    const HITSCAN_HIT_HEAD: &str = "4adc9200faa45d2e4a99c340212727a01923ca2049046314";
+    const HITSCAN_HIT_TAIL: &str = "9710aa22ba3b9b0b00000000ffffffffb7e048bcba00000000";
+    /// Retail `HiveDynastiHealer`: an immune text, a projectile spawn and a damage-damageable,
+    /// each with its header.
     const IMMUNE: &str = "b01294861fa0348de34e14f344a974cc2ebceaedd57c7b16";
     const SPAWN: &str = "fcf79ce85d358f6057c6de6488f3b132";
     const DAMAGEABLE: &str = "ef5e51a5066ff189fa8cac518ff0018c";
@@ -455,7 +552,6 @@ mod tests {
     #[test]
     fn the_retail_bodies_read_and_write_back() {
         for (type_index, body) in [
-            (PLAY_HITSCAN_EFFECTS_TYPE_INDEX, HITSCAN),
             (DISPLAY_IMMUNE_TEXT_TYPE_INDEX, IMMUNE),
             (PROJECTILE_SERVER_SPAWN_TYPE_INDEX, SPAWN),
             (DAMAGE_DAMAGEABLE_TYPE_INDEX, DAMAGEABLE),
@@ -473,14 +569,6 @@ mod tests {
             assert!(CombatEffectMsg::is_type(type_index));
             assert_eq!(push.encode(), hex(body), "{type_index}");
         }
-        assert_eq!(hex(HITSCAN).len(), HITSCAN_BODY_LEN);
-        let CombatEffectMsg::HitScanEffects { effects, .. } =
-            CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &hex(HITSCAN)).expect("reads")
-        else {
-            panic!("hitscan");
-        };
-        assert_eq!(effects.shooter, 0xe34e_14f3_44a9_74cc);
-        assert!(effects.from[0] > 5_000.0 && effects.to[0] > 4_000.0);
         let CombatEffectMsg::SendEntityEvent { event, flag_b, .. } =
             CombatEffectMsg::decode(SEND_ENTITY_EVENT_TYPE_INDEX, &hex(EVENT)).expect("reads")
         else {
@@ -489,22 +577,79 @@ mod tests {
         assert_eq!((event, flag_b), (0xfab6_c9fe, 1));
     }
 
+    fn hit_body() -> Vec<u8> {
+        let mut body = hex(&HITSCAN_HIT_HEAD[..32]);
+        body.extend(hex(POSITIONS));
+        body.extend(hex(&HITSCAN_HIT_HEAD[32..]));
+        body.extend(raw_id_of_entity(7));
+        body.extend(facet_entity(7).to_be_bytes());
+        body.extend(hex(HITSCAN_HIT_TAIL));
+        body
+    }
+
     #[test]
-    fn a_shot_builds_a_retail_shaped_body() {
-        let header = FacetHeader {
-            target: 3,
-            entity: 4,
+    fn retail_2832_bodies_read_and_write_back() {
+        let miss = hex(&format!("{HITSCAN_MISS_HEAD}{POSITIONS}{HITSCAN_MISS_TAIL}"));
+        for body in [miss.clone(), hit_body()] {
+            assert_eq!(body.len(), HITSCAN_BODY_LEN);
+            let push = CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &body).expect("reads");
+            assert_eq!(push.encode(), body);
+        }
+        let Ok(CombatEffectMsg::HitScanEffects { header, effects }) =
+            CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &miss)
+        else {
+            panic!("hitscan");
         };
-        let push = CombatEffectMsg::HitScanEffects {
-            header,
-            effects: HitScanEffects::shot(4, [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]),
-        };
-        let body = push.encode();
-        assert_eq!(body.len(), HITSCAN_BODY_LEN);
+        assert_eq!(header.target.wrapping_sub(header.entity), MOB_ACTION_LIST);
         assert_eq!(
-            CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &body),
-            Ok(push)
+            (effects.damage_table, effects.damage_row, effects.ranged_attack),
+            (0xa927_86f2, 0xff11_c4d0, 0x278c_bc17)
         );
+        assert_eq!((effects.hit_entity, effects.hit_volume), (HITSCAN_NO_TARGET, 0));
+        assert_eq!((effects.from, effects.to), ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]));
+        let Ok(CombatEffectMsg::HitScanEffects { effects, .. }) =
+            CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &hit_body())
+        else {
+            panic!("hitscan");
+        };
+        assert_eq!(effects.hit_entity, facet_entity(7));
+        assert_eq!((effects.flags, effects.ranged_attack), (0xb7, 0xe048_bcba));
+    }
+
+    #[test]
+    fn a_mob_shot_builds_the_retail_body() {
+        let shot = MobHitScan {
+            mob: 5,
+            mob_component: MOB_ACTION_LIST,
+            from: [1.0, 2.0, 3.0],
+            to: [4.0, 5.0, 6.0],
+            damage_table: 0xa927_86f2,
+            damage_row: 0xff11_c4d0,
+            ranged_attack: 0x278c_bc17,
+            hit: None,
+        };
+        let body = shot.message().encode();
+        assert_eq!(body.len(), HITSCAN_BODY_LEN);
+        let header = FacetHeader::of(MOB_ACTION_LIST, 5);
+        let mut want = Writer::new();
+        header.write(&mut want);
+        let mut want = want.finish();
+        want.extend(hex(POSITIONS));
+        // The recorded miss, its flag byte (0x20) set to 0.
+        want.extend(hex(&HITSCAN_MISS_TAIL.replace("ffffffff20278cbc", "ffffffff00278cbc")));
+        assert_eq!(body, want);
+        let hit = MobHitScan {
+            hit: Some(7),
+            ..shot
+        };
+        let Ok(CombatEffectMsg::HitScanEffects { effects, .. }) =
+            CombatEffectMsg::decode(PLAY_HITSCAN_EFFECTS_TYPE_INDEX, &hit.message().encode())
+        else {
+            panic!("hitscan");
+        };
+        assert_eq!(effects.hit_raw, raw_id_of_entity(7));
+        assert_eq!(effects.hit_entity, facet_entity(7));
+        assert_eq!(effects.hit_volume, PLAYER_HIT_VOLUME);
     }
 
     #[test]

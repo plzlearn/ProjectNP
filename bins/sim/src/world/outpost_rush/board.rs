@@ -142,11 +142,11 @@ struct Member {
 }
 
 /// The pushes for each player: its entity and the messages.
-pub(super) type BoardPushes = Vec<(Entity, Vec<WarServerMsg>)>;
+pub(in crate::world) type BoardPushes = Vec<(Entity, Vec<WarServerMsg>)>;
 
 /// The board of one match.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Board {
+pub(in crate::world) struct Board {
     header: FacetHeader,
     members: Vec<Member>,
     sync: u16,
@@ -161,7 +161,7 @@ pub(super) struct Board {
 
 impl Board {
     /// The empty board of the game mode entity `gde_ref`.
-    pub(super) fn new(gde_ref: &[u8; RAW_ID_LEN]) -> Self {
+    pub(in crate::world) fn new(gde_ref: &[u8; RAW_ID_LEN]) -> Self {
         Self {
             header: board_header(gde_ref),
             members: Vec::new(),
@@ -184,14 +184,14 @@ impl Board {
     }
 
     /// The value of `slot` of player `number`.
-    pub(super) fn value(&self, number: u64, slot: u8) -> u32 {
+    pub(in crate::world) fn value(&self, number: u64, slot: u8) -> u32 {
         self.member(number)
             .and_then(|member| member.values.get(usize::from(slot)).copied())
             .unwrap_or_default()
     }
 
     /// The board score of player `number`.
-    pub(super) fn score_of(&self, number: u64) -> u32 {
+    pub(in crate::world) fn score_of(&self, number: u64) -> u32 {
         self.value(number, SCORE)
     }
 
@@ -300,7 +300,7 @@ impl Board {
     }
 
     /// The full pair for player `number` alone (its 3206); `None` when it is not on the board.
-    pub(super) fn full_for(
+    pub(in crate::world) fn full_for(
         &self,
         number: u64,
         rules: &BoardStats,
@@ -313,7 +313,7 @@ impl Board {
 
     /// Player `number` (`entity`, `character`) of `team` joins at `now_ms`: the joiner gets the
     /// full pair, the others the 2968 of the joiner.
-    pub(super) fn join(
+    pub(in crate::world) fn join(
         &mut self,
         number: u64,
         entity: Entity,
@@ -372,8 +372,29 @@ impl Board {
         pushes
     }
 
+    /// Player `old`'s row is player `number` (`entity`) again after a reconnect: the row keeps
+    /// its values and the player gets the full pair.
+    pub(in crate::world) fn rejoin(
+        &mut self,
+        old: u64,
+        number: u64,
+        entity: Entity,
+        rules: &BoardStats,
+    ) -> BoardPushes {
+        let Some(member) = self.member_mut(old) else {
+            return Vec::new();
+        };
+        member.number = number;
+        member.entity = entity;
+        member.left = false;
+        if self.closed {
+            return Vec::new();
+        }
+        self.full_for(number, rules).into_iter().collect()
+    }
+
     /// Player `number` left the board.
-    pub(super) fn leave(&mut self, number: u64) {
+    pub(in crate::world) fn leave(&mut self, number: u64) {
         if let Some(member) = self.member_mut(number) {
             member.left = true;
         }
@@ -381,7 +402,7 @@ impl Board {
 
     /// `amount` of the stat `slot` for player `number`, `in_range` of its bonus or not: the
     /// slot, its sums and the score rise. A slot the table lacks counts nothing.
-    pub(super) fn note(
+    pub(in crate::world) fn note(
         &mut self,
         number: u64,
         slot: u8,
@@ -437,7 +458,7 @@ impl Board {
     }
 
     /// A hit of participant `attacker` on `target` (a player or a creature) at `now_ms`.
-    pub(super) fn note_hit(&mut self, attacker: u64, target: u64, now_ms: u64) {
+    pub(in crate::world) fn note_hit(&mut self, attacker: u64, target: u64, now_ms: u64) {
         let hits = self.hits.entry(target).or_default();
         hits.retain(|(by, at)| *by != attacker && now_ms.saturating_sub(*at) <= ASSIST_WINDOW_MS);
         hits.push((attacker, now_ms));
@@ -445,7 +466,12 @@ impl Board {
 
     /// The assisters of the kill of `target` by `killer` at `now_ms`: the other participants
     /// whose hit on it lies within [`ASSIST_WINDOW_MS`]; the hits go.
-    pub(super) fn take_assisters(&mut self, target: u64, killer: u64, now_ms: u64) -> Vec<u64> {
+    pub(in crate::world) fn take_assisters(
+        &mut self,
+        target: u64,
+        killer: u64,
+        now_ms: u64,
+    ) -> Vec<u64> {
         self.hits
             .remove(&target)
             .unwrap_or_default()
@@ -456,7 +482,7 @@ impl Board {
     }
 
     /// The 839s due at `now_ms` (and the full resend when due).
-    pub(super) fn flush(&mut self, now_ms: u64, rules: &BoardStats) -> BoardPushes {
+    pub(in crate::world) fn flush(&mut self, now_ms: u64, rules: &BoardStats) -> BoardPushes {
         if self.closed || self.next_push_ms == 0 || now_ms < self.next_push_ms {
             return Vec::new();
         }
@@ -474,7 +500,7 @@ impl Board {
 
     /// The end push: the changes, and each player's own end-game slots that are not 0. No push
     /// follows.
-    pub(super) fn close(&mut self, rules: &BoardStats) -> BoardPushes {
+    pub(in crate::world) fn close(&mut self, rules: &BoardStats) -> BoardPushes {
         if self.closed {
             return Vec::new();
         }
@@ -567,7 +593,7 @@ pub(super) fn outpost_index_at(outposts: &[Outpost], at: Position) -> Option<usi
 
 impl SimWorld {
     /// Sends `pushes` to their players.
-    pub(super) fn send_outpost_rush_board(&mut self, pushes: BoardPushes) {
+    pub(in crate::world) fn send_outpost_rush_board(&mut self, pushes: BoardPushes) {
         for (entity, messages) in pushes {
             let messages: Vec<ServerMessage> =
                 messages.into_iter().map(ServerMessage::War).collect();
@@ -602,6 +628,8 @@ impl SimWorld {
     pub(in crate::world) fn outpost_rush_hit(&mut self, target: u64, attacker: u64, amount: u32) {
         let now_ms = self.server_ms;
         let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
+            // Undying(T250): an arena match keeps its own board.
+            self.arena_board_hit(target, attacker, amount);
             return;
         };
         let Some(team) = running.team_of(attacker) else {
@@ -621,6 +649,7 @@ impl SimWorld {
     /// `HealingDoneToAllies`.
     pub(in crate::world) fn outpost_rush_healed(&mut self, healer: u64, target: u64, amount: u32) {
         let Some(running) = self.arena_matches.outpost_rush.as_ref() else {
+            self.arena_board_healed(healer, target, amount); // Undying(T250)
             return;
         };
         let slot = if healer == target {
@@ -637,6 +666,10 @@ impl SimWorld {
 
     /// A block of participant `blocker` stopped `amount` of damage.
     pub(in crate::world) fn outpost_rush_blocked(&mut self, blocker: u64, amount: u32) {
+        if self.arena_matches.outpost_rush.is_none() {
+            self.arena_board_blocked(blocker, amount); // Undying(T250)
+            return;
+        }
         self.note_outpost_rush_stat(blocker, stat::DAMAGE_BLOCKED, amount);
     }
 
@@ -712,7 +745,8 @@ impl SimWorld {
             .as_ref()
             .and_then(|running| running.board.full_for(number, &content.outpost_rush_board))
         else {
-            return false;
+            // Undying(T250): or the arena match's board.
+            return self.arena_board_enabled(number);
         };
         self.send_outpost_rush_board(vec![pair]);
         true

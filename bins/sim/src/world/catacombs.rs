@@ -1618,6 +1618,7 @@ pub(in crate::world) mod tests {
             generated: true,
             rotation: Vec::new(),
             rotation_span_seconds: None,
+            difficulty_progression: None,
         }
     }
 
@@ -1950,14 +1951,15 @@ pub(in crate::world) mod tests {
         messages_to(&world.take_messages(), PLAYER)
     }
 
-    /// A sim whose `closed_queues` holds the catacombs answers a catacombs join as a mode that
-    /// does not run here (1234).
+    /// A sim whose `closed_modes` holds the catacombs answers a catacombs join with 1234 and a
+    /// failed 4970 of the catacombs.
     #[test]
     fn a_closed_catacombs_queue_refuses_the_join() {
         let mut world = world_with_spawns(Vec::new());
         world.content = std::sync::Arc::new(content());
-        world.settings.closed_queues =
-            crate::config::ClosedQueues::of(&[crate::config::QueuedMode::Catacombs]);
+        world.settings.closed_modes =
+            crate::config::ClosedModes::of(&[crate::config::ClosedMode::Catacombs]);
+        world.settings.closed_mode_message = "";
         join(&mut world, PLAYER, 100.0);
         let header = participant_header(PLAYER);
         assert_eq!(
@@ -1972,9 +1974,13 @@ pub(in crate::world) mod tests {
                     }],
                 },
             ),
-            [ServerMessage::GameMode(
-                GameModeServerMsg::QueueGroupRemoved { header }
-            )]
+            [
+                ServerMessage::GameMode(GameModeServerMsg::QueueGroupRemoved { header }),
+                ServerMessage::LeftGameModeQueue(nw_messages::LeftGameModeQueueMsg::failed(
+                    header,
+                    catacombs().crc
+                )),
+            ]
         );
     }
 
@@ -2164,6 +2170,7 @@ pub(in crate::world) mod tests {
             game_mode: catacombs().id,
             phase: PHASE,
             return_level: "newworld_vitaeeterna".to_owned(),
+            return_layer: 1,
             return_position: StoredPoint::default(),
             activated_ns: 1,
             mutation_difficulty: None,

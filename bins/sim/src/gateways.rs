@@ -17,6 +17,17 @@ struct Seen {
 pub struct GatewayTracker {
     silence: Duration,
     gateways: BTreeMap<BusId, Seen>,
+    /// Undying (t-06): every gateway went silent at once and nobody was dropped; no beat since.
+    held_all: bool,
+}
+
+/// What one silence check found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SilenceCheck {
+    /// The gateways given up, in id order.
+    pub silent: Vec<BusId>,
+    /// Every gateway (two or more) was silent at once; taken as the sim's own delay.
+    pub held_all: bool,
 }
 
 impl GatewayTracker {
@@ -25,6 +36,7 @@ impl GatewayTracker {
         Self {
             silence: heartbeat_silence(interval, misses),
             gateways: BTreeMap::new(),
+            held_all: false,
         }
     }
 
@@ -39,6 +51,7 @@ impl GatewayTracker {
             .is_some_and(|known| known != beat.started_at_ms);
         seen.started_at_ms = Some(beat.started_at_ms);
         seen.last_seen = now;
+        self.held_all = false;
         restarted
     }
 
@@ -48,6 +61,7 @@ impl GatewayTracker {
             started_at_ms: None,
             last_seen: now,
         });
+        self.held_all = false;
     }
 
     /// The sim itself did not run for `held`: it could read no heartbeat in that time, so no
@@ -61,16 +75,41 @@ impl GatewayTracker {
 
     /// The gateways silent for longer than the limit at `now`, in id order; they are forgotten.
     pub fn silent(&mut self, now: Instant) -> Vec<BusId> {
+        self.check(now).silent
+    }
+
+    /// As [`Self::silent`], but when every gateway (two or more) is silent at once, the sim
+    /// itself most likely read no beat (live: a starved loop dropped 98 of 100 players). Nobody
+    /// goes then; each gets one more window, and if none beats in it, all go at the next check.
+    /// The world director keeps its sims the same way (`SimRegistry::drop_silent`).
+    pub fn check(&mut self, now: Instant) -> SilenceCheck {
         let silent: Vec<BusId> = self
             .gateways
             .iter()
             .filter(|(_, seen)| now.saturating_duration_since(seen.last_seen) > self.silence)
             .map(|(id, _)| id.clone())
             .collect();
+        let all = self.gateways.len() >= 2 && silent.len() == self.gateways.len();
+        if all && !self.held_all {
+            self.held_all = true;
+            for seen in self.gateways.values_mut() {
+                seen.last_seen = now;
+            }
+            return SilenceCheck {
+                silent: Vec::new(),
+                held_all: true,
+            };
+        }
         for id in &silent {
             self.gateways.remove(id);
         }
-        silent
+        if self.gateways.is_empty() {
+            self.held_all = false;
+        }
+        SilenceCheck {
+            silent,
+            held_all: false,
+        }
     }
 }
 
@@ -140,6 +179,102 @@ mod tests {
         assert!(!gateways.beat(&beat("gw-1", STARTED_AT_MS), start));
         gateways.joined(&id("gw-2"), start);
         let after = start + INTERVAL * MISSES + INTERVAL;
+        // A live third gateway, so this is not the all-silent case.
+        gateways.beat(&beat("gw-3", STARTED_AT_MS), after);
         assert_eq!(gateways.silent(after), vec![id("gw-1"), id("gw-2")]);
+    }
+
+    #[test]
+    fn all_gateways_silent_at_once_get_one_more_window() {
+        let start = Instant::now();
+        let silence = heartbeat_silence(INTERVAL, MISSES);
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        for name in ["gw-1", "gw-2", "gw-3"] {
+            gateways.beat(&beat(name, STARTED_AT_MS), start);
+        }
+        let first = start + silence + INTERVAL;
+        assert_eq!(
+            gateways.check(first),
+            SilenceCheck {
+                silent: Vec::new(),
+                held_all: true
+            }
+        );
+        // Still inside the extra window.
+        assert!(gateways.silent(first + silence).is_empty());
+        let second = first + silence + INTERVAL;
+        assert_eq!(
+            gateways.check(second),
+            SilenceCheck {
+                silent: vec![id("gw-1"), id("gw-2"), id("gw-3")],
+                held_all: false
+            },
+            "a real outage still drops them after one more window"
+        );
+        assert!(gateways.silent(second + silence + INTERVAL).is_empty());
+    }
+
+    #[test]
+    fn a_beat_in_the_extra_window_keeps_the_others_on_their_own_limit() {
+        let start = Instant::now();
+        let silence = heartbeat_silence(INTERVAL, MISSES);
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), start);
+        gateways.beat(&beat("gw-2", STARTED_AT_MS), start);
+        let first = start + silence + INTERVAL;
+        assert!(gateways.silent(first).is_empty());
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), first + INTERVAL);
+        assert_eq!(
+            gateways.silent(first + silence + INTERVAL),
+            vec![id("gw-2")]
+        );
+    }
+
+    #[test]
+    fn one_silent_gateway_of_three_is_dropped() {
+        let start = Instant::now();
+        let silence = heartbeat_silence(INTERVAL, MISSES);
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        for name in ["gw-1", "gw-2", "gw-3"] {
+            gateways.beat(&beat(name, STARTED_AT_MS), start);
+        }
+        let later = start + silence + INTERVAL;
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), later);
+        gateways.beat(&beat("gw-3", STARTED_AT_MS), later);
+        assert_eq!(
+            gateways.check(later),
+            SilenceCheck {
+                silent: vec![id("gw-2")],
+                held_all: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_restart_is_seen_after_all_were_held() {
+        let start = Instant::now();
+        let silence = heartbeat_silence(INTERVAL, MISSES);
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), start);
+        gateways.beat(&beat("gw-2", STARTED_AT_MS), start);
+        let first = start + silence + INTERVAL;
+        assert!(gateways.check(first).held_all);
+        assert!(!gateways.beat(&beat("gw-1", STARTED_AT_MS), first));
+        assert!(gateways.beat(&beat("gw-2", STARTED_AT_MS + 1), first));
+    }
+
+    #[test]
+    fn one_gateway_alone_is_dropped_as_before() {
+        let start = Instant::now();
+        let silence = heartbeat_silence(INTERVAL, MISSES);
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), start);
+        assert_eq!(
+            gateways.check(start + silence + INTERVAL),
+            SilenceCheck {
+                silent: vec![id("gw-1")],
+                held_all: false
+            }
+        );
     }
 }

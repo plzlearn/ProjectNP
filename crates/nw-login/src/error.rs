@@ -40,6 +40,32 @@ pub enum ApiError {
     /// The username is taken.
     #[error("username is already registered")]
     UsernameTaken,
+    /// Undying: the old sign-in paths while the server needs the authenticator step.
+    #[error(
+        "This server needs the new launcher with authenticator sign-in. Please update your launcher."
+    )]
+    UpdateLauncher,
+    /// Undying: wrong, too old or used authenticator or recovery code.
+    #[error("that code is wrong or was used already")]
+    InvalidCode,
+    /// Undying: the pending sign-in is unknown, expired, used, or from another address.
+    #[error("this sign-in expired; enter your password again")]
+    PendingExpired,
+    /// Undying: too many wrong codes.
+    #[error("too many wrong codes; try again in {minutes} minutes")]
+    SecondFactorLocked {
+        /// Minutes until the lock ends.
+        minutes: u64,
+    },
+    /// Undying: the email is not a valid address.
+    #[error("enter a valid email address")]
+    InvalidEmail,
+    /// Undying: the email is already registered.
+    #[error("that email address is already registered")]
+    EmailTaken,
+    /// Undying: the password is too easy to guess.
+    #[error("that password is too easy to guess; use a longer one with more different characters")]
+    WeakPassword,
     /// The character name is taken.
     #[error("that character name is taken")]
     CharacterNameTaken,
@@ -85,8 +111,14 @@ impl ApiError {
     /// HTTP status of the error.
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest | Self::InvalidName(_) => StatusCode::BAD_REQUEST,
-            Self::InvalidCredentials | Self::NoSession => StatusCode::UNAUTHORIZED,
+            Self::BadRequest | Self::InvalidName(_) | Self::InvalidEmail | Self::WeakPassword => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::InvalidCredentials
+            | Self::NoSession
+            | Self::InvalidCode
+            | Self::PendingExpired => StatusCode::UNAUTHORIZED,
+            Self::UpdateLauncher => StatusCode::UPGRADE_REQUIRED,
             Self::Banned | Self::RegistrationClosed | Self::NotGuildMember | Self::NotAllowed => {
                 StatusCode::FORBIDDEN
             }
@@ -96,10 +128,11 @@ impl ApiError {
             | Self::UnknownCharacter
             | Self::UnknownTicket
             | Self::UnknownRoute => StatusCode::NOT_FOUND,
-            Self::UsernameTaken | Self::CharacterNameTaken | Self::CharacterLimit => {
-                StatusCode::CONFLICT
-            }
-            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::UsernameTaken
+            | Self::EmailTaken
+            | Self::CharacterNameTaken
+            | Self::CharacterLimit => StatusCode::CONFLICT,
+            Self::RateLimited | Self::SecondFactorLocked { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::UnknownHost => StatusCode::MISDIRECTED_REQUEST,
             Self::Discord => StatusCode::BAD_GATEWAY,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -119,6 +152,13 @@ impl ApiError {
             Self::RegistrationClosed => "registration_closed",
             Self::WrongMode => "wrong_mode",
             Self::UsernameTaken => "username_taken",
+            Self::InvalidEmail => "invalid_email",
+            Self::UpdateLauncher => "update_launcher",
+            Self::InvalidCode => "invalid_code",
+            Self::PendingExpired => "pending_expired",
+            Self::SecondFactorLocked { .. } => "second_factor_locked",
+            Self::EmailTaken => "email_taken",
+            Self::WeakPassword => "weak_password",
             Self::CharacterNameTaken => "character_name_taken",
             Self::CharacterLimit => "character_limit",
             Self::UnknownWorld => "unknown_world",
@@ -145,6 +185,7 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::DuplicateUsername => Self::UsernameTaken,
+            StoreError::DuplicateEmail => Self::EmailTaken,
             StoreError::DuplicateCharacterName => Self::CharacterNameTaken,
             StoreError::UnknownWorld => Self::UnknownWorld,
             StoreError::Unavailable(source) => {
@@ -180,6 +221,13 @@ mod tests {
             ApiError::RegistrationClosed,
             ApiError::WrongMode,
             ApiError::UsernameTaken,
+            ApiError::InvalidEmail,
+            ApiError::UpdateLauncher,
+            ApiError::InvalidCode,
+            ApiError::PendingExpired,
+            ApiError::SecondFactorLocked { minutes: 15 },
+            ApiError::EmailTaken,
+            ApiError::WeakPassword,
             ApiError::CharacterNameTaken,
             ApiError::CharacterLimit,
             ApiError::UnknownWorld,

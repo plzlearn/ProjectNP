@@ -309,6 +309,51 @@ fn on_account<T>(
         })
 }
 
+/// Undying (T003/T089): `blighted-admin maintenance` could not be sent.
+#[derive(Debug, thiserror::Error)]
+pub enum MaintenanceError {
+    /// The configuration cannot be used.
+    #[error(transparent)]
+    Config(#[from] AdminConfigError),
+    /// The configuration has no `[live]` (the bus and the world).
+    #[error("the configuration needs [live] with nats_url and world_id")]
+    NoLive,
+    /// The bus failed.
+    #[error("bus: {0}")]
+    Bus(String),
+    /// The runtime cannot start.
+    #[error("runtime")]
+    Io(#[source] std::io::Error),
+}
+
+/// Undying: sends every sim of the `[live]` world the maintenance notice: a countdown of
+/// `minutes` (with `text` on each announcement), or its cancel when `minutes` is `None`.
+pub fn maintenance(
+    config_path: &Path,
+    minutes: Option<u32>,
+    text: Option<String>,
+) -> Result<(), MaintenanceError> {
+    let config = load_admin_config(config_path)?;
+    let live = config.live.ok_or(MaintenanceError::NoLive)?;
+    let notice = nw_bus::MaintenanceNotice {
+        minutes,
+        text,
+        by: "admin".to_owned(),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(MaintenanceError::Io)?
+        .block_on(async {
+            let bus_error = |error: nw_bus::BusError| MaintenanceError::Bus(error.to_string());
+            let bus = nw_bus::Bus::connect(&live.nats_url).await.map_err(bus_error)?;
+            bus.publish(nw_bus::subject::sims_maintenance(live.world_id), &notice)
+                .await
+                .map_err(bus_error)?;
+            bus.flush().await.map_err(bus_error)
+        })
+}
+
 /// Gives the account named `username` the rank `rank`, or removes its rank when `rank` is
 /// `None` (`blighted-admin grant-rank` / `revoke-rank`). Returns `false` when there was no rank
 /// to remove.
@@ -335,6 +380,107 @@ pub fn give_marks(
 ) -> Result<nw_db::Wallet, AccountCommandError> {
     on_account(config_path, username, async |pool, account| {
         nw_db::give_marks(pool, account, amount).await
+    })
+}
+
+/// Undying(T229): runs `job` on the staff store of `config` (the global database of
+/// `[access]`, the world database of `[staff]`, the world of `[live]`) and the global database.
+fn on_staff<T>(
+    config_path: &Path,
+    job: impl AsyncFnOnce(&Staff, &PgPool) -> Result<T, nw_db::DbError>,
+) -> Result<T, AccountCommandError> {
+    let config = load_admin_config(config_path)?;
+    let (database, password_env) = config
+        .access
+        .as_ref()
+        .and_then(|access| {
+            access
+                .global_database
+                .as_ref()
+                .zip(access.global_database_password_env.as_ref())
+        })
+        .ok_or(AccountCommandError::NoDatabase)?;
+    let (Some(staff), Some(live)) = (&config.staff, &config.live) else {
+        return Err(AccountCommandError::NoDatabase);
+    };
+    let password = std::env::var(password_env)
+        .map_err(|_| AccountCommandError::MissingSecret(password_env.clone()))?;
+    let world_password = std::env::var(&staff.world_database_password_env).map_err(|_| {
+        AccountCommandError::MissingSecret(staff.world_database_password_env.clone())
+    })?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(AccountCommandError::Io)?
+        .block_on(async {
+            let database_error =
+                |error: &dyn std::fmt::Display| AccountCommandError::Database(error.to_string());
+            let global = nw_db::connect(database, &password)
+                .await
+                .map_err(|error| database_error(&error))?;
+            let world = nw_db::connect(&staff.world_database, &world_password)
+                .await
+                .map_err(|error| database_error(&error))?;
+            let store = Staff::new(
+                live.world_id,
+                StaffStore::Postgres {
+                    global: global.clone(),
+                    world,
+                },
+            );
+            job(&store, &global)
+                .await
+                .map_err(|error| database_error(&error))
+        })
+}
+
+/// Undying(T229): the player reports of `filter`, newest first (`blighted-admin reports`).
+pub fn list_reports(
+    config_path: &Path,
+    filter: &crate::staff::ReportFilter,
+) -> Result<Vec<crate::staff::ReportView>, AccountCommandError> {
+    on_staff(config_path, async |staff, _| staff.reports(filter).await)
+}
+
+/// What `blighted-admin close-report` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportClose {
+    /// The report is closed now.
+    Closed,
+    /// It was closed before; the first close stays.
+    ClosedBefore,
+    /// There is no such report.
+    NoSuchReport,
+    /// `--by` names no account.
+    UnknownStaff,
+}
+
+/// Undying(T229): closes player report `id` with `outcome`, by the account named `by` (`None`:
+/// no account, as the local mode's close) (`blighted-admin close-report`).
+pub fn close_report(
+    config_path: &Path,
+    id: i64,
+    by: Option<&str>,
+    outcome: &str,
+) -> Result<ReportClose, AccountCommandError> {
+    let by = by.map(|name| name.trim().to_owned());
+    let outcome = outcome.trim().to_owned();
+    on_staff(config_path, async |staff, global| {
+        let account = match &by {
+            Some(name) => match nw_db::account_by_login_name(global, name).await? {
+                Some(account) => Some(account.id),
+                None => return Ok(ReportClose::UnknownStaff),
+            },
+            None => None,
+        };
+        if staff.report(id).await?.is_none() {
+            return Ok(ReportClose::NoSuchReport);
+        }
+        Ok(if staff.close_report(id, account, &outcome).await? {
+            ReportClose::Closed
+        } else {
+            ReportClose::ClosedBefore
+        })
     })
 }
 

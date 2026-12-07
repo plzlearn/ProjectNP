@@ -84,6 +84,8 @@ readonly LOGIN_FAIL_LIMIT=50000
 readonly GATEWAY_WORKERS=12
 readonly GATEWAY_MAX_CONNECTIONS=12000
 readonly HANDSHAKES_PER_IP_PER_SECOND=1000
+# Undying (T383): every bot comes from this one address; the committed limit is 8.
+readonly CONNECTIONS_PER_IP=12000
 # The sim joins after the director runs; the gateway starts after the sim has its cells.
 readonly DIRECTOR_START_S=2
 readonly SIM_START_S=8
@@ -249,6 +251,7 @@ start_server gateway env NW_GATEWAY_WORKERS="$GATEWAY_WORKERS" \
   NW_GATEWAY_METRICS_LISTEN="$GATEWAY_METRICS_LISTEN" \
   NW_GATEWAY_LIMITS__MAX_CONNECTIONS="$GATEWAY_MAX_CONNECTIONS" \
   NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND="$HANDSHAKES_PER_IP_PER_SECOND" \
+  NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP="$CONNECTIONS_PER_IP" \
   "$BIN/rep-gateway" serve
 
 echo "$sims sims run; logs in $LOG_DIR. Open $PANEL_URL. Ctrl-C stops everything."

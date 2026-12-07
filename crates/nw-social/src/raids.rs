@@ -577,7 +577,8 @@ impl SocialWorld {
     /// The group entity of the raid group of `character`; `None` outside a raid.
     pub(crate) fn own_raid_group_entity(&self, character: Uuid) -> Option<(Uuid, GroupDataState)> {
         let (raid, group) = self.raid_seat(character)?;
-        self.raid_group_entity(raid, group)
+        let (id, state) = self.raid_group_entity(raid, group)?;
+        Some((id, crate::views::without_own_position(state, character)))
     }
 
     /// The raid entity of `character` with the raid's other groups; `None` outside a raid.
@@ -587,6 +588,15 @@ impl SocialWorld {
             .filter_map(|index| u8::try_from(index).ok())
             .filter(|index| *index != own)
             .filter_map(|index| self.raid_group_entity(raid, index))
+            .map(|(id, mut state)| {
+                // The other groups' member positions are not sent: a move would resend the
+                // whole raid view to every member.
+                for place in &mut state.places {
+                    place.position_absolute = None;
+                    place.position_relative = None;
+                }
+                (id, state)
+            })
             .collect();
         let members = u8::try_from(raid.seats.len()).unwrap_or(u8::MAX);
         Some(RaidView {

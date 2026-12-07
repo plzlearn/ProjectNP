@@ -142,6 +142,13 @@ pub trait Ground {
     fn closed_by_walk_map_sized(&self, feet: Position, _radius_m: f32) -> bool {
         self.closed_by_walk_map(feet)
     }
+
+    /// Undying (T390): the body radius that [`Self::no_stand`] and
+    /// [`Self::closed_by_walk_map`] answer for, m: the walk map closes the places this near a
+    /// solid or a ledge. [`crate::walk_map::MOB_BODY`]'s where the ground has no map.
+    fn walk_radius_m(&self) -> f32 {
+        crate::walk_map::MOB_BODY.radius_m
+    }
 }
 
 /// The ground a reference names.
@@ -193,6 +200,10 @@ impl<T: Ground + ?Sized> Ground for &T {
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
         (**self).closed_by_walk_map_sized(feet, radius_m)
     }
+
+    fn walk_radius_m(&self) -> f32 {
+        (**self).walk_radius_m()
+    }
 }
 
 /// The ground a shared value holds.
@@ -243,6 +254,10 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
         (**self).closed_by_walk_map_sized(feet, radius_m)
+    }
+
+    fn walk_radius_m(&self) -> f32 {
+        (**self).walk_radius_m()
     }
 }
 

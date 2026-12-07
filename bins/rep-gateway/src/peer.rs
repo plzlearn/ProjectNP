@@ -40,6 +40,8 @@ pub struct PeerSettings {
     pub mtu: u32,
     /// Time from the first datagram to the registration response.
     pub registration_timeout_ms: u64,
+    /// Undying (T383): time from the end of the DTLS handshake to the ticket.
+    pub ticket_timeout_ms: u64,
     /// Time without a received datagram before the connection is dropped.
     pub silence_timeout_ms: u64,
     /// Time between server pings after registration.
@@ -153,6 +155,8 @@ pub struct Peer {
     carrier: Connection,
     phase: Phase,
     created_ms: u64,
+    /// When DTLS was first seen done (for `ticket_timeout_ms`).
+    established_ms: Option<u64>,
     last_received_ms: u64,
     last_ping_ms: u64,
     /// Send times of the pings without an echo yet, oldest first.
@@ -175,6 +179,7 @@ impl Peer {
             carrier: Connection::server(now_ms),
             phase: Phase::AwaitingRegistration,
             created_ms: now_ms,
+            established_ms: None,
             last_received_ms: now_ms,
             last_ping_ms: now_ms,
             unanswered_pings: VecDeque::new(),
@@ -193,6 +198,12 @@ impl Peer {
     /// Whether DTLS is done (the handshake no longer counts against the handshake limit).
     pub fn is_established(&self) -> bool {
         self.dtls.is_established()
+    }
+
+    /// Undying (T383): whether the client has not sent its ticket yet (in the handshake or
+    /// after it); such connections have their own budget.
+    pub fn awaits_ticket(&self) -> bool {
+        self.phase == Phase::AwaitingRegistration
     }
 
     /// The connection id given to [`Peer::new`].
@@ -230,6 +241,9 @@ impl Peer {
             self.accept_datagram(now_ms)?;
         }
         let plaintexts = self.dtls.receive(datagram)?;
+        if self.established_ms.is_none() && self.dtls.is_established() {
+            self.established_ms = Some(now_ms);
+        }
         if established && !plaintexts.is_empty() {
             self.accept_datagram(now_ms)?;
         }
@@ -430,6 +444,15 @@ impl Peer {
         {
             return Err(PeerError::RegistrationTimeout);
         }
+        // Undying (T383): a finished handshake with no ticket keeps its place only
+        // `ticket_timeout_ms`.
+        if self.phase == Phase::AwaitingRegistration
+            && self
+                .established_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) >= self.settings.ticket_timeout_ms)
+        {
+            return Err(PeerError::RegistrationTimeout);
+        }
         if now_ms.saturating_sub(self.last_received_ms) >= self.settings.silence_timeout_ms {
             return Err(PeerError::Silent);
         }
@@ -486,6 +509,7 @@ mod tests {
     const SETTINGS: PeerSettings = PeerSettings {
         mtu: MTU,
         registration_timeout_ms: 10_000,
+        ticket_timeout_ms: 5_000,
         silence_timeout_ms: 10_000,
         ping_interval_ms: 1000,
         datagrams_per_second: 400,
@@ -911,6 +935,49 @@ mod tests {
                 .any(|event| matches!(event, RepEvent::Closed { .. }))
         );
         assert!(peer.is_finished());
+    }
+
+    #[test]
+    fn a_finished_handshake_without_a_ticket_times_out_sooner() {
+        let (mut client, mut peer) = sides(SETTINGS);
+        let mut now = START_MS;
+        // Only the handshake: the client's datagrams go in until the gateway's DTLS is done,
+        // and the gateway's last flight never reaches the client, so no ticket comes.
+        for _ in 0..ROUNDS {
+            now += STEP_MS;
+            for datagram in client.poll(now).expect("client poll") {
+                assert!(peer.receive(now, &datagram).expect("receive").is_empty());
+            }
+            if peer.is_established() {
+                break;
+            }
+            for datagram in peer.poll(now).expect("peer poll") {
+                client.receive(now, &datagram).expect("client receive");
+            }
+        }
+        assert!(peer.is_established() && peer.awaits_ticket());
+        assert!(SETTINGS.ticket_timeout_ms < SETTINGS.registration_timeout_ms);
+        assert!(!matches!(
+            peer.poll(now + SETTINGS.ticket_timeout_ms - STEP_MS),
+            Err(PeerError::RegistrationTimeout)
+        ));
+        assert!(matches!(
+            peer.poll(now + SETTINGS.ticket_timeout_ms),
+            Err(PeerError::RegistrationTimeout)
+        ));
+    }
+
+    #[test]
+    fn a_connection_with_its_ticket_is_not_held_to_the_ticket_time() {
+        let (mut client, mut peer) = sides(SETTINGS);
+        let (_, _, now) = run(&mut client, &mut peer, START_MS, Ok(record()), |events| {
+            status(events).is_some()
+        });
+        assert!(!peer.awaits_ticket());
+        assert!(!matches!(
+            peer.poll(now + SETTINGS.ticket_timeout_ms),
+            Err(PeerError::RegistrationTimeout)
+        ));
     }
 
     #[test]

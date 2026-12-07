@@ -4,8 +4,8 @@
 
 use nw_bus::{
     BusId, CoinTransfer, CompanyAnswer, GroupEntityDelivery, GroupFinderEntityDelivery,
-    OwnStateDelivery, RaidEntityDelivery, RaidInviteAnswer, SocialDelivery, TownProjectAnswer,
-    UpkeepAnswer,
+    GroupFinderStart, OwnStateDelivery, RaidEntityDelivery, RaidInviteAnswer, SocialDelivery,
+    TownProjectAnswer, UpkeepAnswer,
 };
 use nw_db::{
     CoinReturn, Company, CompanyInvite, CompanyMember, LinkKind, PlayerRaidRecord, PlayerReport,
@@ -126,6 +126,13 @@ pub enum Effect {
         sim: BusId,
         /// The answer.
         answer: CompanyAnswer,
+    },
+    /// Undying (T042): tell a member's sim that its Group Finder lobby became a group.
+    GroupFinderStarted {
+        /// The sim that has the member.
+        sim: BusId,
+        /// The start.
+        start: GroupFinderStart,
     },
     /// Tell the player's sim whether its town project start or cancel was done.
     TownProjectAnswered {

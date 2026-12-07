@@ -53,13 +53,16 @@ const INTRO_LIMIT_MS: u64 = 72_300;
 /// Play` 13.749 s (`09a_m12_fightmedusa-Garden-of-the-Gorgon` 238.158 -> 251.907 s; Unknown as
 /// Alecksi's); Asena's (`QuestWolf`) `Intro 0.1 - Play` 0.684 s (`quest_18018-The-Wolf-s-Den`
 /// 1294.927 -> 1295.611 s, the end of `_Wave 1 - Intro` too; live 2026-11-25 16:03-16:07Z no
-/// tree of ours sent it and the trial stayed in its intro after her death).
-const INTRO_EVENT_AFTER_MS: [(&str, u64); 5] = [
+/// tree of ours sent it and the trial stayed in its intro after her death); the Starstone
+/// Barrows boss's `Intro 1 - Play` 21.70 s (`EXP-Starstone-Barrows` 820.502 -> 842.2 s) and
+/// 21.665 s (`starstone_barrows_group_run_2` 1305.100 -> 1326.765 s).
+const INTRO_EVENT_AFTER_MS: [(&str, u64); 6] = [
     ("FL_Mammoth_Boss_DG_FirstLight_01", 2_667),
     ("Evil_Knight_Heavy_CommanderLoth_Boss", 7_002),
     ("Trial_Quest_Dracula_Boss_Alecksi", 7_052),
     ("FL_Medusa", 13_749),
     ("Werewolf_Asena_MSQ_Pt2", 684),
+    ("AncientGuardian_Heavy_Boss_Named_DG_Everfall_00", 21_700),
 ];
 /// The game modes whose bosses take these rules: the expeditions and the trials (their ids
 /// start so).

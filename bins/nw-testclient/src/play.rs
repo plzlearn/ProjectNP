@@ -210,6 +210,67 @@ const SWING_INTERVAL: Duration = Duration::from_millis(600);
 const REACH_M: f32 = 2.5;
 /// How near the bot walks up to a mob before it swings, metres.
 const STAND_OFF_M: f32 = REACH_M / 2.0;
+/// Undying (T390): the place `side_m` metres round `target` from `own` (to the left looking at
+/// the target when above 0), as far from it as `own` is: a strafing bot stays in reach; none
+/// when the two stand on one spot.
+fn strafe_place(own: Position, target: Position, side_m: f32) -> Option<Position> {
+    let (dx, dy) = (own.x - target.x, own.y - target.y);
+    let distance = dx.hypot(dy);
+    (distance > f32::EPSILON).then(|| {
+        // Turning own about the target by the arc's angle; positive turns toward the left of
+        // a bot looking at its target (counterclockwise from the target, seen from above).
+        let (sin, cos) = (-side_m / distance).sin_cos();
+        Position {
+            x: target.x + dx * cos - dy * sin,
+            y: target.y + dx * sin + dy * cos,
+            z: own.z,
+        }
+    })
+}
+
+/// Undying (T390): a duel in turns ([`crate::combat_ledger::duel_run`]): each bot swings for
+/// this long, then runs for as long.
+const DUEL_TURN: Duration = Duration::from_secs(20);
+/// Undying (T390): the swinging bot of a duel in turns swings when its foe is this near: inside
+/// the 1H sword light's shape (its path reaches about 1.06 m ahead and 1.07 m to the side, its
+/// capsule 0.3 m, a player's 0.4 m).
+const DUEL_SWING_REACH_M: f32 = 1.5;
+/// Undying (T390): the running bot of a duel in turns runs across the front of the swinging
+/// one, this far ahead of it and this far to each side.
+const DUEL_RUN_AHEAD_M: f32 = 1.0;
+const DUEL_RUN_SIDE_M: f32 = 3.0;
+/// Undying (T390): the running bot turns at its end point this near, metres, or after this long.
+const DUEL_RUN_TURN_M: f32 = 0.6;
+const DUEL_RUN_LONGEST: Duration = Duration::from_secs(3);
+
+/// Undying (T390): whether the bot of seat `seat` swings (else runs) at `since` in a duel in
+/// turns: seat 0 swings first.
+fn duel_swings(seat: usize, since: Duration) -> bool {
+    (since.as_secs() / DUEL_TURN.as_secs()) % 2 == (seat % 2) as u64
+}
+
+/// Undying (T390): the direction from the bot at `swinger` to the one at `runner` (a unit
+/// vector, east and north), which a running turn keeps; none when the two stand on one spot.
+fn run_axis(swinger: Position, runner: Position) -> Option<[f32; 2]> {
+    let (dx, dy) = (runner.x - swinger.x, runner.y - swinger.y);
+    let distance = dx.hypot(dy);
+    (distance > f32::EPSILON).then(|| [dx / distance, dy / distance])
+}
+
+/// Undying (T390): where the running bot runs next, across the front of the bot at `swinger`:
+/// [`DUEL_RUN_AHEAD_M`] along `axis` ([`run_axis`]) and [`DUEL_RUN_SIDE_M`] to side `side` (1 or
+/// -1) of it, so that its way from one side to the other passes the swinger that near.
+fn run_past_place(swinger: Position, [ux, uy]: [f32; 2], side: f32) -> Position {
+    Position {
+        x: swinger.x + ux * DUEL_RUN_AHEAD_M - uy * DUEL_RUN_SIDE_M * side,
+        y: swinger.y + uy * DUEL_RUN_AHEAD_M + ux * DUEL_RUN_SIDE_M * side,
+        z: swinger.z,
+    }
+}
+
+/// Undying (T390): how far a moving bot ([`crate::combat_ledger::moving`]) steps sideways
+/// across its target at each swing, metres; it swings while it steps.
+const STRAFE_STEP_M: f32 = 1.5;
 /// How far inside the edge of its fight area the bot stays at the least, metres.
 const AREA_EDGE_M: f32 = 0.1;
 /// The level of the mobs the bot spawns for a kill step.
@@ -1540,6 +1601,17 @@ struct Player {
     actions: Vec<String>,
     plays: Vec<QuestPlay>,
     last_swing: Option<Duration>,
+    /// Undying (T390): the side of a moving bot's next sideways step, 1 or -1.
+    strafe_side: f32,
+    /// Undying (T390): its 2071 count already in the combat ledger, and whether its own number
+    /// is there.
+    dealt_noted: u64,
+    me_noted: bool,
+    /// Undying (T390): a duel in turns: the 3601 count it healed after, the axis of its running
+    /// turn ([`run_axis`]) and where it runs to, since when.
+    healed_taken: u64,
+    run_axis: Option<[f32; 2]>,
+    run_to: Option<(Position, Duration)>,
     /// When the bot last teleported to a fleeing mob of its kill.
     last_chase: Option<Duration>,
     interaction: u64,
@@ -2122,12 +2194,15 @@ impl Player {
     ) -> Result<(), RepError> {
         self.now = since;
         let played = self.play_tick(client, outcome, since);
+        self.note_combat();
         self.follow_server(since);
         if self.teleported_to.is_some() {
             // The client stands at its loading screen until the server moved it.
             self.mover.halt();
         }
         if let Some(input) = self.mover.frame(since) {
+            // Undying (T390): the attack key records it sends, in the combat ledger.
+            crate::combat_ledger::note_input(self.ledger_number(), &input);
             send_input(client, &input)?;
         }
         if let Some(body) = self.mover.place() {
@@ -2137,6 +2212,91 @@ impl Player {
         }
         self.compare.tick(since);
         played
+    }
+
+    /// Undying (T390): one tick of a duel in turns ([`crate::combat_ledger::duel_run`]): a hit
+    /// taken is healed at once (`!heal`, the bots are game masters), so the duel goes on; the
+    /// swinging bot stands, faces its foe at `target` and swings each [`SWING_INTERVAL`] while
+    /// the foe is within [`DUEL_SWING_REACH_M`]; the running bot runs across its front from side
+    /// to side ([`run_past_place`]).
+    fn duel_turn(
+        &mut self,
+        client: &mut RepClient,
+        own: Position,
+        target: nw_messages::WorldPosition,
+        since: Duration,
+    ) -> Result<(), RepError> {
+        let taken = self.combat.hits_taken();
+        if taken > self.healed_taken
+            && let Some(number) = self.combat.own_number()
+        {
+            self.healed_taken = taken;
+            say_in_area(client, number, "!heal")?;
+        }
+        let foe = Position {
+            x: target.x,
+            y: target.y,
+            z: target.z(),
+        };
+        let distance = planar([own.x, own.y, own.z], [foe.x, foe.y]);
+        if duel_swings(self.ledger_number(), since) {
+            self.run_axis = None;
+            self.run_to = None;
+            if distance > DUEL_RUN_SIDE_M + DUEL_SWING_REACH_M {
+                self.walk_toward(foe, DUEL_RUN_AHEAD_M);
+                return Ok(());
+            }
+            let look = look_at_mob(own, foe);
+            if distance <= DUEL_SWING_REACH_M
+                && self
+                    .last_swing
+                    .is_none_or(|last| since.saturating_sub(last) >= SWING_INTERVAL)
+            {
+                self.last_swing = Some(since);
+                self.swing([look.yaw, look.pitch]);
+            } else {
+                self.mover.halt();
+                self.mover.look([look.yaw, look.pitch]);
+            }
+            return Ok(());
+        }
+        // The runner turns at its end point, or when it got no nearer for a while (a wall).
+        if self.run_axis.is_none() {
+            self.run_axis = run_axis(foe, own);
+        }
+        let Some(axis) = self.run_axis else {
+            return Ok(());
+        };
+        let turn = self.run_to.is_none_or(|(to, at)| {
+            planar([own.x, own.y, own.z], [to.x, to.y]) <= DUEL_RUN_TURN_M
+                || since.saturating_sub(at) >= DUEL_RUN_LONGEST
+        });
+        if turn {
+            self.strafe_side = -self.strafe_side;
+            self.run_to = Some((run_past_place(foe, axis, self.strafe_side), since));
+        }
+        if let Some((to, _)) = self.run_to {
+            self.mover.go_to(to, 0.0);
+        }
+        Ok(())
+    }
+
+    /// Undying (T390): its number in the combat ledger: its arena seat's, else 0.
+    fn ledger_number(&self) -> usize {
+        self.arena.as_ref().map_or(0, ArenaSeat::number)
+    }
+
+    /// Undying (T390): writes its own number once and what it saw since the last tick to the
+    /// combat ledger ([`crate::combat_ledger::note_view`]), as a hunt bot does.
+    fn note_combat(&mut self) {
+        let n = self.ledger_number();
+        if !self.me_noted
+            && let Some(number) = self.combat.own_number()
+        {
+            self.me_noted = true;
+            crate::combat_ledger::note(n, format_args!("me\t{number}"));
+        }
+        crate::combat_ledger::note_view(n, &mut self.combat, &mut self.dealt_noted);
     }
 
     /// Retail mode: a dead bot asks to respawn after [`RESPAWN_WAIT`], as a player at its
@@ -4489,8 +4649,14 @@ impl Player {
             z: target.z(),
         };
         let distance = planar([own.x, own.y, own.z], [target.x, target.y]);
-        if distance > REACH_M {
-            self.walk_toward(place, STAND_OFF_M);
+        // Undying (T390): a strafing bot swings only inside the sword light's reach.
+        let reach_m = if crate::combat_ledger::moving() {
+            DUEL_SWING_REACH_M
+        } else {
+            REACH_M
+        };
+        if distance > reach_m {
+            self.walk_toward(place, STAND_OFF_M.min(reach_m / 2.0));
             return Ok(false);
         }
         if self
@@ -4501,6 +4667,17 @@ impl Player {
         }
         self.last_swing = Some(since);
         let look = look_at_mob(own, place);
+        // Undying (T390): a moving bot swings while it steps across its target, each swing to
+        // the other side (a duel's foe then is not where it stood when the swing started).
+        if crate::combat_ledger::moving()
+            && let Some(to) = strafe_place(own, place, self.strafe_side * STRAFE_STEP_M)
+        {
+            self.strafe_side = -self.strafe_side;
+            self.mover.go_to(to, 0.0);
+            self.mover.look([look.yaw, look.pitch]);
+            self.mover.press(&ATTACK_FRAMES);
+            return Ok(true);
+        }
         self.swing([look.yaw, look.pitch]);
         Ok(true)
     }
@@ -4721,6 +4898,9 @@ impl Player {
             play.target = None;
             return Ok(());
         };
+        if crate::combat_ledger::duel_run() {
+            return self.duel_turn(client, own, at, since);
+        }
         let target = play.target.get_or_insert(MatchTarget {
             number,
             swings: 0,
@@ -5090,6 +5270,12 @@ impl Player {
             actions: Vec::new(),
             plays: Vec::new(),
             last_swing: None,
+            strafe_side: 1.0,
+            dealt_noted: 0,
+            me_noted: false,
+            healed_taken: 0,
+            run_axis: None,
+            run_to: None,
             last_chase: None,
             interaction: 0,
             activities: activities.into(),
@@ -5452,6 +5638,83 @@ mod tests {
             !stays_in_fight_area(area, None, Some(under)),
             "a floor under the area"
         );
+    }
+
+    /// Undying (T390): in a duel in turns the runner's end points lie across the swinger's
+    /// front, one on each side, and the two seats swap each turn.
+    #[test]
+    fn a_duel_runner_runs_across_the_swinger_s_front_and_the_seats_take_turns() {
+        let swinger = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 30.0,
+        };
+        let runner = Position {
+            x: swinger.x + 2.0,
+            ..swinger
+        };
+        let axis = run_axis(swinger, runner).expect("an axis");
+        let left = run_past_place(swinger, axis, 1.0);
+        let right = run_past_place(swinger, axis, -1.0);
+        for (end, side) in [(left, 1.0), (right, -1.0)] {
+            assert!(
+                (end.x - swinger.x - DUEL_RUN_AHEAD_M).abs() < 1e-3,
+                "{end:?}"
+            );
+            assert!(
+                (end.y - swinger.y - side * DUEL_RUN_SIDE_M).abs() < 1e-3,
+                "{end:?}"
+            );
+        }
+        assert!(run_axis(swinger, swinger).is_none(), "one spot");
+        let first = Duration::from_secs(1);
+        let second = first + DUEL_TURN;
+        assert!(duel_swings(0, first) && !duel_swings(1, first));
+        assert!(!duel_swings(0, second) && duel_swings(1, second));
+    }
+
+    /// Undying (T390): a moving bot's step goes across the line to its foe, not toward it.
+    #[test]
+    fn a_strafe_step_goes_across_the_line_to_the_target() {
+        let own = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 30.0,
+        };
+        let target = Position {
+            x: own.x + 2.0,
+            ..own
+        };
+        let left = strafe_place(own, target, STRAFE_STEP_M).expect("a step");
+        let right = strafe_place(own, target, -STRAFE_STEP_M).expect("a step");
+        assert!(left.y > own.y && right.y < own.y, "{left:?} {right:?}");
+        assert_eq!(left.z, own.z);
+        assert!(strafe_place(own, own, STRAFE_STEP_M).is_none(), "one spot");
+    }
+
+    /// Undying (T390): a strafing bot goes round its foe, so a step keeps it in reach (duel
+    /// 1203-103602: steps straight across from 1.5 m left it 1.75 to 2.47 m away at the swing's
+    /// window, past the sword light's reach, and 7 of its 12 swings missed).
+    #[test]
+    fn a_strafe_step_keeps_the_distance_to_the_target() {
+        let target = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 30.0,
+        };
+        let own = Position {
+            x: target.x - DUEL_SWING_REACH_M,
+            ..target
+        };
+        for side in [STRAFE_STEP_M, -STRAFE_STEP_M] {
+            let to = strafe_place(own, target, side).expect("a step");
+            let distance = to.horizontal_distance(target);
+            assert!((distance - DUEL_SWING_REACH_M).abs() < 1e-3, "{distance}");
+            assert!(
+                (to.horizontal_distance(own) - side.abs()).abs() < 0.2,
+                "{to:?}"
+            );
+        }
     }
 
     /// A bot that plays `quests`, with no level data.

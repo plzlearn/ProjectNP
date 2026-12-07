@@ -269,8 +269,9 @@ impl SocialWorld {
         std::mem::take(&mut self.out)
     }
 
-    /// Takes the lotteries `draws` the database drew: the drawn declaring player gets 193, the
-    /// others their coin and 4139 `WarDecNotSelected`.
+    /// Takes the lotteries `draws` the database drew: the drawn declaring player gets 193, every
+    /// online player the war line ([`crate::territory_news`]), the others their coin and 4139
+    /// `WarDecNotSelected`.
     pub fn lotteries_drawn(&mut self, draws: Vec<LotteryDraw>, now_ms: u64) -> Vec<Effect> {
         for draw in draws {
             if let Some((winner, war)) = draw.winner {
@@ -280,6 +281,7 @@ impl SocialWorld {
                     war: *war.as_bytes(),
                 };
                 self.push(&[winner.character], SocialPush::War(won));
+                self.tell_war_declared(draw.territory, winner.company, winner.defender);
             }
             for entry in draw.refunds {
                 let lost = WarPush::RequestError {
@@ -321,6 +323,9 @@ const fn refund_of(entry: &LotteryEntry) -> CoinMove {
 mod tests {
     use nw_bus::CoinReply;
     use nw_db::{WAR_DECLARATION_COST, WarRefusal};
+    use nw_messages::social::chat::{
+        ChatChannel, ChatPush, RECEIVE_LOCALIZED_SYSTEM_MESSAGE_TYPE_INDEX,
+    };
     use nw_messages::social::war_requests::{
         DECLARATION_FAILED_TYPE_INDEX, DECLARE_WAR_TYPE_INDEX, REQUEST_ERROR_TYPE_INDEX,
         REQUEST_PENDING_TYPE_INDEX, REQUEST_SUCCESSFUL_TYPE_INDEX,
@@ -479,6 +484,27 @@ mod tests {
         };
         let effects = world.lotteries_drawn(vec![draw], NOW_MS);
         assert_eq!(pushes(&effects, REQUEST_SUCCESSFUL_TYPE_INDEX).len(), 1);
+        // Retail: every player hears the war line, attacker, territory, defender.
+        let line = pushes(&effects, RECEIVE_LOCALIZED_SYSTEM_MESSAGE_TYPE_INDEX);
+        assert_eq!(line.len(), 1);
+        assert_eq!(line[0].0.len(), 2, "both online players");
+        let SocialPush::Chat(ChatPush::LocalizedSystem {
+            message,
+            parameters,
+        }) = &line[0].1
+        else {
+            panic!("a system line");
+        };
+        assert_eq!(message.channel, ChatChannel::War.wire());
+        assert_eq!(message.body, "@ui_war_declared_chat_notification");
+        assert_eq!(
+            parameters,
+            &[
+                (0xc2ad_d5aa, "Alpha".to_owned()),
+                (0xf951_eee8, "@Windsward".to_owned()),
+                (0x5ba4_8410, "Made Up Defender".to_owned()),
+            ]
+        );
         let lost = pushes(&effects, REQUEST_ERROR_TYPE_INDEX);
         let expected = SocialPush::War(WarPush::RequestError {
             defender: *defender.as_bytes(),

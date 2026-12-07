@@ -50,6 +50,15 @@
 //!   3951 and the move back (`OPR-coral-divide2` 674.171, `OPR_TEST3` 1862.570).
 //! - A dead player asks for its respawn (1938) 8 to 30 s after its death, at one respawn point
 //!   per match (the same point id in every request of a ledger).
+//! - A reconnect goes back into the match (15 of 16 reconnects 21.7 to 27.9 s after a 271 kick
+//!   of a running or pregame match: `opr_que_and_lost` 625.0, 777.7 and 932.1 s, `opr_match_4`
+//!   153.5 to 1147.0 s (8), `opr_match_2` 157.5 and 318.4 s, `OPR_Original_map` 152.2 and
+//!   307.2 s): the 1635 of the match's level right after the login, the participant state names
+//!   the match with the same team and flags, and the participant list gets no second entry
+//!   (`opr_match_4`: 18 participants before and after the reconnects at 464.4 and 617.6 s). The
+//!   16th (`OPR_Original_map` 461.3 s, 24.1 s away)
+//!   went to the open world with a queue bar of the mode; what decides it is Unknown, so a
+//!   participant here keeps its entry until the match's end.
 //!
 //! - The capture rule (game mode helper B13, findings `2026-11-13-outpost-rush-shed-and-points.md`):
 //!   the capture point slices hold `m_captureTime` 60 s, `m_captureTimeDecreasePerPlayer` 10 s,
@@ -68,6 +77,9 @@
 //! `TimeLimit` the team with more points wins (no capture ran that long), and a tie has no
 //! winner; a team with no participant left loses; the players still in the match at the end of
 //! `Cleanup` go back; a leave of a running match bars the queue as the arena's does.
+//!
+//! Undying: a match the director opened for one player (`match_size = 1`, a solo test) does not
+//! end for its empty team ([`SimWorld::solo_test_match`]).
 //!
 //! - The outpost structures (gates, command posts, turrets, wards, storage sheds, armories and
 //!   the AI objective managers) spawn with the match, are built, upgraded, ruined and repaired
@@ -101,11 +113,13 @@ use nw_sim_core::Position;
 use self::board::Board;
 use self::capture_points::CapturePoints;
 use self::storage_shed::StorageSheds;
+use super::area_blockers::Wall;
 use super::arena_match::{
     CLEANUP_TIMER, GAME_MODE_TIMEOUT, GAME_MODE_TIMEOUT_MS, LEAVER_PENALTY_NS, PREGAME_MS,
     PREGAME_TIMER, RAID_ID_BASE, READY_BIT, WINNING_TEAM, middle_of,
 };
 use super::camps::APPLY_ALL_RESOURCES_KIND;
+use super::door_frames::DoorFrame;
 use super::game_mode_entity::team_affiliations;
 use super::game_mode_entity::{
     FIRST_LIST_VERSION, MatchEntry, MatchParticipant, PLAYING_STATUS, full, participant_lists,
@@ -118,6 +132,7 @@ use super::outpost_rush_events::{
 use super::outpost_rush_structures::{OutpostStructures, RUIN_BIT, UPGRADE_BUILDABLE_KIND};
 use super::outpost_rush_summons::SummonRun;
 use super::queue::team_spot;
+use super::siege_structures::GateDoor;
 use super::turrets::{USE_ACCEPTED, USE_REFUSED};
 use super::{Body, Player, SimWorld, unix_ns};
 
@@ -154,7 +169,7 @@ const OUTPOST_CAPTURE_COUNTS: [u32; 3] = [0x89f1_06dc, 0xf590_2307, 0x689f_c271]
 /// ([`super::outpost_rush_structures::OutpostStructures::statuses`]).
 const OUTPOST_STRUCTURE_STATUSES: [u32; 3] = [0xe691_e6e4, 0x7f98_b75e, 0x089f_87c8];
 /// The value of no team in an outpost status (Observed `ff`).
-mod board;
+pub(in crate::world) mod board;
 mod capture_points;
 mod storage_shed;
 
@@ -448,6 +463,35 @@ fn end_event(team: u8, winner: Option<u8>, board_score: u32) -> &'static str {
     }
     let steps = usize::try_from(board_score / TIER_STEP_SCORE).unwrap_or(usize::MAX);
     WIN_EVENTS[steps.min(WIN_EVENTS.len() - 1)]
+}
+
+/// How far over or under its team spot a fort's floor and its rim barriers stand, m (Inferred:
+/// the Trench barriers stand 0.3 m under the team-0 spot; on Vertical the third barrier of each
+/// fort is the lower gate, about 100 m down, and is no part of the rim).
+const FORT_FLOOR_BAND_M: f32 = 6.0;
+
+/// The fort of team `team` on `map` (Undying, T364): its team spot and its rim, the farthest of
+/// its own `barriers` within [`FORT_FLOOR_BAND_M`] of the spot's height (Trench team 0: 27.1 m).
+/// `None` when the map has no spot or no such barrier for it.
+fn fort_rim(map: &InstanceMap, barriers: &[FortBarrier], team: usize) -> Option<(Position, f32)> {
+    let [x, y, z] = map.teleports.get(team)?.position;
+    let spot = Position { x, y, z };
+    barriers
+        .iter()
+        .filter(|barrier| usize::from(barrier.team) == team)
+        .map(|barrier| {
+            let [x, y, z] = barrier.place;
+            Position { x, y, z }
+        })
+        .filter(|at| (at.z - spot.z).abs() <= FORT_FLOOR_BAND_M)
+        .map(|at| at.horizontal_distance(spot))
+        .reduce(f32::max)
+        .map(|radius_m| (spot, radius_m))
+}
+
+/// Whether `at` is in the fort of team spot `spot` and rim `radius_m` ([`fort_rim`]).
+fn in_fort(spot: Position, radius_m: f32, at: Position) -> bool {
+    at.horizontal_distance(spot) <= radius_m && (at.z - spot.z).abs() <= FORT_FLOOR_BAND_M
 }
 
 /// `TeamScores` of `scores`.
@@ -786,6 +830,68 @@ impl SimWorld {
         );
     }
 
+    /// Player `entity` came back with no seat (a reconnect, module doc): it takes its old
+    /// participant's entry, team and place and gets the match again, with no pre-game grant.
+    /// `false` when its character played no part in the match.
+    pub(super) fn rejoin_outpost_rush(&mut self, entity: Entity) -> bool {
+        let Some((number, character, eligible)) = self.world.get::<Player>(entity).map(|player| {
+            (
+                player.number,
+                *player.character.as_bytes(),
+                player.arena.queue_eligible().to_vec(),
+            )
+        }) else {
+            return false;
+        };
+        let server_ms = self.server_ms;
+        let phase = self.instance_run.as_ref().map_or(0, |run| run.phase());
+        let content = std::sync::Arc::clone(&self.content);
+        let Some(running) = self.arena_matches.outpost_rush.as_mut() else {
+            return false;
+        };
+        let Some(participant) = running
+            .participants
+            .iter_mut()
+            .find(|participant| participant.character == character)
+        else {
+            return false;
+        };
+        let old = participant.number;
+        participant.number = number;
+        participant.entity = entity;
+        let team = participant.team;
+        let lists = running.participant_lists();
+        running.list_version += 1;
+        let list_version = running.list_version;
+        let entry = MatchEntry {
+            gde_ref: running.gde_ref,
+            mode: running.crc,
+            map: running.map.map_crc,
+            phase,
+            flags: MATCH_FLAGS,
+            team,
+            list_version,
+            eligible,
+        };
+        let ended = running.state == ENDED;
+        let board = running
+            .board
+            .rejoin(old, number, entity, &content.outpost_rush_board);
+        let mode_entity = running.entity;
+        self.change_game_mode_state(mode_entity, lists);
+        self.put_match_joined(entity, entry, server_ms);
+        if !ended {
+            self.put_affiliations(entity, list_version, team_affiliations(team));
+        }
+        self.send_outpost_rush_board(board);
+        tracing::info!(
+            player = number,
+            team,
+            "player came back to the Outpost Rush match"
+        );
+        true
+    }
+
     /// Opens the match of this sim's Outpost Rush instance: its game mode entity in the
     /// pregame. `false` when this sim runs no Outpost Rush or its map has no outposts.
     fn open_outpost_rush(&mut self) -> bool {
@@ -869,6 +975,9 @@ impl SimWorld {
         let middle = middle_of(&running.map);
         let (entity, gde_ref) = self.place_game_mode_entity(MATCH_NAMESPACE, None, middle, state);
         running.entity = entity;
+        // Undying: it stands midway between the forts, past the view radius from both team
+        // spots (Trench 120 m, Vertical 160 m), so no player got the match state.
+        self.stations.show_everywhere(entity);
         running.barriers = self.spawn_fort_barriers(folder, started);
         running.baroness =
             BaronessRun::of_map(folder, self.spawn_baroness_barriers(folder, started));
@@ -1000,6 +1109,7 @@ impl SimWorld {
         if state != ENDED
             && let Some(team) = absent
             && (running.both_teams_seen || (state == PREGAME && now_ms >= ends_ms))
+            && !self.solo_test_match()
         {
             self.end_outpost_rush(Some(1 - team));
             return;
@@ -1279,6 +1389,30 @@ impl SimWorld {
         })
     }
 
+    /// Undying: the door of fort barrier `target` for player `entity` (kind 67): the client
+    /// asks the pass, as at a war gate (log 2026-12-03 00:17:54Z). A pass for its own team
+    /// while the match runs, else refused; `None` when `target` is no barrier.
+    pub(super) fn fort_barrier_door(
+        &self,
+        entity: Entity,
+        target: &[u8; RAW_ID_LEN],
+    ) -> Option<GateDoor> {
+        let running = self.arena_matches.outpost_rush.as_ref()?;
+        let barrier = running
+            .barriers
+            .iter()
+            .find(|barrier| barrier.gde_ref == *target)?;
+        let own_raid = running.raids.get(usize::from(barrier.team)).copied();
+        let own = self
+            .outpost_rush_raid_of(entity)
+            .is_some_and(|raid| Some(raid) == own_raid);
+        Some(if running.state == RUNNING && own {
+            GateDoor::Pass(DoorFrame::of_turn(barrier.place, barrier.yaw))
+        } else {
+            GateDoor::Refused
+        })
+    }
+
     /// Player `shooter` hit for `amount` with a turret it uses ([`super::turrets`]): the
     /// shooter's `DamageWithSiegeWeapons` on the war board, in its row alone, as the hit's own
     /// row already counted it in `TotalDamageDealt` and the score ([`board::Board::note_row_alone`]).
@@ -1296,6 +1430,54 @@ impl SimWorld {
             amount,
             &content.outpost_rush_board,
         );
+    }
+
+    /// Undying (T364): the participants that stand in their own fort ([`fort_rim`]), whom no
+    /// mob sees ([`SimWorld::tick_mobs`]). Owner playtest 2026-12-02 (Trench, pregame): hits of
+    /// about 1,500 and Poisoned in the team-0 fort; the level's `OR_Dryad_Archer` stands 11.1 m
+    /// from that team spot and 8 m under it (retail too: 10.8 to 13.6 m in four Trench
+    /// recordings), and its `Dryad_Charged_Ranged` puts `AI_Poison_55` on. The server has no
+    /// line of sight for mobs, so it shot up through the fort. Inferred: retail's walls and
+    /// barriers keep the fort out of the mobs' reach. Empty when no match runs here.
+    pub(super) fn outpost_rush_sheltered(&self) -> Vec<u64> {
+        let Some(running) = self.arena_matches.outpost_rush.as_ref() else {
+            return Vec::new();
+        };
+        let rims: Vec<Option<(Position, f32)>> = (0..TEAMS)
+            .map(|team| fort_rim(&running.map, &running.barriers, team))
+            .collect();
+        running
+            .participants
+            .iter()
+            .filter(|participant| {
+                let Some(Some((spot, radius_m))) = rims.get(usize::from(participant.team)) else {
+                    return false;
+                };
+                self.world.get::<Body>(participant.entity).is_some_and(|body| {
+                    in_fort(*spot, *radius_m, body.motion.position())
+                })
+            })
+            .map(|participant| participant.number)
+            .collect()
+    }
+
+    /// Undying (T476): the closed walls of the match: every fort barrier (always closed) and
+    /// every standing outpost gate ([`super::area_blockers`]).
+    pub(super) fn outpost_rush_walls(&self) -> Vec<Wall> {
+        let Some(running) = self.arena_matches.outpost_rush.as_ref() else {
+            return Vec::new();
+        };
+        running
+            .barriers
+            .iter()
+            .map(|barrier| Wall::barrier(barrier.place, barrier.yaw))
+            .chain(
+                running
+                    .structures
+                    .standing_gates()
+                    .map(|(place, yaw)| Wall::gate(place, yaw)),
+            )
+            .collect()
     }
 
     /// The raid of the team of player `entity` in the match.
@@ -1441,9 +1623,21 @@ impl SimWorld {
             })
             .collect();
         self.change_game_mode_state(entity, change);
+        // Undying earn store: each player still in the match earns.
+        let there: Vec<Entity> = players.iter().map(|(player, ..)| *player).collect();
+        let marks = self.content.shop.earn.pvp_marks;
+        self.earn_event(&there, "opr", marks, "finishing the Outpost Rush match");
         for (player, number, team, score) in players {
             self.give_mode_event(player, number, end_event(team, winner, score));
             self.put_affiliations(player, list_version, Vec::new());
+            // Undying (T202): the winners count on the Outpost Rush win boards.
+            if winner == Some(team) {
+                self.count_stat(
+                    number,
+                    crate::stats::WINS_STAT,
+                    crate::stats::OUTPOST_RUSH_MODE,
+                );
+            }
         }
         tracing::info!(?winner, "Outpost Rush match ended");
     }
@@ -1516,9 +1710,11 @@ impl SimWorld {
         self.exit_instance(entity);
     }
 
-    /// A player of the match leaves the sim (a logout or a lost connection).
+    /// A player of the match leaves the sim (a logout or a lost connection): its shed closes, it
+    /// stays a participant of its team with no queue bar, and a reconnect takes its entry again
+    /// ([`Self::rejoin_outpost_rush`], module doc).
     pub(super) fn outpost_rush_left_sim(&mut self, entity: Entity) {
-        self.drop_outpost_rush_participant(entity);
+        self.outpost_rush_shed_closed(entity, None);
     }
 }
 
@@ -1757,6 +1953,7 @@ pub(super) mod tests {
             generated: false,
             rotation: vec![map],
             rotation_span_seconds: Some(3600),
+            difficulty_progression: None,
         }
     }
 
@@ -1856,6 +2053,7 @@ pub(super) mod tests {
                     game_mode: mode.id.clone(),
                     phase: PHASE,
                     return_level: "newworld_vitaeeterna".to_owned(),
+                    return_layer: 1,
                     return_position: StoredPoint::default(),
                     activated_ns: 1,
                     mutation_difficulty: None,
@@ -2358,6 +2556,84 @@ pub(super) mod tests {
         assert_eq!((match_state.state, match_state.winner), (ENDED, Some(0)));
     }
 
+    /// The admit of a reconnect of `character` as player `number`: its stay names the match's
+    /// instance and no seat (the director keeps none).
+    pub(in crate::world) fn reconnect_admit(
+        number: u64,
+        character: Uuid,
+        game_mode: &str,
+    ) -> nw_bus::Admit {
+        let mut admit = admit_at(number, 940.0, true);
+        admit.character = character;
+        admit.progression.arena.stay = Some(InstanceStay {
+            instance: Uuid::from_u128(INSTANCE),
+            game_mode: game_mode.to_owned(),
+            phase: PHASE,
+            return_level: "newworld_vitaeeterna".to_owned(),
+            return_layer: 1,
+            return_position: StoredPoint::default(),
+            activated_ns: 1,
+            mutation_difficulty: None,
+            seat: None,
+        });
+        admit
+    }
+
+    #[test]
+    fn a_reconnect_takes_its_entry_back_with_no_queue_bar_and_the_match_goes_on() {
+        const BACK: u64 = 45;
+        let mut world = rush_sim();
+        let start_ms = START_MS + PREGAME_MS;
+        tick_at(&mut world, start_ms);
+        let second = world.player_by_number(SECOND).expect("player");
+        let character = world.world.get::<Player>(second).expect("player").character;
+        let link = crate::world::siege_structures::tests::connection_of(&world, second);
+        let departure = world.leave(&link).expect("departure");
+        let bars = departure
+            .progression
+            .map(|progression| progression.arena.queue_eligible)
+            .unwrap_or_default();
+        assert!(bars.is_empty(), "a lost connection is no leave");
+        tick_at(&mut world, start_ms + 1);
+        assert_eq!(running(&world).state, RUNNING, "team 1 keeps its away player");
+        let admit = reconnect_admit(BACK, character, &outpost_rush().id);
+        world.admit(&admit, NOW, start_ms + 2).expect("admit");
+        let back = world.player_by_number(BACK).expect("player");
+        let match_state = running(&world);
+        assert_eq!(match_state.participants.len(), 2, "no second entry");
+        assert_eq!(match_state.team_of(BACK), Some(1));
+        assert!(match_state.of(SECOND).is_none());
+        assert_eq!(
+            world
+                .arena_matches
+                .raid_seat_of(BACK)
+                .map(|(raid, _)| raid),
+            Some(match_state.raids[1]),
+            "the team raid again"
+        );
+        let joined = world
+            .world
+            .get::<Player>(back)
+            .expect("player")
+            .extra_members
+            .iter()
+            .any(|member| matches!(&member.state, MemberState::GameModeParticipant(state) if state.last_team == Some(1)));
+        assert!(joined, "the participant state names the match and the team");
+    }
+
+    #[test]
+    fn a_solo_test_match_runs_with_one_team() {
+        let mut world = rush_sim();
+        if let Some(run) = world.instance_run.as_mut() {
+            run.members.truncate(1);
+        }
+        let second = world.player_by_number(SECOND).expect("player");
+        world.leave_outpost_rush(second);
+        tick_at(&mut world, START_MS + PREGAME_MS);
+        tick_at(&mut world, START_MS + PREGAME_MS + 1);
+        assert_eq!(running(&world).state, RUNNING, "no win for the empty team");
+    }
+
     #[test]
     fn the_time_limit_gives_the_match_to_the_leader_and_a_tie_to_no_team() {
         let mut world = rush_sim();
@@ -2558,5 +2834,34 @@ pub(super) mod tests {
             None,
             "no armory"
         );
+    }
+
+    #[test]
+    fn a_player_in_its_own_fort_is_out_of_the_mobs_sight() {
+        let mut world = rush_sim();
+        let rim = fort_rim(&outpost_rush().map, &running(&world).barriers, 0).expect("rim");
+        assert!((rim.1 - 27.1).abs() < 0.1, "Trench team 0 rim {}", rim.1);
+        let spot = Position {
+            x: 931.25,
+            y: 983.38,
+            z: 49.75,
+        };
+        let first = world.player_by_number(FIRST).expect("player");
+        let second = world.player_by_number(SECOND).expect("player");
+        world.place_player(first, spot, None, Placement::Drop, NOW);
+        world.place_player(second, spot, None, Placement::Drop, NOW);
+        let sheltered = world.outpost_rush_sheltered();
+        assert!(sheltered.contains(&FIRST), "in its own fort");
+        assert!(!sheltered.contains(&SECOND), "the other team's fort");
+        // Under the fort, where the Trench archer stands: no shelter.
+        let under = Position {
+            x: 939.3,
+            y: 991.0,
+            z: 41.9,
+        };
+        world.place_player(first, under, None, Placement::Drop, NOW);
+        assert!(!world.outpost_rush_sheltered().contains(&FIRST));
+        stand_in_outpost(&mut world, FIRST, 0);
+        assert!(!world.outpost_rush_sheltered().contains(&FIRST), "at an outpost");
     }
 }

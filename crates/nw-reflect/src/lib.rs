@@ -39,5 +39,5 @@ pub use type_index::{
     REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX, REGISTRATION_RESPONSE_MSG_TYPE_INDEX,
     START_MOVEMENT_COMMUNICATION_MSG_TYPE_INDEX, TIME_SYNCH_MSG_TYPE_INDEX, TypeId, TypeIndexError,
     TypeIndexPrefix, decode_type_id, decode_type_index_prefix, encode_type_id,
-    encode_type_index_prefix,
+    encode_type_id_into, encode_type_index_prefix, encode_type_index_prefix_into,
 };

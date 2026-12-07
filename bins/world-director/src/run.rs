@@ -69,6 +69,14 @@ pub enum RunError {
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
+    /// Undying: an area map does not fit the level.
+    #[error("config value `area_maps`: the map for {sims} sims {reason}")]
+    AreaMap {
+        /// Its count of sims.
+        sims: usize,
+        /// How it does not fit.
+        reason: String,
+    },
 }
 
 /// Longest wait for a connection of the global database (the admin ranks).
@@ -95,6 +103,8 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         level: config.level.clone(),
         starts: config.starts(&world_file)?,
         grid: CellGrid::of_level(&world_file.level, config.cell_size_m)?,
+        stripe_borders_m: config.stripe_borders_m.clone(),
+        area_maps: config.area_maps.clone(),
         admit_timeout: Duration::from_millis(config.admit_timeout_ms),
         heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
         heartbeat_misses: config.heartbeat_misses,
@@ -103,7 +113,18 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             settings.invasion_territories = invasion_territories(&layout);
             settings
         }),
+        tutorial_skip: config.tutorial_skip.clone(),
+        layers: config.layers.settings(),
     };
+    // Undying: an area map must cover the level exactly.
+    for map in &settings.area_maps {
+        if let Some(reason) = map.misfit(&settings.grid) {
+            return Err(RunError::AreaMap {
+                sims: map.sims,
+                reason,
+            });
+        }
+    }
     // The heights are needed only for the start position.
     drop(world_file);
     tokio::runtime::Builder::new_multi_thread()
@@ -178,6 +199,11 @@ fn instance_settings(config: &InstancesConfig, war_forts: WarForts) -> InstanceS
             random_dungeon: MatchSettings::random_dungeon(
                 config.random_dungeon.match_size,
                 Duration::from_millis(config.random_dungeon.accept_timeout_ms),
+            )
+            .with_fill_wait(
+                config
+                    .small_group_entry
+                    .then(|| Duration::from_millis(config.small_group_wait_ms)),
             ),
         },
         war_forts,

@@ -44,9 +44,10 @@ use super::gear::Gear;
 use super::hit_shape::PLAYER_CAPSULE;
 use super::points::Attributes;
 use super::progression::Masteries;
+use super::attack::{Aim, Vitals};
 use super::projectile::{AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, meets_head};
 use super::spell_areas::SpellArea;
-use super::status_effects::StatusEffects;
+use super::status_effects::{Application, StatusEffects};
 use super::turrets::{GROUND_STEP_M, ground_along, point_on};
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -90,6 +91,33 @@ const PASSING_TESTS: [&str; 3] = [
 /// at 79.792 s, the 0.333 s of the cast fragment's `CAGE-CastSpell` clip). It holds once the
 /// chain cast a spell.
 const SPELL_PLACED_TEST: &str = "ActionConditionSpellSpawnLocationState";
+/// Undying (skillb): the test that picks the upper-body form of Net Shot and Social Distancing
+/// (`IfAnalogInput`). Observed (1,217 ledgers, the move keys of the press record): Net Shot's
+/// full-body `8/4466` in 0 of 258 presses with the forward key and 4 of 37 with a side key alone,
+/// against 100 of 151 with the back key and 76 of 96 with none; Social Distancing's `8/2235` in 3
+/// of 134 forward, 0 of 5 side, 51 of 58 back (with or without a side key), 26 of 31 none.
+/// Inferred: it holds while the forward key, or a side key without the back key, is down.
+const ANALOG_INPUT_TEST: &str = "IfAnalogInput";
+/// Undying (skillb): the marker whose end starts an action's cooldowns. Observed (12,000
+/// cooldowns of 1,217 retail ledgers, the 2932 change after the ability's start state): at the
+/// median it comes at the end of the action fragment's `Ability_Startup` (Sword Bash 300 ms,
+/// Reap 267, Mighty Gavel 567, Shockwave 767, Fireball 333, Ice Spikes 167, Traps 267), and at
+/// once for an action without it (Riposte, Final Stand).
+const STARTUP_MARKER: &str = "Ability_Startup";
+/// The CAGE inputs of the move keys (the input record's bits of [`InputRecord::move_keys`]).
+const MOVE_FORWARD_INPUT: &str = "moveforward";
+const MOVE_BACK_INPUT: &str = "move_backward";
+const MOVE_SIDE_INPUTS: [&str; 2] = ["moveleft", "move_right"];
+/// Undying (skillc): the test that a hit of any power level that is not `NoReaction` landed on
+/// the player (`IfDamagedByPowerLevel`; Riposte's loop goes on to its counter
+/// `Ability_Rapier_Riposte_Out` on it). The value it compares is not parsed: it holds for any.
+const DAMAGED_TEST: &str = "IfDamagedByPowerLevel";
+/// How long a landed hit holds [`DAMAGED_TEST`]: its tick and the next.
+const DAMAGED_HOLD_MS: u64 = 66;
+/// The test that the entity a cast spawned (the ice pylon) told its owner it is there. It holds
+/// once a cast clip of the chain cast its spell (Observed: Ice Pylon's cooldown 649 ms after
+/// the press, p50 of 5 retail casts; its clip casts at 600 ms).
+const OWNERSHIP_TEST: &str = "IfOwnershipMessageReceived";
 
 /// The client settings that `IfStackConfigVar` tests and that are on: each one's client default
 /// is on (the creation site of `NewWorld.exe` build 25810808 passes 1) and the retail remote
@@ -192,6 +220,9 @@ struct Running {
     /// buffered clip played ([`FragmentTransition::buffer_start_ms`]), each with the ability
     /// press of then: each is taken once its instant clip starts, for that press.
     buffered: Vec<(usize, Option<Press>)>,
+    /// The clip casts of its fragment, by index, whose clip started ([`FragmentRow::casts`]):
+    /// each is tested once, as its clip starts.
+    clip_casts: Vec<usize>,
 }
 
 /// A running cooldown.
@@ -254,6 +285,8 @@ pub(super) enum AbilityEvent {
         ability: u32,
         /// The press's client frame.
         frame: u16,
+        /// Undying (skillb): the action that started it (its animation form).
+        action: String,
     },
     /// The action that plays ability `ability` cast its first spell, or the aim that plays it
     /// moved on to its shot ([`AbilityRun::tick_list`]): the ability fires.
@@ -419,9 +452,29 @@ impl Mana {
         self.current = (self.current + back).min(self.max);
     }
 
+    /// Keeps the mana as it is at `now_ms`: the steps up to now give nothing (a dead player).
+    pub(super) const fn hold(&mut self, now_ms: u64) {
+        self.regen_ms = Some(now_ms);
+    }
+
+    /// Full mana (a respawn).
+    pub(super) const fn refill(&mut self) {
+        self.current = self.max;
+    }
+
     /// Sets the mana a saved player had, from 0 to the max (a login).
     pub(super) fn restore(&mut self, current: f32) {
         self.current = current.clamp(0.0, self.max);
+    }
+
+    /// Undying: the mana a sim border crossing carried, with its max, its regen and what the
+    /// client has; its regen goes on from `now_ms` (a part of one step is lost at most).
+    pub(super) fn continue_from(&mut self, carried: &nw_bus::CarriedMana, now_ms: u64) {
+        self.max = carried.max;
+        self.current = carried.current.clamp(0.0, carried.max);
+        self.sent = carried.sent;
+        self.regen_per_s = carried.regen_per_s;
+        self.regen_ms = Some(now_ms);
     }
 
     /// Gives `amount` of mana (below 0: takes it), from 0 to the max.
@@ -458,20 +511,78 @@ pub(super) fn held_abilities<'a>(
     ),
     content: &'a PlayerContent,
 ) -> Vec<&'a str> {
+    held_abilities_scaled((masteries, gear, attributes, effects), content)
+        .into_iter()
+        .map(|(ability, _)| ability)
+        .collect()
+}
+
+/// Undying (perks1): [`held_abilities`], each with the multiple of its numbers: a perk's
+/// ability its perk's gear score potency
+/// ([`nw_content::perk_effects::PerkEffects::ability_potency`]), any other 1.
+pub(super) fn held_abilities_scaled<'a>(
+    (masteries, gear, attributes, effects): (
+        &'a Masteries,
+        Option<&'a Gear>,
+        &Attributes,
+        &StatusEffects,
+    ),
+    content: &'a PlayerContent,
+) -> Vec<(&'a str, f64)> {
     let rules = &content.status_effects;
-    let mut abilities: Vec<&str> = masteries.spent_points().collect();
+    let perks = &content.perk_effects;
+    let mut abilities: Vec<(&str, f64)> = masteries.spent_points().map(|id| (id, 1.0)).collect();
+    // Undying (perks1): each ability of a perk's list, a class entry only on its class.
     abilities.extend(gear.into_iter().flat_map(|gear| {
-        gear.worn_perks()
+        gear.worn_perk_items()
             .into_iter()
-            .filter_map(|(perk, _)| content.perk_effects.ability_of(perk))
+            .flat_map(|(perk, gear_score, item)| {
+                let potency = perks.ability_potency(perk, gear_score);
+                perks.abilities_on(perk, item).map(move |id| (id, potency))
+            })
     }));
+    // Undying (perks1): the perks of the worn equipment sets.
+    if let Some(gear) = gear {
+        let worn = gear.worn_items();
+        abilities.extend(
+            perks
+                .set_perks(worn.iter().map(|(_, item)| item.as_str()))
+                .into_iter()
+                .flat_map(|perk| perks.abilities_on(perk, ""))
+                .map(|id| (id, 1.0)),
+        );
+    }
     // An attribute id is its place in `ATTRIBUTE_NAMES`.
-    abilities.extend(content.attribute_bonuses.abilities(|attribute| {
-        attributes
-            .value(&content.progression.points, attribute)
-            .saturating_add(effects.attribute_bonus(rules, attribute as usize))
-    }));
+    abilities.extend(
+        content
+            .attribute_bonuses
+            .abilities(|attribute| {
+                attributes
+                    .value(&content.progression.points, attribute)
+                    .saturating_add(effects.attribute_bonus(rules, attribute as usize))
+            })
+            .into_iter()
+            .map(|id| (id, 1.0)),
+    );
     abilities
+}
+
+impl AbilityRun {
+    /// Undying (perks1): the names of the running actions of `lists` and of the fragments they
+    /// play, lowercase (the passive rows' `InAction`, `InSequence`).
+    pub(super) fn activity(&self, lists: &[&AbilityList]) -> Vec<String> {
+        self.running
+            .iter()
+            .filter_map(|running| {
+                let list = lists.iter().find(|list| list_key(list) == running.list)?;
+                let action = list.actions.get(running.action)?;
+                let fragment = running.fragment.as_deref().unwrap_or(&action.fragment);
+                Some([action.name.to_lowercase(), fragment.to_lowercase()])
+            })
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
 }
 
 /// The ability state of one player.
@@ -501,10 +612,17 @@ pub(super) struct AbilityRun {
     chain_cast: Vec<String>,
     /// A raycast cast of the current chain placed its spell ([`SPELL_PLACED_TEST`]).
     chain_placed: bool,
+    /// A cast clip of the current chain spawned its spell ([`OWNERSHIP_TEST`]).
+    chain_owned: bool,
+    /// The cooldowns the current chain started.
+    chain_cooldowns: Vec<u32>,
     /// The running cooldowns.
     cooldowns: Vec<Cooldown>,
     /// The cooldowns started since the last send, with the key of their press.
     cooldown_changes: Vec<(usize, AbilityCooldown)>,
+    /// Undying (skillb): the cooldowns whose start the client gets later, at the end of their
+    /// action's startup ([`STARTUP_MARKER`]): when (sim ms) and which ability.
+    cooldowns_due: Vec<(u64, u32)>,
     /// The action that plays the newest pressed ability.
     owner: Option<AbilityOwner>,
     /// The abilities whose action stopped since the last tick's events.
@@ -518,6 +636,8 @@ pub(super) struct AbilityRun {
     pub charge: RuneCharge,
     /// The placed ability instances that are in the world ([`AbilityInstances`]).
     pub instances: AbilityInstances,
+    /// Undying (skillc): when the last hit that is not `NoReaction` landed ([`DAMAGED_TEST`]).
+    damaged_ms: Option<u64>,
 }
 
 /// The tests of a list, for the run of one player and the action `current` that tests. The lists
@@ -626,6 +746,8 @@ impl CageWorld for RunWorld<'_> {
         self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
     }
 
+    /// Case blind: `IceMagic_IceStorm_Cast` tests `Magic_IsReady_IceStorm`, its fragments set
+    /// `Magic_IsReady_Icestorm` (Inferred: the client compares lowercase CRCs).
     fn marker(&self, marker: &str) -> bool {
         self.all_running().any(|(running, list, _)| {
             running
@@ -633,7 +755,8 @@ impl CageWorld for RunWorld<'_> {
                 .is_some_and(|fragment| {
                     fragment
                         .markers_at(self.now_ms.saturating_sub(running.started_ms))
-                        .contains(&marker)
+                        .iter()
+                        .any(|own| own.eq_ignore_ascii_case(marker))
                 })
         })
     }
@@ -730,11 +853,68 @@ impl CageWorld for RunWorld<'_> {
             // The raycast of the aim found the spell's place: a raycast cast of this chain.
             return self.run.chain_placed;
         }
+        if test == ANALOG_INPUT_TEST {
+            return self.run.moves_ahead_or_aside();
+        }
+        if test == DAMAGED_TEST {
+            return self
+                .run
+                .damaged_ms
+                .is_some_and(|at| self.now_ms.saturating_sub(at) <= DAMAGED_HOLD_MS);
+        }
+        if test == OWNERSHIP_TEST {
+            return self.run.chain_owned;
+        }
         PASSING_TESTS.contains(&test)
     }
 }
 
 impl AbilityRun {
+    /// Undying (skillb): the inputs on hold the forward key, or a side key without the back key
+    /// ([`ANALOG_INPUT_TEST`]).
+    fn moves_ahead_or_aside(&self) -> bool {
+        let on = |name: &str| self.inputs_on.iter().any(|own| own.eq_ignore_ascii_case(name));
+        on(MOVE_FORWARD_INPUT)
+            || (MOVE_SIDE_INPUTS.iter().any(|side| on(side)) && !on(MOVE_BACK_INPUT))
+    }
+
+    /// Undying (skillc): a hit that is not `NoReaction` landed on the player at `now_ms`.
+    pub(super) const fn damaged(&mut self, now_ms: u64) {
+        self.damaged_ms = Some(now_ms);
+    }
+
+    /// Undying: the mana and the heart rune charge as a sim border crossing carries them.
+    pub(super) fn carried_mana(&self) -> nw_bus::CarriedMana {
+        nw_bus::CarriedMana {
+            current: self.mana.current,
+            max: self.mana.max,
+            sent: self.mana.sent,
+            regen_per_s: self.mana.regen_per_s,
+            rune_points: self.charge.points,
+            rune_sent: self.charge.sent,
+        }
+    }
+
+    /// Undying: the mana, the rune charge and the newest input frame read that a crossing
+    /// carried, at `now_ms`: the frames the giver read are not read again here (a press in them
+    /// started its ability twice).
+    pub(super) fn continue_from(
+        &mut self,
+        carried: &nw_bus::CarriedMana,
+        input_counter: Option<u16>,
+        now_ms: u64,
+    ) {
+        self.mana.continue_from(carried, now_ms);
+        self.charge.points = carried.rune_points;
+        self.charge.sent = carried.rune_sent;
+        self.last_frame = input_counter;
+    }
+
+    /// Undying: the action of a pressed ability plays: a crossing waits for its end.
+    pub(super) const fn crossing_busy(&self) -> bool {
+        self.owner.is_some()
+    }
+
     /// Reads the presses of the ability keys in `records` (newest first, older frames repeated:
     /// each frame id once, oldest first); the newest names the ability that `mapped` maps to its
     /// key (CRC-32 of its lowercase id, 0 for an empty slot). The CAGE inputs on are those that
@@ -816,6 +996,7 @@ impl AbilityRun {
                 .into_iter()
                 .map(|ability| AbilityEvent::Ended { ability }),
         );
+        self.send_due_cooldowns(now_ms);
         self.inputs_read();
         let tags = holder.tags();
         self.aiming = lists.first().is_some_and(|list| {
@@ -867,6 +1048,7 @@ impl AbilityRun {
         events.push(AbilityEvent::Started {
             ability: press.ability,
             frame: press.frame,
+            action: list.actions[index].name.clone(),
         });
     }
 
@@ -1227,6 +1409,68 @@ impl AbilityRun {
                 kind: cast.kind,
             });
         }
+        self.clip_casts(lists, list, holder, now_ms, events);
+    }
+
+    /// The `CAGE-CastSpell` clips of the running actions' fragments of list `list` that start by
+    /// `now_ms` cast their spells, each once per play of its fragment, when its condition holds
+    /// as it starts ([`FragmentRow::casts`]). Their mana is the ability's: the action's own cost
+    /// (Inferred: Ice Shower's five clips cast one spell each, and its tooltip names one cost).
+    fn clip_casts(
+        &mut self,
+        lists: &[&AbilityList],
+        list: &AbilityList,
+        holder: &dyn Holder,
+        now_ms: u64,
+        events: &mut Vec<AbilityEvent>,
+    ) {
+        let key = list_key(list);
+        let tags = holder.tags();
+        let mut due: Vec<(usize, usize, Option<SpellRow>)> = Vec::new();
+        for running in self.running_in(list) {
+            let world = self.world(lists, list, holder, &tags, Some(running.action), now_ms);
+            let Some(fragment) = running.fragment_in(list, &world.tags) else {
+                continue;
+            };
+            let since_ms = now_ms.saturating_sub(running.started_ms);
+            for index in fragment.casts_due(since_ms) {
+                if running.clip_casts.contains(&index) {
+                    continue;
+                }
+                let cast = &fragment.casts[index];
+                let holds = cast
+                    .condition
+                    .as_ref()
+                    .is_none_or(|condition| condition.holds_in(&world));
+                due.push((running.action, index, holds.then(|| cast.spell.clone())));
+            }
+        }
+        for (action, index, spell) in due {
+            if let Some(running) = self
+                .running
+                .iter_mut()
+                .find(|running| running.list == key && running.action == action)
+            {
+                running.clip_casts.push(index);
+            }
+            // A spell the chain's actions cast already is not cast again (once per press).
+            let Some(spell) = spell.filter(|spell| !self.chain_cast.contains(&spell.id)) else {
+                continue;
+            };
+            self.chain_cast.push(spell.id.clone());
+            self.chain_owned = true;
+            if self
+                .owner
+                .is_some_and(|owner| owner.list == key && owner.action == action)
+            {
+                self.fire_owner(events);
+            }
+            events.push(AbilityEvent::Cast {
+                action: list.actions[action].name.clone(),
+                spell: Box::new(spell),
+                kind: CastKind::Plain,
+            });
+        }
     }
 
     /// Logs that `action`, the start of the ability of the newest press, did not start at
@@ -1283,6 +1527,7 @@ impl AbilityRun {
             running.fragment = Some(fragment.to_owned());
             running.started_ms = now_ms;
             running.buffered.clear();
+            running.clip_casts.clear();
         }
     }
 
@@ -1381,12 +1626,22 @@ impl AbilityRun {
             tag_activities: vec![None; list.actions[index].tag_activities.len()],
             charge_taken: false,
             buffered: Vec::new(),
+            clip_casts: Vec::new(),
         });
         self.clear_presses(&list.actions[index], |clear| clear.on_enter);
         self.clear_groups(list, &list.actions[index], |clear| clear.on_enter);
         if let Some(ability) = &list.actions[index].ability {
+            let startup_ms = startup_ms(list, &list.actions[index]);
+            // A fragmentless action does not start again a cooldown its chain started:
+            // `IceMagic_IcePylon_Cooldown2` follows `_Cooldown` (retail: one per cast, n=5).
+            let bookkeeping = list.actions[index].fragment.is_empty();
             for id in &ability.starts_cooldowns {
-                self.start_cooldown(list, id, stats, (now_ms, server_ms));
+                let crc = lowercase_crc32(id);
+                if bookkeeping && self.chain_cooldowns.contains(&crc) {
+                    continue;
+                }
+                self.chain_cooldowns.push(crc);
+                self.start_cooldown(list, id, stats, (now_ms, server_ms), startup_ms);
             }
             if !ability.applies_on_enter.is_empty() {
                 events.push(AbilityEvent::Effects(ability.applies_on_enter.clone()));
@@ -1439,6 +1694,8 @@ impl AbilityRun {
         self.chain = chain;
         self.chain_cast.clear();
         self.chain_placed = false;
+        self.chain_owned = false;
+        self.chain_cooldowns.clear();
     }
 
     /// The newest press stops naming its ability to the tests when `action` clears that
@@ -1604,14 +1861,16 @@ impl AbilityRun {
     }
 
     /// Starts the cooldown of ability `id` (its `Cooldowns_Player` time times 1 plus the
-    /// `CooldownTimer` share of `stats`) for the key of the newest press, at `now_ms` and
-    /// `server_ms`.
+    /// `CooldownTimer` share of `stats`) for the key of the newest press, `startup_ms` after
+    /// `now_ms` and `server_ms`. Undying (skillb): it holds the ability from now on, and the
+    /// client gets it when it starts ([`STARTUP_MARKER`]).
     fn start_cooldown(
         &mut self,
         list: &AbilityList,
         id: &str,
         stats: AbilityStats,
         (now_ms, server_ms): (u64, u64),
+        startup_ms: u64,
     ) {
         let Some(table_ms) = list.cooldown_ms(id) else {
             return;
@@ -1622,27 +1881,35 @@ impl AbilityRun {
             clippy::cast_sign_loss,
             clippy::cast_precision_loss
         )]
-        let time_ms = (table_ms as f64 * (1.0 + stats.cooldown).max(0.0)).round() as u64;
+        // Undying (perks1): with the lasting cuts of the held weapon's abilities (a list for a
+        // weapon class) and of this one.
+        let share = stats.cooldown_share(id, !list.weapon_classes.is_empty());
+        let time_ms = (table_ms as f64 * (1.0 + share).max(0.0)).round() as u64;
         let ability = lowercase_crc32(id);
         tracing::debug!(
             ability = id,
             table_ms,
-            share = stats.cooldown,
+            share,
             time_ms,
             "ability cooldown"
         );
         self.cooldowns
             .retain(|cooldown| cooldown.ability != ability && cooldown.end_ms > now_ms);
         let key = self.press.map_or(0, |press| press.key);
-        let start_us = server_ms.saturating_mul(US_PER_MS);
+        let start_us = (server_ms + startup_ms).saturating_mul(US_PER_MS);
         let end_us = start_us + time_ms * US_PER_MS;
         self.cooldowns.push(Cooldown {
             ability,
-            end_ms: now_ms + time_ms,
+            end_ms: now_ms + startup_ms + time_ms,
             key,
             start_us,
             end_us,
         });
+        self.cooldowns_due.retain(|(_, due)| *due != ability);
+        if startup_ms > 0 {
+            self.cooldowns_due.push((now_ms + startup_ms, ability));
+            return;
+        }
         self.cooldown_changes.push((
             key,
             AbilityCooldown {
@@ -1651,6 +1918,27 @@ impl AbilityRun {
                 start_us,
             },
         ));
+    }
+
+    /// Undying (skillb): the client gets each cooldown whose startup ended by `now_ms`, as it
+    /// runs now (a cut since its start included).
+    fn send_due_cooldowns(&mut self, now_ms: u64) {
+        let (due, waiting) = std::mem::take(&mut self.cooldowns_due)
+            .into_iter()
+            .partition(|(due_ms, _)| *due_ms <= now_ms);
+        self.cooldowns_due = waiting;
+        for (_, ability) in due {
+            if let Some(cooldown) = self.cooldowns.iter().find(|own| own.ability == ability) {
+                self.cooldown_changes.push((
+                    cooldown.key,
+                    AbilityCooldown {
+                        ability,
+                        end_us: cooldown.end_us,
+                        start_us: cooldown.start_us,
+                    },
+                ));
+            }
+        }
     }
 
     /// Changes the time left of each running cooldown whose ability `cut` names by `share` of it
@@ -1678,6 +1966,9 @@ impl AbilityRun {
             cooldown.end_ms = now_ms + left_ms;
             let end_us = server_ms.saturating_add(left_ms).saturating_mul(US_PER_MS);
             cooldown.end_us = end_us;
+            if self.cooldowns_due.iter().any(|(_, due)| *due == cooldown.ability) {
+                continue;
+            }
             self.cooldown_changes.push((
                 cooldown.key,
                 AbilityCooldown {
@@ -1795,6 +2086,17 @@ impl AbilityRun {
     }
 }
 
+/// Undying (skillb): how long after its start action `action` of `list` starts its cooldowns: the
+/// end of its fragment's [`STARTUP_MARKER`], 0 without one.
+fn startup_ms(list: &AbilityList, action: &ListAction) -> u64 {
+    list.fragment(&action.fragment)
+        .into_iter()
+        .flat_map(|fragment| &fragment.markers)
+        .find(|marker| marker.name.eq_ignore_ascii_case(STARTUP_MARKER))
+        .and_then(|marker| marker.end_ms)
+        .unwrap_or(0)
+}
+
 /// The identity of ability list `list`: its place in memory. The lists live in the content for
 /// as long as the server runs, so the key of a list never changes or names another list.
 fn list_key(list: &AbilityList) -> usize {
@@ -1869,12 +2171,13 @@ impl<'a> PlayerHolder<'a> {
                 .filter_map(|(alias, slot_id)| Some((*alias, tags_of(gear.worn_item(*slot_id)?)?)))
                 .collect()
         });
-        let mut abilities_on = held_abilities((masteries, gear, attributes, effects), content);
+        let mut scaled = held_abilities_scaled((masteries, gear, attributes, effects), content);
         // A worn heart rune grants its ability (`Ability_Rune_Detonate`): the rune list's
         // actions test it.
-        abilities_on.extend(
+        scaled.extend(
             gear.and_then(|gear| gear.worn_item(slot::HEART_GEM))
-                .and_then(|rune| data.equip_ability_of_item(rune)),
+                .and_then(|rune| data.equip_ability_of_item(rune))
+                .map(|ability| (ability, 1.0)),
         );
         let hand_classes = std::iter::once(item)
             .chain(gear.and_then(Gear::off_hand_weapon))
@@ -1883,7 +2186,8 @@ impl<'a> PlayerHolder<'a> {
             .collect();
         let stats = content
             .attribute_bonuses
-            .stats_of(abilities_on.iter().copied());
+            .stats_of_scaled(scaled.iter().copied());
+        let abilities_on = scaled.into_iter().map(|(ability, _)| ability).collect();
         Self {
             tags: tags_of(item).unwrap_or_default(),
             option_tags,
@@ -2144,9 +2448,13 @@ impl SimWorld {
         // The abilities used and ended this tick, by player (CRC-32 of the lowercase id).
         let mut performed: Vec<(Entity, u32)> = Vec::new();
         let mut ended: Vec<(Entity, u32)> = Vec::new();
-        let mut query = self.world.query::<(Entity, &mut Player)>();
-        for (entity, mut player) in query.iter_mut(&mut self.world) {
+        let mut query = self.world.query::<(Entity, &mut Player, Option<&Vitals>)>();
+        for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
+            // No mana regen while dead (module notes: retail mana held still in 42 deaths).
+            if vitals.is_some_and(|vitals| vitals.dead_since_ms.is_some()) {
+                player.abilities.mana.hold(now_ms);
+            }
             let held = player.gear.as_ref().and_then(Gear::main_weapon);
             let Some((item, _)) = held else {
                 continue;
@@ -2186,12 +2494,17 @@ impl SimWorld {
                         spell,
                         kind,
                     } => casts.push((entity, action, spell, kind)),
-                    AbilityEvent::Started { ability, frame } => {
+                    AbilityEvent::Started {
+                        ability,
+                        frame,
+                        action,
+                    } => {
                         performed.push((entity, ability));
                         if let Some(play) = data.player_sequences().ability(ability) {
+                            let play = play.form(&action, player.slayer.stands());
                             player.slayer.ability_started(
                                 ability,
-                                play,
+                                &play,
                                 super::members::own_state_counter(frame),
                             );
                         }
@@ -2296,12 +2609,6 @@ impl SimWorld {
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let places = self.attack_places(caster.entity);
         let facing = caster.view.map(|view| view.yaw);
-        let yaw = Self::aim_yaw(caster.lock_target, facing, caster.from, &places);
-        let point = fresh_aim(caster.aim, now_ms).filter(|_| caster.lock_target.is_none());
-        let pitch = caster.view.map_or(0.0, |view| view.pitch);
-        let Some(aim) = AimLine::of(caster.from, point, yaw, Some(pitch)) else {
-            return vec![Err(AttackRefusal::NoAim)];
-        };
         let splash_m = spell.radius_m.unwrap_or_default();
         let shot = projectile
             .flight
@@ -2310,18 +2617,39 @@ impl SimWorld {
             })
             .with_splash(splash_m);
         let targets = spell.target_types.as_deref().unwrap_or_default();
+        // Undying: an ability's shot leaves the aim joint of the body the client's camera shows
+        // and flies to the point under the crosshair, as a basic shot does
+        // ([`SimWorld::shot_from`], [`SimWorld::shot_aim`]). Before, without an aim point it flew
+        // along the camera's angles from the middle of the server's body, under and beside the
+        // crosshair (T116, T139).
+        let from = self.shot_from(caster.entity, caster.from, facing);
+        let mut sighted = places.clone();
+        if FRIEND_TARGETS.contains(&targets) {
+            sighted.extend(self.friend_places(caster.entity));
+        }
+        let look = Aim {
+            facing,
+            pitch: Some(caster.view.map_or(0.0, |view| view.pitch)),
+            lock_target: caster.lock_target,
+            point: fresh_aim(caster.aim, now_ms),
+            camera: caster.camera,
+        };
+        // Undying (T116): along the camera ray, from its point abreast of the muzzle.
+        let Some((from, aim)) = self.shot_aim(&shot, (from, look), &sighted) else {
+            return vec![Err(AttackRefusal::NoAim)];
+        };
         let takes_enemies = ENEMY_TARGETS.contains(&targets);
         let enemy_row = spell.damage_row.as_deref().filter(|_| takes_enemies);
         // A spell on enemies with status effects and no damage row puts its effects on them.
         let reaches_enemies =
             takes_enemies && (enemy_row.is_some() || !spell.status_effects.is_empty());
         let met_mob = reaches_enemies
-            .then(|| first_on_line(&shot, caster.from, aim, &places))
+            .then(|| first_on_line(&shot, from, aim, &places))
             .flatten();
         let met_friend = (!spell.status_effects.is_empty() && FRIEND_TARGETS.contains(&targets))
             .then(|| {
                 let friends = self.friend_places(caster.entity);
-                first_on_line(&shot, caster.from, aim, &friends)
+                first_on_line(&shot, from, aim, &friends)
             })
             .flatten();
         let mut results = Vec::new();
@@ -2329,11 +2657,10 @@ impl SimWorld {
             &caster.connection,
             &shot,
             &ShotHit::plain(spell.damage_row.as_deref().unwrap_or_default()),
-            (caster.from, aim),
+            (from, aim),
             now_ms,
         );
-        let end =
-            reaches_enemies.then(|| self.shot_stop(&shot, (caster.from, aim), met_mob, &places));
+        let end = reaches_enemies.then(|| self.shot_stop(&shot, (from, aim), met_mob, &places));
         let effects = (!spell.status_effects.is_empty())
             .then_some((spell.status_effects.as_slice(), caster.number));
         match end {
@@ -2344,13 +2671,13 @@ impl SimWorld {
                 let hit = ShotHit {
                     damage_id: enemy_row,
                     effects,
-                    headshot: meets_head(&shot, (caster.from, aim), mob, &places),
+                    headshot: meets_head(&shot, (from, aim), mob, &places),
                 };
                 self.launch(
                     &caster.connection,
                     (shot, hit),
                     (mob, entity),
-                    flight_s,
+                    (flight_s, (from, aim)),
                     now_ms,
                 );
             }
@@ -2564,12 +2891,26 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let rules = &content.status_effects;
         let server_ms = self.server_ms;
+        // Undying (perks1): the caster's abilities lengthen or shorten what it puts on.
+        let scales: Vec<f64> = effects
+            .iter()
+            .map(|effect| {
+                rules.by_id(effect).map_or(1.0, |rule| {
+                    self.outgoing_duration_scale(source, rule.crc)
+                })
+            })
+            .collect();
         let held = self.mob_effects.entry(mob).or_default();
-        for effect in effects {
+        for (effect, duration_scale) in effects.iter().zip(scales) {
             if keep_held && holds_effect(held, rules, effect) {
                 continue;
             }
-            held.add_by_id(rules, effect, OWN_EFFECT_POTENCY, source, server_ms);
+            let application = Application {
+                potency: OWN_EFFECT_POTENCY,
+                duration_scale,
+                ..Application::plain(source)
+            };
+            held.add_named(rules, effect, application, server_ms);
         }
     }
 
@@ -3040,6 +3381,7 @@ mod tests {
                 }],
                 transitions: Vec::new(),
                 hit: None,
+                casts: Vec::new(),
             }],
             cooldowns_ms: BTreeMap::from([(SMITE.to_owned(), COOLDOWN_MS)]),
             mana_costs: BTreeMap::from([("LifeStaff_Smite".to_owned(), COST)]),
@@ -3111,6 +3453,71 @@ mod tests {
         assert_eq!(run.tags_on, [DOWN_SIGHTS]);
     }
 
+    /// Net Shot and Social Distancing start their upper-body action while the forward key, or a
+    /// side key without the back key, is down (`IfAnalogInput`), else the full-body one.
+    #[test]
+    fn the_move_keys_pick_the_upper_body_action() {
+        const UPPER: &str = "Smite_UB";
+        let mut list = list();
+        let mut upper = list.actions[0].clone();
+        upper.name = UPPER.to_owned();
+        upper.activation = Some(Condition::All(vec![
+            upper.activation.take().expect("start"),
+            Condition::Other(ANALOG_INPUT_TEST.to_owned()),
+        ]));
+        list.actions.insert(0, upper);
+        let started = |keys: &[&str]| {
+            let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+            let mut run = AbilityRun::default();
+            run.press(&[key_1(10)], mapped, |_| keys.clone());
+            run.tick(&[&list], &Staff, 0, SERVER_MS)
+                .into_iter()
+                .find_map(|event| match event {
+                    AbilityEvent::Started { action, .. } => Some(action),
+                    _ => None,
+                })
+                .expect("started")
+        };
+        assert_eq!(started(&[MOVE_FORWARD_INPUT]), UPPER);
+        assert_eq!(started(&[MOVE_FORWARD_INPUT, MOVE_BACK_INPUT]), UPPER);
+        assert_eq!(started(&["moveleft"]), UPPER);
+        assert_eq!(started(&["move_right", MOVE_BACK_INPUT]), SMITE);
+        assert_eq!(started(&[MOVE_BACK_INPUT]), SMITE);
+        assert_eq!(started(&[]), SMITE);
+    }
+
+    /// The client gets a cooldown at the end of its action's startup, starting then; the
+    /// ability is held from the press on. An action without a startup sends it at once.
+    #[test]
+    fn a_cooldown_reaches_the_client_at_the_end_of_the_startup() {
+        const STARTUP_MS: u64 = 300;
+        let mut list = list();
+        list.fragments[0].markers.push(FragmentMarker {
+            name: STARTUP_MARKER.to_owned(),
+            start_ms: 0,
+            end_ms: Some(STARTUP_MS),
+        });
+        let mut run = AbilityRun::default();
+        run.press(&[key_1(10)], mapped, no_inputs);
+        assert_eq!(starts(&run.tick(&[&list], &Staff, 0, SERVER_MS)), 1);
+        assert!(run.take_cooldown_changes().is_empty(), "not at the press");
+        assert!(
+            run.cooldowns
+                .iter()
+                .any(|cooldown| cooldown.ability == lowercase_crc32(SMITE)),
+            "held from the press"
+        );
+        run.tick(&[&list], &Staff, STARTUP_MS - TICK_MS, SERVER_MS);
+        assert!(run.take_cooldown_changes().is_empty());
+        run.tick(&[&list], &Staff, STARTUP_MS, SERVER_MS);
+        let changes = run.take_cooldown_changes();
+        assert_eq!(changes.len(), 1);
+        let (_, cooldown) = changes[0];
+        assert_eq!(cooldown.start_us, (SERVER_MS + STARTUP_MS) * US_PER_MS);
+        assert_eq!(cooldown.end_us, cooldown.start_us + COOLDOWN_MS * US_PER_MS);
+        assert_eq!(startup_ms(&list, &list.actions[1]), 0, "no startup: at once");
+    }
+
     #[test]
     fn an_ability_ends_when_its_action_stops() {
         let list = list();
@@ -3131,6 +3538,130 @@ mod tests {
             }]
         );
         assert!(ended(run.tick(&[&list], &Staff, FRAGMENT_MS + 100, SERVER_MS)).is_empty());
+    }
+
+    /// The spells `events` cast, by id.
+    fn cast_ids(events: &[AbilityEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AbilityEvent::Cast { spell, .. } => Some(spell.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ice Spikes' fragment casts its spell by a `CAGE-CastSpell` clip at 200 ms, one of two by
+    /// condition: the clip whose condition holds casts once per play, at its start.
+    #[test]
+    fn a_cast_clip_casts_its_spell_once_at_its_start_when_its_condition_holds() {
+        const CLIP_MS: u64 = 200;
+        let mut list = list();
+        let spell_of = |id: &str| SpellRow {
+            id: id.to_owned(),
+            mana_cost: None,
+            ..spell()
+        };
+        list.fragments[0].casts = vec![
+            nw_content::player_abilities::ClipCast {
+                start_ms: CLIP_MS,
+                condition: Some(Condition::Tag("Heal".to_owned())),
+                spell: spell_of("Spikes"),
+            },
+            nw_content::player_abilities::ClipCast {
+                start_ms: CLIP_MS,
+                condition: Some(Condition::Tag("Reach".to_owned())),
+                spell: spell_of("Spikes_Reach"),
+            },
+        ];
+        let mut run = AbilityRun::default();
+        run.press(&[key_1(10)], mapped, no_inputs);
+        let mut cast = Vec::new();
+        for now_ms in (0..FRAGMENT_MS / TICK_MS).map(|tick| tick * TICK_MS) {
+            // The follow-up's own marker cast (Smite) is not a clip's.
+            let mut ids = cast_ids(&run.tick(&[&list], &Staff, now_ms, SERVER_MS));
+            ids.retain(|id| *id != spell().id);
+            if !ids.is_empty() {
+                cast.push((now_ms, ids));
+            }
+        }
+        assert_eq!(cast, [(231, vec!["Spikes".to_owned()])]);
+    }
+
+    /// A Mannequin marker test is case blind: `IceMagic_IceStorm_Cast` tests
+    /// `Magic_IsReady_IceStorm` and the storm's fragments set `Magic_IsReady_Icestorm`.
+    #[test]
+    fn a_marker_test_is_case_blind() {
+        let mut list = list();
+        list.actions[1].casts[0].condition = Condition::Marker(MARKER.to_uppercase());
+        let mut run = AbilityRun::default();
+        run.press(&[key_1(10)], mapped, no_inputs);
+        let mut cast = Vec::new();
+        for now_ms in (0..FRAGMENT_MS / TICK_MS).map(|tick| tick * TICK_MS) {
+            cast.extend(cast_ids(&run.tick(&[&list], &Staff, now_ms, SERVER_MS)));
+        }
+        assert_eq!(cast, [spell().id]);
+    }
+
+    /// Ice Pylon: its cooldown action waits for `IfOwnershipMessageReceived`, which holds once
+    /// a cast clip of the chain cast; the second cooldown action does not start it again.
+    #[test]
+    fn the_ownership_test_holds_after_a_cast_clip_and_the_cooldown_starts_once() {
+        const CLIP_MS: u64 = 600;
+        let mut list = list();
+        list.actions[0].ability.as_mut().unwrap().starts_cooldowns.clear();
+        list.fragments[0].casts = vec![nw_content::player_abilities::ClipCast {
+            start_ms: CLIP_MS,
+            condition: None,
+            spell: SpellRow {
+                id: "Pylon".to_owned(),
+                mana_cost: None,
+                ..spell()
+            },
+        }];
+        let bookkeeping = |name: &str, activation: Condition| ListAction {
+            charge_take: None,
+            move_clears: Vec::new(),
+            group_clears: Vec::new(),
+            name: name.to_owned(),
+            fragment: String::new(),
+            activation: Some(activation),
+            deactivation: Some(Condition::Not(Box::new(Condition::FragmentPlaying(Some(
+                SMITE.to_owned(),
+            ))))),
+            tag_activities: Vec::new(),
+            ability: Some(AbilityUse {
+                move_name: None,
+                mana_cost: None,
+                needs_ready: Vec::new(),
+                performs: Vec::new(),
+                starts_cooldowns: vec![SMITE.to_owned()],
+                applies_on_enter: Vec::new(),
+            }),
+            casts: Vec::new(),
+        };
+        list.actions.push(bookkeeping(
+            "Pylon_Cooldown",
+            Condition::All(vec![
+                Condition::FragmentPlaying(Some(SMITE.to_owned())),
+                Condition::Other(OWNERSHIP_TEST.to_owned()),
+            ]),
+        ));
+        list.actions.push(bookkeeping(
+            "Pylon_Cooldown2",
+            Condition::Cooldown(SMITE.to_owned()),
+        ));
+        let mut run = AbilityRun::default();
+        run.press(&[key_1(10)], mapped, no_inputs);
+        let mut started = Vec::new();
+        for now_ms in (0..FRAGMENT_MS / TICK_MS).map(|tick| tick * TICK_MS) {
+            run.tick(&[&list], &Staff, now_ms, SERVER_MS);
+            if !run.take_cooldown_changes().is_empty() {
+                started.push(now_ms);
+            }
+        }
+        // The clip casts at the end of the 627 ms tick; the test holds from the next one.
+        assert_eq!(started, [660]);
     }
 
     /// A pressed ability whose fragment ends in a loop (the fire staff's
@@ -3176,6 +3707,7 @@ mod tests {
             markers: Vec::new(),
             transitions: Vec::new(),
             hit: None,
+            casts: Vec::new(),
         });
         let ended = |events: &[AbilityEvent]| {
             events
@@ -3266,6 +3798,7 @@ mod tests {
                 markers: Vec::new(),
                 transitions: Vec::new(),
                 hit: None,
+                casts: Vec::new(),
             });
         }
         let plain = list.actions.len() - 2;
@@ -3634,6 +4167,7 @@ mod tests {
                 markers: Vec::new(),
                 transitions: Vec::new(),
                 hit: None,
+                casts: Vec::new(),
             }],
             cooldowns_ms: BTreeMap::from([(LOOP.to_owned(), LOOP_COOLDOWN_MS)]),
             mana_costs: BTreeMap::new(),
@@ -3703,6 +4237,7 @@ mod tests {
             markers: Vec::new(),
             transitions: Vec::new(),
             hit: None,
+            casts: Vec::new(),
         });
         chained
             .cooldowns_ms
@@ -3794,7 +4329,8 @@ mod tests {
                 AbilityEvent::Effects(vec!["Smite_Self".to_owned()]),
                 AbilityEvent::Started {
                     ability: lowercase_crc32(SMITE),
-                    frame: 10
+                    frame: 10,
+                    action: SMITE.to_owned(),
                 }
             ]
         );
@@ -3932,6 +4468,7 @@ mod tests {
                 max_mana: FOCUS_MAX_MANA_SHARE,
                 mana_rate: f64::from(RETAIL_MANA_RATE_SHARE),
                 cooldown: FOCUS_COOLDOWN_SHARE,
+                ..AbilityStats::default()
             }
         }
     }
@@ -3969,6 +4506,24 @@ mod tests {
         assert_eq!(run.press, None, "frame 10 was read");
         run.press(&[key_1(11)], mapped, no_inputs);
         assert!(run.press.is_some());
+    }
+
+    /// Retail (42 deaths of 14 ledgers, `survival.md`): the mana stayed as it was while the
+    /// player was dead (`20261002-184508-050` 4299 at record 517810: 73.56 until the 1938 at
+    /// 518206, 4.05 s) and was 100 in the alive vitals of the respawn (record 518254).
+    #[test]
+    fn held_mana_does_not_regen_and_a_refill_fills_it() {
+        let mut mana = Mana {
+            current: 73.56,
+            ..Mana::default()
+        };
+        mana.regen(0);
+        mana.hold(4_050);
+        mana.regen(4_050);
+        assert!((mana.current - 73.56).abs() < 1e-3, "no regen while dead");
+        mana.refill();
+        assert!((mana.current - MANA_MAX).abs() < f32::EPSILON);
+        assert_eq!(mana.take_change(), Some(MANA_MAX));
     }
 
     #[test]
@@ -5111,8 +5666,15 @@ mod retail_tests {
         ("VoidGauntlet", &["MagicGauntlet", "VoidGauntlet"]),
     ];
 
+    /// The table of the content folder, or of `ABILITY_TABLE_CONTENT_DIR` when set (a table the
+    /// content tool wrote elsewhere, before it replaces the live one).
     fn table() -> PlayerAbilities {
-        PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("ability table")
+        let repo = nw_content::layout::repo_layout();
+        let layout = match std::env::var_os("ABILITY_TABLE_CONTENT_DIR") {
+            Some(dir) => nw_content::layout::ContentLayout::new(dir, repo.client_build()),
+            None => repo,
+        };
+        PlayerAbilities::load(&layout).expect("ability table")
     }
 
     #[test]
@@ -5212,6 +5774,60 @@ mod retail_tests {
             .iter()
             .any(|(_, cooldown)| cooldown.ability == crc);
         done
+    }
+
+    /// Undying (skilla): the throws strike a projectile (Rending Throw, Social Distancing,
+    /// Javelin), the cast clips cast their spells (Ice Spikes, Ice Pylon, Ice Shower,
+    /// Incinerate, Oblivion), and the held or placed abilities start their cooldowns. Not yet:
+    /// the javelin (needs a table built with the thrown slices) and Ice Storm's cooldown.
+    #[test]
+    fn throws_strike_and_cast_clips_cast() {
+        let table = table();
+        let cases: [(&str, &'static [&'static str], &str); 11] = [
+            ("Hatchet", &["1H_Melee", "Axe", "Throwable"], "Ability_Hatchet_RendingThrow"),
+            ("Hatchet", &["1H_Melee", "Axe", "Throwable"], "Ability_Hatchet_SocialDistancing"),
+            ("Spear", &["2H_Melee", "Spear", "Throwable"], "Ability_Spear_Javelin"),
+            ("IceMagic", &["MagicGauntlet", "Ice"], "IceMagic_Spikes"),
+            ("IceMagic", &["MagicGauntlet", "Ice"], "IceMagic_IcePylon"),
+            ("IceMagic", &["MagicGauntlet", "Ice"], "IceMagic_IceShower"),
+            ("IceMagic", &["MagicGauntlet", "Ice"], "IceMagic_IceStorm"),
+            ("FireStaff", &["MagicStaff", "Fire"], "Ability_Firestaff_Incinerate"),
+            ("FireStaff", &["MagicStaff", "Fire"], "Ability_Firestaff_MeteorShower"),
+            ("VoidGauntlet", &["MagicGauntlet", "VoidGauntlet"], "Ability_VoidGauntlet_NullChamber"),
+            ("VoidGauntlet", &["MagicGauntlet", "VoidGauntlet"], "Ability_VoidGauntlet_EssenceRupture"),
+        ];
+        let mut seen = Vec::new();
+        for (class, tags, ability) in cases {
+            let lists = table.lists_for(&[class]);
+            let done = stepped(&lists, tags, ability);
+            let casts: Vec<String> = done
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    AbilityEvent::Cast { spell, .. } => Some(spell.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            seen.push(format!(
+                "{ability} cooldown={} strikes={:?} casts={casts:?}",
+                done.cooldown,
+                strikes(&done.events)
+            ));
+        }
+        let seen = seen.join("\n");
+        println!("{seen}");
+        for want in [
+            "Ability_Hatchet_RendingThrow cooldown=true strikes=[\"Hatchet_Damage_RendingThrow\"]",
+            "Ability_Hatchet_SocialDistancing cooldown=true strikes=[\"Hatchet_Damage_SocialDistancing\"]",
+            "IceMagic_Spikes cooldown=true strikes=[] casts=[\"IceMagic_Spell_Spikes\"",
+            "IceMagic_IcePylon cooldown=true strikes=[] casts=[\"IceMagic_Spell_Pylon\"]",
+            "IceMagic_IceShower cooldown=true strikes=[] casts=[\"IceMagic_Spell_Shower1\", \"IceMagic_Spell_Shower2\", \"IceMagic_Spell_Shower3\", \"IceMagic_Spell_Shower4\", \"IceMagic_Spell_Shower5\"]",
+            "Ability_Firestaff_Incinerate cooldown=true strikes=[] casts=[\"Spell_Ability_FireStaff_Incinerate\"",
+            "Ability_Firestaff_MeteorShower cooldown=true",
+            "Ability_VoidGauntlet_NullChamber cooldown=true strikes=[] casts=[\"VoidGauntlet_NullChamber_AoE\"]",
+        ] {
+            assert!(seen.contains(want), "{want}\nin\n{seen}");
+        }
     }
 
     /// The abilities whose fire step the [`STEPS`] do not make: the two storms fire through an
@@ -5959,5 +6575,127 @@ mod retail_tests {
         let ends = live.ends_of(PENETRATING_SHOT);
         assert!(ends.iter().all(|at| *at != shot_ms), "{ends:?}");
         assert!(ends.iter().any(|at| *at > shot_ms), "{ends:?}");
+    }
+
+    /// Undying: a sim border carries the mana, its regen, the rune charge and the frames read:
+    /// a press the giver read starts no ability again on the taker.
+    #[test]
+    fn a_crossing_keeps_the_mana_rune_and_frames_read() {
+        let mut old = AbilityRun::default();
+        old.mana.max = 150.0;
+        old.mana.current = 42.5;
+        old.mana.sent = Some(40.0);
+        old.mana.regen_per_s = 6.0;
+        old.charge.points = 30.0;
+        old.charge.sent = Some(3);
+        let mut new = AbilityRun::default();
+        new.continue_from(&old.carried_mana(), Some(99), 7_000);
+        assert_eq!(new.carried_mana(), old.carried_mana());
+        assert_eq!(new.last_frame, Some(99));
+        assert!(!new.crossing_busy());
+    }
+}
+
+/// Undying (skillc): the skill audit's cast harness with an incoming hit.
+#[cfg(all(test, feature = "local-data"))]
+mod riposte_tests {
+    use nw_content::player_abilities::PlayerAbilities;
+
+    use super::tests::{key_1, strikes};
+    use super::*;
+
+    const SERVER_MS: u64 = 846_279_677_606;
+    const TICK_MS: u64 = 33;
+    const RIPOSTE: &str = "Ability_Rapier_Riposte";
+    const RAPIER_TAGS: &[&str] = &["1H_Melee", "Rapier"];
+
+    /// A rapier player that holds Riposte and takes the effects its abilities give it.
+    struct Rapier {
+        effects: Vec<String>,
+    }
+
+    impl Holder for Rapier {
+        fn tags(&self) -> Vec<&str> {
+            RAPIER_TAGS.to_vec()
+        }
+
+        fn has_effect(&self, effect: &str) -> bool {
+            self.effects
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(effect))
+        }
+
+        fn item_in_slot(&self, _: &str) -> bool {
+            true
+        }
+
+        fn ability_active(&self, ability: &str) -> bool {
+            ability.eq_ignore_ascii_case(RIPOSTE)
+        }
+
+        fn stats(&self) -> AbilityStats {
+            AbilityStats::default()
+        }
+    }
+
+    /// The events of a Riposte press at 0 and a hit landing at `hit_ms`, over 2 s.
+    fn riposte(hit_ms: Option<u64>) -> Vec<AbilityEvent> {
+        let table = PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("table");
+        let lists = table.lists_for(&["Rapier"]);
+        let crc = lowercase_crc32(RIPOSTE);
+        let mapped = |key: usize| (key == 0).then_some(crc);
+        let mut run = AbilityRun::default();
+        let mut holder = Rapier {
+            effects: Vec::new(),
+        };
+        let mut events = Vec::new();
+        for tick in 0..=2_000 / TICK_MS {
+            let now = tick * TICK_MS;
+            if tick < 4 {
+                // A record of frame 11 to 14: the key is down in the first.
+                #[allow(clippy::cast_possible_truncation, reason = "four frames")]
+                let frame = 11 + tick as u16;
+                let record = if tick == 0 {
+                    key_1(frame)
+                } else {
+                    InputRecord {
+                        u16_after_mask: frame,
+                        ..InputRecord::default()
+                    }
+                };
+                run.press(&[record], mapped, |_: &InputRecord| Vec::new());
+            }
+            if hit_ms.is_some_and(|at| (now..now + TICK_MS).contains(&at)) {
+                run.damaged(now);
+            }
+            for event in run.tick(&lists, &holder, now, SERVER_MS) {
+                if let AbilityEvent::Effects(effects) = &event {
+                    holder.effects.extend(effects.iter().cloned());
+                }
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn riposte_counters_a_hit_in_its_window_and_only_then() {
+        let quiet = riposte(None);
+        assert!(
+            strikes(&quiet).is_empty(),
+            "no hit: no counter ({:?})",
+            strikes(&quiet)
+        );
+        let countered = riposte(Some(400));
+        let rows = strikes(&countered);
+        assert!(
+            rows.iter().any(|row| row.starts_with("1H_Rapier_Riposte_Stun")),
+            "a hit at 400 ms starts the counter's stun strike ({rows:?})"
+        );
+        let late = riposte(Some(1_900));
+        assert!(
+            strikes(&late).is_empty(),
+            "a hit after the loop's 1 s window: no counter"
+        );
     }
 }

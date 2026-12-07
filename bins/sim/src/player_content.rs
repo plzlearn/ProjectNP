@@ -1075,6 +1075,9 @@ pub struct PlayerContent {
     /// The achievement each archetype pick unlocks: (backstory id, achievement id), from
     /// `BackstoryDefinition.AchievementUnlockOverride`.
     pub archetype_unlocks: Vec<(String, String)>,
+    /// The achievement each conversation topic sets when the player picks it, by CRC-32 of the
+    /// lowercase `ConversationTopicId` (`ConversationTopicData.AchievementUnlock`).
+    pub topic_unlocks: HashMap<u32, String>,
     /// The vitals id and categories of every mob type, for quest kill tasks.
     pub kill_types: KillTypes,
     /// The task tree of the tutorial quest; `None` when the content lacks it.
@@ -1193,6 +1196,8 @@ pub struct PlayerContent {
     pub outpost_blueprints: nw_content::outpost_structures::OutpostBlueprints,
     /// The stats of the Outpost Rush war board ([`nw_content::warboard_stats`]).
     pub outpost_rush_board: nw_content::warboard_stats::BoardStats,
+    /// Undying(T250): the stats of the arena war board.
+    pub arena_board: nw_content::warboard_stats::BoardStats,
     /// The slice each spell spawns; empty until the sim loads the spell slice file.
     pub spell_slices: nw_content::spell_slices::SpellSlices,
     /// The status effect areas of the sim's level and of the spell slices
@@ -1254,6 +1259,9 @@ pub struct PlayerContent {
     /// The note chart of each music sheet (`content-tool music-charts`): a played note is a hit
     /// only when it fits its chart note.
     pub music_charts: MusicCharts,
+    /// Undying: which emote a line of the emote channel names (the run fills it from the
+    /// bundle's text).
+    pub emote_lines: nw_content::emote_lines::EmoteLines,
     /// The item weights and the player's equip load limits.
     pub equip_loads: EquipLoads,
     /// How level and attributes scale a weapon's damage ([`nw_content::attribute_damage`]).
@@ -1270,6 +1278,9 @@ pub struct PlayerContent {
     pub ffa_conversions: HashMap<String, String>,
     /// The status effects worn perks hold ([`nw_content::perk_effects`]).
     pub perk_effects: PerkEffects,
+    /// Undying (T190): the attribute points worn perks add
+    /// ([`nw_content::gear_attributes`]).
+    pub gear_attributes: nw_content::gear_attributes::GearAttributes,
     /// The abilities attribute values hold and their mana and cooldown shares
     /// ([`nw_content::attribute_bonuses`]).
     pub attribute_bonuses: AttributeBonuses,
@@ -1358,6 +1369,16 @@ pub struct PlayerContent {
     pub dungeon_scripts: DungeonScripts,
     /// What the level holds that the quests' steps need, for `!questplan` and the quest walk.
     pub quest_guide: crate::world::QuestGuide,
+}
+
+/// Undying (perks1): the perk effects of `tables`, with one warning per `EquipAbility` entry
+/// whose ability no table has (it is left out).
+fn perk_effects(tables: &Tables) -> PerkEffects {
+    let effects = PerkEffects::from_tables(tables);
+    for (perk, ability) in effects.unknown() {
+        tracing::warn!(perk, ability, "perk ability not in the ability tables: left out");
+    }
+    effects
 }
 
 /// The catacombs generation rules of `tables`; `None` (with a warning) when they do not read.
@@ -1946,6 +1967,7 @@ impl PlayerContent {
                     Some((row.backstory_id.clone(), unlock))
                 })
                 .collect(),
+            topic_unlocks: topic_unlocks(tables),
             kill_types: KillTypes::from_tables(tables),
             tutorial_quest: ObjectiveTree::build(&rows, TUTORIAL_QUEST_ROOT).map(Arc::new),
             quests: QuestBook::from_tables(tables, rows),
@@ -2025,6 +2047,10 @@ impl PlayerContent {
                 tables,
                 nw_content::warboard_stats::OUTPOST_RUSH_TABLE,
             ),
+            arena_board: nw_content::warboard_stats::BoardStats::from_tables(
+                tables,
+                nw_content::warboard_stats::PVP_ARENA_TABLE,
+            ),
             spell_slices: nw_content::spell_slices::SpellSlices::default(),
             effect_areas: nw_world::effect_areas::EffectAreas::default(),
             ability_instances: nw_content::ability_instances::AbilityInstanceTable::default(),
@@ -2088,7 +2114,8 @@ impl PlayerContent {
                     Some((row.item_id.clone(), into.clone()))
                 })
                 .collect(),
-            perk_effects: PerkEffects::from_tables(tables),
+            perk_effects: perk_effects(tables),
+            gear_attributes: nw_content::gear_attributes::GearAttributes::from_tables(tables),
             attribute_bonuses: AttributeBonuses::from_tables(tables),
             cooldown_abilities: tables
                 .cooldown_data
@@ -2137,6 +2164,7 @@ impl PlayerContent {
             music: MusicRules::from_tables(tables),
             // The chart file comes apart from the tables: the run loads it.
             music_charts: MusicCharts::default(),
+            emote_lines: nw_content::emote_lines::EmoteLines::default(),
             instances: InstanceCatalog::from_tables(tables),
             catacombs: catacomb_rules(tables),
             mutations: MutationCatalog::from_tables(tables),
@@ -2177,6 +2205,14 @@ impl PlayerContent {
         })
     }
 
+    /// Undying (T452): whether item `item_id` (any case) binds when it is equipped
+    /// (`BindOnEquip`).
+    pub fn binds_on_equip(&self, item_id: &str) -> bool {
+        self.item_rolls
+            .item(item_id)
+            .is_some_and(|row| row.bind_on_equip)
+    }
+
     /// Whether item `item_id` (any case) is disabled.
     pub fn is_item_disabled(&self, item_id: &str) -> bool {
         self.disabled_items.contains(&item_id.to_lowercase())
@@ -2202,6 +2238,21 @@ fn disabled_items<'a>(
         .into_iter()
         .filter(|(_, class)| class.is_some_and(|class| gameplay.is_class_disabled(class)))
         .map(|(item_id, _)| item_id.to_lowercase())
+        .collect()
+}
+
+/// `ConversationTopicData.AchievementUnlock` by CRC-32 of the lowercase topic id.
+pub(crate) fn topic_unlocks(tables: &Tables) -> HashMap<u32, String> {
+    tables
+        .conversation_topic_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let topic = row.conversation_topic_id.as_deref()?.trim();
+            let unlock = row.achievement_unlock.as_deref()?.trim();
+            (!topic.is_empty() && !unlock.is_empty())
+                .then(|| (lowercase_crc32(topic), unlock.to_owned()))
+        })
         .collect()
 }
 
@@ -2515,6 +2566,26 @@ mod tests {
             ],
             "the world's points first, in their order; a stone with its own point gets none"
         );
+    }
+
+    /// Every mutable expedition names a difficulty progression the content ranks up to the third
+    /// difficulty (retail ranks 1 to 3 in 410 of 830 ledgers' own states, none above).
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn every_mutable_expedition_has_a_difficulty_progression_up_to_three() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let progression = Progression::of_tables(&bundle.tables);
+        let instances = InstanceCatalog::from_tables(&bundle.tables);
+        let mut mutable = 0;
+        for mode in instances.modes().filter(|mode| mode.mutable) {
+            mutable += 1;
+            let id = mode.difficulty_progression.as_deref().expect("progression id");
+            let mastery = progression.categorical(id).expect("its categorical progression");
+            assert_eq!(mastery.max_rank, 3, "{}", mode.id);
+            assert_eq!(mastery.rank_of(mastery.experience_for_rank(1)).0, 1, "{}", mode.id);
+        }
+        assert!(mutable >= 10, "{mutable} mutable expeditions");
     }
 
     #[test]

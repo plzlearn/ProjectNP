@@ -5,13 +5,16 @@
 
 pub mod config;
 pub mod economy_check;
+pub mod gateways;
 pub mod instance_loop;
 pub mod instances;
 pub mod invasions;
 pub mod join;
+pub mod layers;
 pub mod matchmaking;
 pub mod run;
 pub mod server;
 pub mod sims;
+pub mod takeover;
 pub mod trading_post;
 pub mod war_instances;

@@ -8,6 +8,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 use crate::trading_post::{OrderKind, STATUS_AVAILABLE};
@@ -123,25 +124,40 @@ pub async fn insert_economy_changes(
     sim: &str,
     changes: &[EconomyChange],
 ) -> Result<(), DbError> {
+    let rows = changes
+        .iter()
+        .map(|change| {
+            Ok((
+                change,
+                to_column(change.at_unix_ms, "economy change time")?,
+                to_column(change.gained, "economy change gained")?,
+                to_column(change.lost, "economy change lost")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
     let mut transaction = world.begin().await?;
-    for change in changes {
-        sqlx::query(
-            "INSERT INTO economy_change \
-             (at, sim, character_id, kind, reason, item_id, gained, lost) \
-             VALUES (to_timestamp($1::double precision / $2), $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(to_column(change.at_unix_ms, "economy change time")?)
-        .bind(MS_PER_SECOND)
-        .bind(sim)
-        .bind(change.character)
-        .bind(change.kind.column())
-        .bind(&change.reason)
-        .bind(change.item_id.as_deref())
-        .bind(to_column(change.gained, "economy change gained")?)
-        .bind(to_column(change.lost, "economy change lost")?)
-        .execute(&mut *transaction)
-        .await?;
-    }
+    // Undying (t-10): one statement for the rows.
+    insert_rows(
+        &mut transaction,
+        "INSERT INTO economy_change \
+         (at, sim, character_id, kind, reason, item_id, gained, lost) ",
+        &rows,
+        |row, (change, at, gained, lost)| {
+            row.push("to_timestamp(")
+                .push_bind_unseparated(*at)
+                .push_unseparated("::double precision / ")
+                .push_bind_unseparated(MS_PER_SECOND)
+                .push_unseparated(")")
+                .push_bind(sim)
+                .push_bind(change.character)
+                .push_bind(change.kind.column())
+                .push_bind(&change.reason)
+                .push_bind(change.item_id.as_deref())
+                .push_bind(*gained)
+                .push_bind(*lost);
+        },
+    )
+    .await?;
     transaction.commit().await?;
     Ok(())
 }

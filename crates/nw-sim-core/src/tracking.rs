@@ -366,6 +366,9 @@ pub struct TrackedBody {
     dodge_key: bool,
     /// Ms since the dodge press that waits for the attack's cancel window, while one waits.
     dodge_wait_ms: Option<f32>,
+    /// Undying (move1, T106): an attack started in the air runs its ground root motion, as
+    /// before the fix (the movement replay's comparison; off by default).
+    air_attack_lunges: bool,
 }
 
 impl TrackedBody {
@@ -385,7 +388,14 @@ impl TrackedBody {
             last_camera: None,
             dodge_key: false,
             dodge_wait_ms: None,
+            air_attack_lunges: false,
         }
+    }
+
+    /// Undying (move1, T106): whether an attack started in the air runs its ground root motion
+    /// (the old way; [`Self::start_attack`]).
+    pub const fn set_air_attack_lunges(&mut self, lunges: bool) {
+        self.air_attack_lunges = lunges;
     }
 
     /// Where it is.
@@ -425,6 +435,27 @@ impl TrackedBody {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> Position {
+        // Undying (move1, T106): an attack that starts in the air adds no root motion; the jump
+        // or the fall goes on along its own path. Ours landed the body in the air and ran the
+        // ground attack's root motion, 1.5 to 2.1 m for the light attacks of
+        // `player-attacks.json`: the others saw it slide (owner, live). Inferred: the 28
+        // movement-study ledgers hold no attack started in a jump or a fall to compare.
+        if !self.air_attack_lunges && self.character.is_lifted() && !self.character.is_swimming()
+        {
+            let still = AttackMotion {
+                offsets: vec![[0.0; 2]; motion.offsets.len()],
+                inherit_velocity: true,
+                inherit_max_mps: None,
+                decel_mps2: [0.0; 2],
+                ..(*motion).clone()
+            };
+            self.attack = Some(AttackPlay {
+                dodge_windows_ms,
+                ..AttackPlay::new(Arc::new(still), keys_from_ms, since_ms, false)
+            });
+            self.dodge_wait_ms = None;
+            return self.character.position();
+        }
         let mut rewind = 0;
         let mut rewound_ms = 0.0;
         for record in self.taken.iter().rev() {
@@ -1276,6 +1307,59 @@ mod tests {
         body.stand_at(start());
         body.record(keys(0, yaw), &Flat, SEA);
         assert_eq!(body.position(), start(), "a server move ends the attack");
+    }
+
+    /// Undying (move1, T106): an attack started in the air does not lunge: the body goes on
+    /// along its jump as one that does not attack, and lands.
+    #[test]
+    fn an_attack_started_in_the_air_does_not_lunge() {
+        let running_jump = || {
+            let mut body = TrackedBody::new(start());
+            for _ in 0..30 {
+                body.record(keys(1, 0.0), &Flat, SEA);
+            }
+            let jump = TrackInput {
+                character: CharacterInput {
+                    intent: Intent {
+                        forward: 1,
+                        jump: true,
+                        ..Intent::default()
+                    },
+                    yaw: 0.0,
+                    dt_s: DT,
+                },
+                ..keys(1, 0.0)
+            };
+            body.record(jump, &Flat, SEA);
+            for _ in 0..10 {
+                if body.is_lifted() {
+                    break;
+                }
+                body.record(keys(1, 0.0), &Flat, SEA);
+            }
+            assert!(body.is_lifted(), "the jump lifts the body");
+            body
+        };
+        let (mut body, mut free) = (running_jump(), running_jump());
+        body.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        for _ in 0..LUNGE_RECORDS {
+            body.record(keys(0, 0.0), &Flat, SEA);
+            free.record(keys(0, 0.0), &Flat, SEA);
+        }
+        let off = body.position().horizontal_distance(free.position());
+        assert!(off < 0.15, "the air attack moved the body {off} m off its jump");
+        for _ in 0..30 {
+            body.record(keys(0, 0.0), &Flat, SEA);
+        }
+        assert!(body.is_grounded(), "it lands");
+        assert!((body.position().z - GROUND_Z).abs() < CLOSE, "{:?}", body.position());
+        // On the ground the same attack still lunges.
+        let from = body.position();
+        body.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        for _ in 0..LUNGE_RECORDS {
+            body.record(keys(0, 0.0), &Flat, SEA);
+        }
+        assert!((body.position().horizontal_distance(from) - 1.0).abs() < CLOSE);
     }
 
     /// A movement key held at the attack's start does not turn it: the keyboard's attack faces

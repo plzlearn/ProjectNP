@@ -614,6 +614,18 @@ impl OutpostStructures {
         (structure.role == role && structure.phase == Phase::Built).then_some(structure.raid)
     }
 
+    /// Undying (T476): the place and facing of each gate that stands: built, or built while its
+    /// upgrade builds ([`super::area_blockers`]).
+    pub(super) fn standing_gates(&self) -> impl Iterator<Item = ([f32; 3], f32)> + '_ {
+        self.structures
+            .iter()
+            .filter(|structure| {
+                structure.role == StructureRole::Gate
+                    && matches!(structure.phase, Phase::Built | Phase::Replaced)
+            })
+            .map(|structure| (structure.place, structure.yaw))
+    }
+
     /// The structures a player of the team of raid `raid` can hit: the whole built ones of the
     /// outposts the other team owns, by slot key and place.
     pub(super) fn targets_of(&self, raid: u64) -> Vec<(u64, Position)> {

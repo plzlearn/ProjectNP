@@ -10,6 +10,7 @@
 //! new instance id ([`Gear::stored_move`]); the close leaves one empty slot and no transfer. Retail newchar 2026-09-18: a worn item keeps its owned-items key, a new one takes the
 //! lowest free key, and a loadout names its items by those keys.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nw_bus::{ItemLookState, ItemState, PlayerInventory, SavedLoadout, StoredItem};
@@ -26,6 +27,10 @@ use super::{Gear, ItemReason, MAX_STACK_QUANTITY, Stack, fits, instance_id, stac
 /// Most slots of a container: the bag and a storage list a fixed array of 500 (paperdoll-
 /// inventory note, section 7; retail bags of 190 to 406 slots grew one slot per new stack).
 pub(in crate::world) const MAX_CONTAINER_SLOTS: usize = 500;
+/// Undying (T071): the storage bonus weight a shared storage shows (component 76
+/// `bonusMaxEncumbrance`; retail storages showed 0, 250, 750, 1500 and 2000). Inferred: the
+/// client adds it to its own base capacity; the server enforces no storage weight.
+pub(in crate::world) const SHARED_STORAGE_BONUS: u32 = 1_000_000;
 /// The sync reason of the items of a storage the player stands at (retail 6 at the open).
 const SYNC_STORAGE_NEAR: u8 = 6;
 /// The sync reason of the items of a storage seen from afar (retail 47 after 1512).
@@ -107,10 +112,21 @@ pub(super) struct Holdings {
     loadouts: Vec<SavedSet>,
     /// Whether the loadout panel is open.
     panel_open: bool,
+    /// The loadout switches of this session ([`GearExtras::loadout_swaps`]); not saved.
+    loadout_swaps: Option<u8>,
     /// The paperdoll slots whose skin the player hid (true) or showed again (false), 5978.
     hidden_skins: BTreeMap<u32, bool>,
     /// What the second container shows; `None` before anything was opened.
     opened: Option<Opened>,
+    /// Undying (T071, `shared_storage`): every settlement's storage shows and serves the
+    /// stacks of all of them as one; each stack stays saved under the chest it went into.
+    shared: bool,
+}
+
+/// Whether `storage` names a settlement's storage chest: its wire id and 8 zero bytes
+/// (`crate::trading_post::settlement_storage`).
+fn town_chest(storage: &[u8; RAW_ID_LEN]) -> bool {
+    storage[RAW_ID_LEN / 2..].iter().all(|byte| *byte == 0)
 }
 
 /// Puts `stack` into the first free slot of `slots`, a new slot when none is free and the
@@ -403,6 +419,7 @@ impl Gear {
             listed,
             loadouts,
             loadout_panel_open: self.holdings.panel_open,
+            loadout_swaps: self.holdings.loadout_swaps,
             open_container: self.open_container(),
             hidden_skins: self
                 .holdings
@@ -437,14 +454,11 @@ impl Gear {
                 was_emptied: stacks.iter().all(Option::is_none),
                 slots_listed,
                 empty_reason,
+                bonus_max_encumbrance: 0,
             };
         Some(match self.holdings.opened.as_ref()? {
             Opened::Storage { storage, near } => {
-                let slots = self
-                    .holdings
-                    .storages
-                    .get(storage)
-                    .map_or(&[][..], Vec::as_slice);
+                let slots = self.view_of(storage);
                 // The view's reason goes with its empty slots too; only a storage the player
                 // stands at lists the slots ([`OpenContainer::slots_listed`]).
                 let reason = if *near {
@@ -452,7 +466,11 @@ impl Gear {
                 } else {
                     SYNC_STORAGE_AFAR
                 };
-                view(slots, reason, *near, reason)
+                let mut shown = view(&slots, reason, *near, reason);
+                if self.shares(storage) {
+                    shown.bonus_max_encumbrance = SHARED_STORAGE_BONUS;
+                }
+                shown
             }
             Opened::Dropped { items, .. } => {
                 view(items.as_slice(), SYNC_DROPPED_BAG, true, SYNC_LOGIN)
@@ -464,6 +482,7 @@ impl Gear {
                 was_emptied: false,
                 slots_listed: true,
                 empty_reason: SYNC_LOGIN,
+                bonus_max_encumbrance: 0,
             },
         })
     }
@@ -856,8 +875,189 @@ impl Gear {
         &self,
         storage: &[u8; RAW_ID_LEN],
     ) -> Option<Vec<GearItem>> {
+        if self.shares(storage) {
+            if self.holdings.storages.keys().any(town_chest) {
+                return Some(self.view_of(storage).iter().flatten().map(|stack| stack.item).collect());
+            }
+            return None;
+        }
         let slots = self.holdings.storages.get(storage)?;
         Some(slots.iter().flatten().map(|stack| stack.item).collect())
+    }
+
+    /// Undying (T071): every storage shows and serves as one when `shared`.
+    pub(in crate::world) fn share_storages(&mut self, shared: bool) {
+        if std::mem::replace(&mut self.holdings.shared, shared) != shared {
+            self.changed = true;
+        }
+    }
+
+    /// Whether `storage` stands for every settlement's chest (T071).
+    fn shares(&self, storage: &[u8; RAW_ID_LEN]) -> bool {
+        self.holdings.shared && town_chest(storage)
+    }
+
+    /// Whether chest `chest` serves for storage `storage`: itself, or every settlement's chest
+    /// when they are shared.
+    fn serves(&self, storage: &[u8; RAW_ID_LEN], chest: &[u8; RAW_ID_LEN]) -> bool {
+        chest == storage || (self.shares(storage) && town_chest(chest))
+    }
+
+    /// The slots storage `storage` shows: its own, or, shared, the stacks of every settlement's
+    /// chest in chest and slot order, at most [`MAX_CONTAINER_SLOTS`] (the client's array; the
+    /// rest stay saved and show once others leave).
+    fn view_of(&self, storage: &[u8; RAW_ID_LEN]) -> Cow<'_, [Option<Stack>]> {
+        if !self.shares(storage) {
+            return Cow::Borrowed(
+                self.holdings
+                    .storages
+                    .get(storage)
+                    .map_or(&[][..], Vec::as_slice),
+            );
+        }
+        Cow::Owned(
+            self.holdings
+                .storages
+                .iter()
+                .filter(|(chest, _)| town_chest(chest))
+                .flat_map(|(_, slots)| slots.iter().flatten())
+                .take(MAX_CONTAINER_SLOTS)
+                .cloned()
+                .map(Some)
+                .collect(),
+        )
+    }
+
+    /// How many stacks the shared storage holds (T071).
+    fn shared_stacks(&self) -> usize {
+        self.holdings
+            .storages
+            .iter()
+            .filter(|(chest, _)| town_chest(chest))
+            .map(|(_, slots)| slots.iter().flatten().count())
+            .sum()
+    }
+
+    /// Whether storage `storage` can show one more stack: shared, the shared view has room.
+    fn view_has_room(&self, storage: &[u8; RAW_ID_LEN]) -> bool {
+        !self.shares(storage) || self.shared_stacks() < MAX_CONTAINER_SLOTS
+    }
+
+    /// How many of `item_id` (any case) storage `storage` holds (T208: a craft at its
+    /// settlement may use them).
+    pub(in crate::world) fn stored_count(&self, storage: &[u8; RAW_ID_LEN], item_id: &str) -> u32 {
+        self.holdings
+            .storages
+            .iter()
+            .filter(|(chest, _)| self.serves(storage, chest))
+            .flat_map(|(_, slots)| slots.iter().flatten())
+            .filter(|stack| stack.item_id.eq_ignore_ascii_case(item_id))
+            .map(|stack| stack.item.quantity)
+            .fold(0, u32::saturating_add)
+    }
+
+    /// The item ids of the stacks of storage `storage`, in chest and slot order.
+    pub(in crate::world) fn stored_item_ids(&self, storage: &[u8; RAW_ID_LEN]) -> Vec<String> {
+        self.holdings
+            .storages
+            .iter()
+            .filter(|(chest, _)| self.serves(storage, chest))
+            .flat_map(|(_, slots)| slots.iter().flatten())
+            .map(|stack| stack.item_id.clone())
+            .collect()
+    }
+
+    /// The total quantity of each item in storage `storage`, by item id (a station's search,
+    /// T208: what a craft there may take).
+    pub(in crate::world) fn stored_totals_in(
+        &self,
+        storage: &[u8; RAW_ID_LEN],
+    ) -> BTreeMap<String, u32> {
+        let mut totals = BTreeMap::new();
+        for (chest, slots) in &self.holdings.storages {
+            if !self.serves(storage, chest) {
+                continue;
+            }
+            for stack in slots.iter().flatten() {
+                let total: &mut u32 = totals.entry(stack.item_id.clone()).or_default();
+                *total = total.saturating_add(stack.item.quantity);
+            }
+        }
+        totals
+    }
+
+    /// Takes `quantity` of `item_id` (any case) out of storage `storage` for a craft, stack by
+    /// stack in chest and slot order, emptying the slots it uses up; whether it held that many
+    /// (nothing taken when not).
+    pub(in crate::world) fn take_stored(
+        &mut self,
+        storage: &[u8; RAW_ID_LEN],
+        item_id: &str,
+        quantity: u32,
+        why: ItemReason,
+    ) -> bool {
+        if quantity == 0 {
+            return true;
+        }
+        if self.stored_count(storage, item_id) < quantity {
+            return false;
+        }
+        let chests: Vec<[u8; RAW_ID_LEN]> = self
+            .holdings
+            .storages
+            .keys()
+            .filter(|chest| self.serves(storage, chest))
+            .copied()
+            .collect();
+        let mut left = quantity;
+        for chest in chests {
+            let Some(slots) = self.holdings.storages.get_mut(&chest) else {
+                continue;
+            };
+            for entry in slots.iter_mut() {
+                if left == 0 {
+                    break;
+                }
+                let Some(stack) = entry
+                    .as_mut()
+                    .filter(|stack| stack.item_id.eq_ignore_ascii_case(item_id))
+                else {
+                    continue;
+                };
+                let taken = left.min(stack.item.quantity);
+                stack.item.quantity -= taken;
+                left -= taken;
+                if stack.item.quantity == 0 {
+                    *entry = None;
+                }
+            }
+        }
+        self.touched();
+        self.note_items(why, item_id, -i64::from(quantity));
+        true
+    }
+
+    /// The chest of storage `storage` that holds the stack of instance `instance`: the storage
+    /// itself, or, shared, the settlement chest it is in.
+    fn chest_holding(
+        &self,
+        storage: [u8; RAW_ID_LEN],
+        instance: [u8; RAW_ID_LEN],
+    ) -> [u8; RAW_ID_LEN] {
+        if !self.shares(&storage) {
+            return storage;
+        }
+        self.holdings
+            .storages
+            .iter()
+            .filter(|(chest, _)| town_chest(chest))
+            .find(|(_, slots)| {
+                slots
+                    .iter()
+                    .flatten()
+                    .any(|stack| stack.item.instance == instance)
+            })
+            .map_or(storage, |(chest, _)| *chest)
     }
 
     /// The bag's stacks in slot order: each one's bag slot, item id, instance id and lock.
@@ -879,14 +1079,10 @@ impl Gear {
     /// The stacks the second container shows (a storage chest or a bag of dropped items): each
     /// one's item id and instance id; empty when nothing is open.
     pub(in crate::world) fn open_stacks(&self) -> Vec<(String, [u8; RAW_ID_LEN])> {
-        let shown: &[Option<Stack>] = match &self.holdings.opened {
-            Some(Opened::Storage { storage, .. }) => self
-                .holdings
-                .storages
-                .get(storage)
-                .map_or(&[][..], Vec::as_slice),
-            Some(Opened::Dropped { items, .. }) => items,
-            Some(Opened::Closed) | None => &[],
+        let shown: Cow<'_, [Option<Stack>]> = match &self.holdings.opened {
+            Some(Opened::Storage { storage, .. }) => self.view_of(storage),
+            Some(Opened::Dropped { items, .. }) => Cow::Borrowed(items),
+            Some(Opened::Closed) | None => Cow::Borrowed(&[]),
         };
         shown
             .iter()
@@ -958,7 +1154,8 @@ impl Gear {
         if locked {
             return Err(ItemRefusal::Locked);
         }
-        if !has_room(self.open_slots()?) {
+        let storage = self.open_storage_id().ok_or(ItemRefusal::NoContainer)?;
+        if !has_room(self.open_slots()?) || !self.view_has_room(&storage) {
             return Err(ItemRefusal::Full);
         }
         let moved = take_out(&mut self.bag, instance, quantity)?;
@@ -978,7 +1175,9 @@ impl Gear {
         if !has_room(&self.bag) {
             return Err(ItemRefusal::Full);
         }
-        let moved = take_out(self.open_slots()?, instance, quantity)?;
+        let storage = self.open_storage_id().ok_or(ItemRefusal::NoContainer)?;
+        let chest = self.chest_holding(storage, instance);
+        let moved = take_out(self.holdings.storages.entry(chest).or_default(), instance, quantity)?;
         let moved = self.stored_move(moved);
         self.fill_bag(moved);
         self.touched();
@@ -1059,7 +1258,10 @@ impl Gear {
         instance: [u8; RAW_ID_LEN],
         quantity: u32,
     ) -> Result<String, ItemRefusal> {
-        let slots = self.open_slots()?;
+        let storage = self.open_storage_id().ok_or(ItemRefusal::NoContainer)?;
+        let chest = self.chest_holding(storage, instance);
+        let room = has_room(self.open_slots()?) && self.view_has_room(&storage);
+        let slots = self.holdings.storages.entry(chest).or_default();
         let kind = slots
             .iter()
             .flatten()
@@ -1069,7 +1271,7 @@ impl Gear {
         if !fits(kind, slot_id) {
             return Err(ItemRefusal::WrongSlot);
         }
-        if !has_room(slots) {
+        if !room {
             return Err(ItemRefusal::Full);
         }
         let taken = take_out(slots, instance, quantity.max(1))?;
@@ -1090,7 +1292,8 @@ impl Gear {
         slot_id: u32,
         instance: [u8; RAW_ID_LEN],
     ) -> Result<(), ItemRefusal> {
-        if !has_room(self.open_slots()?) {
+        let storage = self.open_storage_id().ok_or(ItemRefusal::NoContainer)?;
+        if !has_room(self.open_slots()?) || !self.view_has_room(&storage) {
             return Err(ItemRefusal::Full);
         }
         let worn = self.worn.iter().any(|(worn, stack)| {
@@ -1268,6 +1471,20 @@ impl Gear {
         })
     }
 
+    /// Whether the item worn in paperdoll slot `slot_id` is in a saved loadout. Retail answers
+    /// its unequip (3896) or its replacement by an equip (3895) with `UnequipUpdate_Linked` of
+    /// loadout 0 (5497): 108 of 109 such removals in the open-world ledgers, none of the 38
+    /// removals of an item in no saved loadout (`gearsets` records 1591 to 2741 and 9612 on).
+    pub(in crate::world) fn worn_is_linked(&self, slot_id: u32) -> bool {
+        let named = self.named();
+        self.worn.iter().any(|(worn, stack)| {
+            *worn == slot_id
+                && stack
+                    .as_ref()
+                    .is_some_and(|stack| named.contains(&stack.item.instance))
+        })
+    }
+
     /// Renames loadout `index` (5487).
     pub(in crate::world) fn rename_loadout(&mut self, index: u8, name: String) {
         if let Some(set) = self.loadout_mut(index) {
@@ -1353,6 +1570,9 @@ impl Gear {
             all &= equipped;
         }
         if all {
+            let swaps = self.holdings.loadout_swaps.map_or(1, |swaps| swaps.wrapping_add(1));
+            self.holdings.loadout_swaps = Some(swaps);
+            self.changed = true;
             loadout_status::CHANGE_SUCCESS
         } else {
             loadout_status::CHANGE_FAILURE_GENERIC
@@ -1476,6 +1696,111 @@ mod tests {
             matches!(&visible, ReplicatedList::Changes(changes) if changes[0].index == 0),
             "the chest's visible place stays"
         );
+    }
+
+    /// Another settlement's storage chest.
+    const OTHER_TOWN: [u8; RAW_ID_LEN] = [
+        0xb3, 0x25, 0x90, 0x9b, 0x3c, 0xc6, 0x43, 0x4f, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    /// Every flint of `gear`: bag and storages.
+    fn all_flint(gear: &Gear) -> u32 {
+        gear.bag_count(FLINT) + gear.stored_totals().get(FLINT).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn t208_a_craft_takes_the_bag_then_the_storage_and_nothing_when_short() {
+        let mut gear = gear();
+        gear.open_storage(STORAGE, true);
+        assert_eq!(gear.deposit(bag_instance(&gear, FLINT), 5), Ok(()));
+        assert!(gear.close_container());
+        assert_eq!(gear.craft_count(FLINT, Some(&STORAGE)), FLINTS);
+        assert_eq!(gear.craft_count(FLINT, Some(&OTHER_TOWN)), FLINTS - 5);
+        assert_eq!(gear.craft_count(FLINT, None), FLINTS - 5);
+        assert!(gear.craft_items(Some(&STORAGE)).iter().any(|item| item == FLINT));
+        let craft = (FLINTS + 1, nw_messages::items::SYNC_CRAFT_USED);
+        assert!(!gear.take_for_craft(FLINT, craft, ItemReason::Craft, Some(&STORAGE)));
+        assert_eq!(all_flint(&gear), FLINTS, "nothing taken when short");
+        let craft = (9, nw_messages::items::SYNC_CRAFT_USED);
+        assert!(gear.take_for_craft(FLINT, craft, ItemReason::Craft, Some(&STORAGE)));
+        assert_eq!(gear.bag_count(FLINT), 0, "the bag first");
+        assert_eq!(gear.stored_totals_in(&STORAGE).get(FLINT), Some(&(FLINTS - 9)));
+        assert_eq!(all_flint(&gear), FLINTS - 9);
+        let saved: u32 = gear.inventory().stored.iter().map(|stored| stored.quantity).sum();
+        assert_eq!(saved, FLINTS - 9, "the storage saves its change");
+    }
+
+    #[test]
+    fn t071_a_shared_storage_serves_every_town_and_keeps_each_stack_s_town() {
+        let kits = kits();
+        let mut gear = gear();
+        gear.share_storages(true);
+        gear.open_storage(STORAGE, true);
+        assert_eq!(gear.deposit(bag_instance(&gear, FLINT), 5), Ok(()));
+        let view = gear.extras().open_container.expect("open");
+        assert_eq!(view.bonus_max_encumbrance, SHARED_STORAGE_BONUS);
+        assert!(gear.close_container());
+        // Another town's shed shows the same stack and gives it.
+        gear.open_storage(OTHER_TOWN, true);
+        let shown = gear.open_stacks();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            gear.stored_items(&OTHER_TOWN).map(|items| items.len()),
+            Some(1)
+        );
+        assert_eq!(gear.withdraw(shown[0].1, 0), Ok(()));
+        assert_eq!(gear.bag_count(FLINT), FLINTS);
+        assert!(gear.stored_totals().is_empty());
+        // A deposit there stays saved under that town.
+        assert_eq!(gear.deposit(bag_instance(&gear, FLINT), 4), Ok(()));
+        let saved = gear.inventory();
+        assert!(saved.stored.iter().all(|stored| stored.storage == OTHER_TOWN));
+        assert_eq!(gear.craft_count(FLINT, Some(&STORAGE)), FLINTS, "any town crafts with it");
+        assert_eq!(all_flint(&gear), FLINTS);
+        // A bag of dropped items is no storage.
+        assert_eq!(gear.stored_items(&[7; RAW_ID_LEN]), None);
+        // Loaded again, shared and not: nothing lost, each town keeps its own when off.
+        let mut again = Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, None);
+        again.restore_inventory(&kits, &saved);
+        again.share_storages(true);
+        again.open_storage(STORAGE, true);
+        assert_eq!(again.open_stacks().len(), 1);
+        again.share_storages(false);
+        again.open_storage(STORAGE, true);
+        assert!(again.open_stacks().is_empty());
+        assert_eq!(again.extras().open_container.expect("open").bonus_max_encumbrance, 0);
+        again.open_storage(OTHER_TOWN, true);
+        assert_eq!(again.open_stacks().len(), 1);
+        assert_eq!(all_flint(&again), FLINTS);
+        assert_eq!(again.inventory(), saved);
+    }
+
+    #[test]
+    fn t071_a_shared_view_shows_the_client_s_slots_and_loses_no_stack() {
+        const EACH: usize = 300;
+        let kits = kits();
+        let flint = kits.item(FLINT).expect("flint").clone();
+        let mut gear = gear();
+        for chest in [STORAGE, OTHER_TOWN] {
+            for _ in 0..EACH {
+                let stack = gear.new_stack(&flint, 1);
+                gear.holdings.storages.entry(chest).or_default().push(Some(stack));
+            }
+        }
+        let before = all_flint(&gear);
+        gear.share_storages(true);
+        gear.open_storage(STORAGE, true);
+        assert_eq!(gear.open_stacks().len(), MAX_CONTAINER_SLOTS);
+        assert_eq!(
+            gear.deposit(bag_instance(&gear, FLINT), 1),
+            Err(ItemRefusal::Full),
+            "no stack goes where the client cannot show it"
+        );
+        assert_eq!(gear.inventory().stored.len(), 2 * EACH, "the hidden ones stay saved");
+        // A craft takes from the hidden ones too, across the chests.
+        let craft = (FLINTS + EACH as u32 + 1, nw_messages::items::SYNC_CRAFT_USED);
+        assert!(gear.take_for_craft(FLINT, craft, ItemReason::Craft, Some(&OTHER_TOWN)));
+        assert_eq!(all_flint(&gear), before - craft.0);
     }
 
     #[test]
@@ -1671,6 +1996,65 @@ mod tests {
         assert_eq!(gear.bag_count(FLINT), FLINTS - 3, "a refusal takes nothing");
     }
 
+    /// Undying (T452): a bind-on-equip item binds when it is put on, once: its record carries
+    /// the bound flag, it stays bound in the bag and over a save, and a trade or a sale leaves
+    /// it.
+    #[test]
+    fn a_bind_on_equip_item_binds_when_put_on_and_may_not_be_traded_then() {
+        let kits = kits();
+        let mut gear = gear();
+        let binds = |item_id: &str| item_id == NEW_CHEST;
+        assert!(gear.add(kits.item(NEW_CHEST).expect("chest"), 1, ItemReason::GmGive));
+        // Unbound, as a bind-on-equip item before its first equip.
+        for stack in gear.bag.iter_mut().flatten() {
+            if stack.item_id == NEW_CHEST {
+                stack.item.bound = false;
+            }
+        }
+        assert!(!gear.bind_worn(binds), "not worn yet");
+        let bag_slot = gear
+            .bag
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|stack| stack.item_id == NEW_CHEST))
+            .and_then(|index| u32::try_from(index).ok())
+            .expect("slot");
+        let instance = bag_instance(&gear, NEW_CHEST);
+        gear.equip(bag_slot, slot::CHEST, 1, instance, none_disabled)
+            .expect("equip");
+        let _ = gear.take_change();
+        assert!(gear.bind_worn(binds), "the equip binds it");
+        assert!(!gear.bind_worn(binds), "once");
+        let worn = |gear: &Gear| {
+            gear.worn_stacks()
+                .find(|(slot_id, _)| *slot_id == slot::CHEST)
+                .map(|(_, stack)| stack.item.bound)
+        };
+        assert_eq!(worn(&gear), Some(true));
+        assert!(gear.take_change().is_some(), "the client gets the bound flag");
+        assert!(gear.take_unsaved().is_some(), "it is saved");
+        let free = gear
+            .bag
+            .iter()
+            .position(Option::is_none)
+            .and_then(|index| u32::try_from(index).ok())
+            .expect("a free bag slot");
+        gear.unequip(slot::CHEST, free).expect("unequip");
+        assert_eq!(
+            gear.take_offered(NEW_CHEST, None, 1, (None, ItemReason::Trade)),
+            Err(ItemRefusal::Bound),
+            "no trade or sale"
+        );
+        let again = Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, None);
+        assert!(
+            again
+                .bag
+                .iter()
+                .flatten()
+                .any(|stack| stack.item_id == NEW_CHEST && stack.item.bound),
+            "bound after a save and a login"
+        );
+    }
+
     #[test]
     fn loadouts_name_their_items_by_key_and_switch_them_on() {
         let mut gear = gear();
@@ -1708,6 +2092,44 @@ mod tests {
             Some(loadout_status::UNEQUIP_ALL_UPDATE_LINKED)
         );
         assert_eq!(gear.clear_loadout(0), None, "loadout 0 is the worn items");
+    }
+
+    #[test]
+    fn a_worn_item_of_a_saved_loadout_is_linked_until_the_loadout_lets_it_go() {
+        let mut gear = gear();
+        let staff = bag_instance(&gear, STAFF);
+        gear.add_to_loadouts(LOCATION_BAG, 0, staff, slot::MAIN_HAND_OPTION_1, &[LOADOUT]);
+        gear.switch_loadout(LOADOUT, none_disabled);
+        assert!(gear.worn_is_linked(slot::MAIN_HAND_OPTION_1));
+        assert!(!gear.worn_is_linked(slot::CHEST), "the kit's chest is in no loadout");
+        gear.clear_loadout(LOADOUT);
+        assert!(
+            !gear.worn_is_linked(slot::MAIN_HAND_OPTION_1),
+            "retail gearsets: no status after the 5427"
+        );
+    }
+
+    #[test]
+    fn each_switch_counts_in_the_public_paperdoll() {
+        let mut gear = gear();
+        assert_eq!(gear.extras().loadout_swaps, None, "none before the first switch");
+        let staff = bag_instance(&gear, STAFF);
+        gear.add_to_loadouts(LOCATION_BAG, 0, staff, slot::MAIN_HAND_OPTION_1, &[LOADOUT]);
+        // Retail gearsets records 4807, 7326, 7618, 7908, 8187: 1 to 5.
+        for swaps in 1..=3 {
+            assert_eq!(
+                gear.switch_loadout(LOADOUT, none_disabled),
+                loadout_status::CHANGE_SUCCESS
+            );
+            assert_eq!(gear.extras().loadout_swaps, Some(swaps));
+        }
+        assert_eq!(
+            gear.switch_loadout(LOADOUT + 1, none_disabled),
+            loadout_status::CHANGE_FAILURE_INDEX
+        );
+        assert_eq!(gear.extras().loadout_swaps, Some(3), "a refused switch does not count");
+        let public = gear.take_change().and_then(|change| change.paperdoll.public);
+        assert_eq!(public.and_then(|public| public.loadout_swaps), Some(3));
     }
 
     #[test]

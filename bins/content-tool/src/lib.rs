@@ -24,7 +24,9 @@ pub mod creature_animations;
 pub mod distribution;
 pub mod dungeon_gates;
 pub mod dungeon_scripts;
+pub mod dungeon_trace; // Undying (dng-amrine)
 pub mod effect_areas;
+pub mod emote_texts;
 pub mod error;
 pub mod extra_members;
 pub mod ftue_entities;
@@ -33,6 +35,7 @@ pub mod level_doors;
 pub mod map_tiles;
 pub mod melee_shapes;
 pub mod mob_prefabs;
+pub mod move_trace;
 pub mod music_charts;
 #[cfg(all(test, feature = "own-replay"))]
 mod own_replay;
@@ -42,11 +45,14 @@ pub mod player_attacks;
 pub mod quest_volumes;
 pub mod quick_courses;
 pub mod realm_pack;
+pub mod reconstructed_trees; // Undying: rebuilt 1.460 mob trees
 pub mod roads;
 pub mod slice_meta;
 pub mod source;
 pub mod stand_in_trees;
 pub mod store;
+pub mod table_check; // Undying(T260)
+pub mod walk_map; // Undying: the walk map built ahead of time
 pub mod water;
 pub mod world;
 

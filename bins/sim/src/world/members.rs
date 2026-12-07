@@ -943,6 +943,8 @@ pub(super) struct OwnTick {
     /// The `distGround` and `waterDepth` bytes of the ground and water under the player, each
     /// when it changed since its client got it ([`nw_sim_core::Footing::change_since`]).
     pub(super) footing: (Option<u8>, Option<u8>),
+    /// The body yaw (own `rotation`), when it changed since the last own state.
+    pub(super) facing: Option<f32>,
 }
 
 impl OwnTeleport {
@@ -1027,6 +1029,7 @@ pub(super) fn own_group(
                 tick.view,
                 tick.slayer.time,
             )?
+            .with_rotation(tick.facing)?
             .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
             .with_footing(ground_distance, water_depth),
         );
@@ -1340,6 +1343,7 @@ mod tests {
         },
         view: None,
         footing: (None, None),
+        facing: None,
     };
     const REFUSED: OwnTick = OwnTick {
         with_position: false,

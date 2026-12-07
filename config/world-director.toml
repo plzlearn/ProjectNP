@@ -34,7 +34,10 @@ level = "newworld_vitaeeterna"
 # spread new players over the map.
 start_positions = [{ x = 11132.5, y = 7305.9 }]
 # The edge length of one map cell, in metres. 2048 is one region of the map file.
-cell_size_m = 2048.0
+cell_size_m = 512.0
+# Undying, BOT TEST ONLY: the border of two sims at x = 11264, 132 m east of the start position
+# where the load-test bots stand, so that undying-border-test.sh reaches it in half a minute.
+stripe_borders_m = [[11264.0]]
 # The longest wait, in milliseconds, for a sim to take a player who logs in. Keep it below
 # join_timeout_ms of config/rep-gateway.toml.
 admit_timeout_ms = 3000
@@ -43,13 +46,32 @@ admit_timeout_ms = 3000
 heartbeat_interval_ms = 1000
 # How many heartbeats in a row a sim may miss. After that, the director gives its cells to the
 # other sims.
-heartbeat_misses = 3
+heartbeat_misses = 15
 # The address of the Prometheus metrics page. Keep it on an address that only your servers can
 # reach.
 metrics_listen = "127.0.0.1:9103"
 # How much the director logs: "error", "warn", "info", "debug" or "trace", or a filter per
 # module, for example "info,world_director=debug".
 log_filter = "info"
+
+# Layers (the client calls them shards): copies of the open world, each run by the sims with its
+# `layer` in config/sim.toml. A player who logs in goes to the layer of the group, else the last
+# layer when it has room, else the least full. (Undying T060) Left out, every setting below is
+# its default; with sims of one layer it changes nothing.
+# [layers]
+# A layer whose sim at the spot has this many players takes new players only when every layer
+# is over it. Left out, only the sims' max_players counts.
+# soft_cap = 50
+# How long, in milliseconds, the director keeps a player's last layer after the player left.
+# last_layer_ttl_ms = 900000
+# How long, in milliseconds, the director waits for social to name the player's group.
+# group_timeout_ms = 300
+# The shortest time, in milliseconds, between two layer switches of a player, kept over a
+# relog (game masters have none): a gather node cannot be farmed by hopping layers.
+# switch_cooldown_ms = 600000
+# How long, in milliseconds, a layer that a game master drains (!shard drain <layer>) takes no
+# new players before its sims move the rest to the other layers.
+# drain_grace_ms = 1800000
 
 # The world database: characters and the saved world. Write the address without the password.
 # max_connections is the size of the connection pool.
@@ -79,6 +101,12 @@ empty_timeout_ms = 300000
 open_timeout_ms = 1000
 # The longest wait, in milliseconds, for the social service to answer a question about a group.
 group_timeout_ms = 500
+# Undying: an expedition queue (random or chosen expedition) does not wait for a full party of 5.
+# After small_group_wait_ms a lone player or short group gets its pop and goes in as it is.
+# Must match small_group_entry of config/sim.toml and config/edge.toml. false = retail (wait
+# for 5).
+small_group_entry = true
+small_group_wait_ms = 0
 
 # The 3v3 arena queue. match_size is the number of players in one match: 6 for a 3v3. With 2,
 # the queue makes 1v1 matches, as retail did when few players queued. accept_timeout_ms is how
@@ -88,14 +116,16 @@ match_size = 6
 accept_timeout_ms = 45000
 
 # The Outpost Rush queue: two teams of half the match size each (retail: 40, two teams of 20). A
-# small even size such as 2 or 4 lets a few test players start a match. accept_timeout_ms counts
-# from the moment the instance is open.
+# small even size such as 2 or 4 lets a few test players start a match; 1 starts a solo test
+# match (one team, no win for the empty team). accept_timeout_ms counts from the moment the
+# instance is open.
 [instances.outpost_rush]
-match_size = 40
+match_size = 4
 accept_timeout_ms = 90000
 
 # The capture the flag queue: two teams of half the match size each (retail: 20, two teams of
-# 10). A small even size such as 2 or 4 lets a few test players start a match.
+# 10). A small even size such as 2 or 4 lets a few test players start a match; 1 starts a solo
+# test match (one team, no win for the empty team).
 [instances.capture_the_flag]
 match_size = 20
 accept_timeout_ms = 90000
@@ -110,18 +140,25 @@ fill_wait_ms = 60000
 
 # The director can start the instance sims itself, on this machine, and stop the ones it started
 # when they stay free. Leave this section out to start instance sims by hand.
-# [instances.launch]
+[instances.launch]
 # The sim program and its arguments.
-# program = "target/release/sim"
-# args = ["--config", "config/sim.toml"]
+program = "target/release/sim"
+args = ["--config", "config/sim.toml"]
 # How many free instance sims each level keeps ready while players ask for it.
-# spare_per_level = 1
-# The most instance sims that run at one time.
-# max_sims = 64
+spare_per_level = 1
+# The most instance sims that run at one time. (Undying: 6, memory on the test VM)
+max_sims = 6
 # The start of the names of the sims the director starts.
-# id_prefix = "inst"
+id_prefix = "inst"
 # A level that nobody asked for in this many milliseconds keeps no free sim ready.
-# forget_after_ms = 600000
+forget_after_ms = 600000
 # How long, in milliseconds, a player waits for a sim that the director starts for the player.
 # Keep it below instance_request_timeout_ms of config/sim.toml. Left out, it is 60000.
 # start_wait_ms = 60000
+
+# Undying (intro1): new characters skip the tutorial: they start on a start beach with the
+# kit, potions and quest a finished tutorial gives, and no tutorial sim is needed. Set
+# everyone = false (or leave the section out) to send new characters to the tutorial sim.
+# character_prefixes and game_masters skip it for some characters only.
+[tutorial_skip]
+everyone = true

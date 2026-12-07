@@ -24,7 +24,7 @@ game_dir = "/opt/new-world"
 heartbeat_interval_ms = 1000
 # How many heartbeats in a row a sim may miss before its players count as offline. Use the same
 # value as heartbeat_misses of config/world-director.toml.
-heartbeat_misses = 3
+heartbeat_misses = 15
 # The longest wait, in milliseconds, for a sim to move a player's coin into or out of a
 # company treasury.
 coin_timeout_ms = 2000

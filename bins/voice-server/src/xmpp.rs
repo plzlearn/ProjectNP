@@ -38,7 +38,7 @@ const PLAIN_MECHANISM: &str = "PLAIN";
 /// is "me" only with that account in its jid; a retail login (`Game.log`) also ends in `+B.`.
 const SDK_ID_TAG: &str = "+B.";
 /// The id of every stream: one per connection, and no client reads it back.
-const STREAM_ID: &str = "blighted-voice";
+const STREAM_ID: &str = "undying-voice";
 /// The resource a bind without one gets.
 const DEFAULT_RESOURCE: &str = "voice";
 /// Separator of the `PLAIN` message: authorization id, authentication id, password.

@@ -5,8 +5,6 @@
 //! distance the lower id wins. Each update says which entities entered, left, or stayed, so the
 //! caller sends a full state, a removal, or changes only.
 
-use std::collections::BTreeSet;
-
 use crate::movement::Position;
 
 /// The result of one interest update. Each list is sorted.
@@ -25,7 +23,9 @@ pub struct InterestChanges<Id> {
 pub struct Interest<Id> {
     radius_m: f32,
     max_visible: usize,
-    seen: BTreeSet<Id>,
+    /// Undying (T389): the seen ids, sorted and without repeats (a merge of sorted Vecs each
+    /// update, not three new BTreeSets per player and tick).
+    seen: Vec<Id>,
 }
 
 impl<Id: Copy + Ord> Interest<Id> {
@@ -34,8 +34,13 @@ impl<Id: Copy + Ord> Interest<Id> {
         Self {
             radius_m,
             max_visible,
-            seen: BTreeSet::new(),
+            seen: Vec::new(),
         }
+    }
+
+    /// Undying: the most entities it sees (`!stats`).
+    pub const fn max_visible(&self) -> usize {
+        self.max_visible
     }
 
     /// Sees at most `max_visible` entities from the next [`Interest::update`] on.
@@ -61,14 +66,36 @@ impl<Id: Copy + Ord> Interest<Id> {
             });
             near.truncate(self.max_visible);
         }
-        let now: BTreeSet<Id> = near.into_iter().map(|(.., id)| id).collect();
-        let changes = InterestChanges {
-            entered: now.difference(&self.seen).copied().collect(),
-            left: self.seen.difference(&now).copied().collect(),
-            stayed: now.intersection(&self.seen).copied().collect(),
-        };
+        let mut now: Vec<Id> = near.into_iter().map(|(.., id)| id).collect();
+        now.sort_unstable();
+        now.dedup();
+        let (mut entered, mut left, mut stayed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut old) = (now.iter().peekable(), self.seen.iter().peekable());
+        while let (Some(&&id), Some(&&was)) = (new.peek(), old.peek()) {
+            match id.cmp(&was) {
+                std::cmp::Ordering::Less => {
+                    entered.push(id);
+                    new.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    left.push(was);
+                    old.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    stayed.push(id);
+                    new.next();
+                    old.next();
+                }
+            }
+        }
+        entered.extend(new);
+        left.extend(old);
         self.seen = now;
-        changes
+        InterestChanges {
+            entered,
+            left,
+            stayed,
+        }
     }
 }
 
@@ -170,6 +197,47 @@ mod tests {
             ],
         );
         assert_eq!(seen.entered, vec![4, 7]);
+    }
+
+    /// Undying (T389): the sorted merge gives the same changes as the set differences of the
+    /// BTreeSets it replaced, over a long run of random crowds with repeats and pins.
+    #[test]
+    fn the_merge_matches_the_set_differences() {
+        use std::collections::BTreeSet;
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let mut interest = Interest::new(RADIUS, 12);
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        for round in 0..2_000 {
+            let crowd: Vec<(u64, Position, bool)> = (0..next(30))
+                .map(|_| (next(40), at(next(160) as f32), next(8) == 0))
+                .collect();
+            let changes = interest.update(at(0.0), crowd.iter().copied());
+            let mut near: Vec<(bool, f32, u64)> = crowd
+                .iter()
+                .map(|(id, place, pinned)| (!pinned, at(0.0).horizontal_distance(*place), *id))
+                .filter(|(_, distance, _)| *distance <= RADIUS)
+                .collect();
+            if near.len() > 12 {
+                near.sort_unstable_by(|a, b| {
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+                });
+                near.truncate(12);
+            }
+            let now: BTreeSet<u64> = near.into_iter().map(|(.., id)| id).collect();
+            let expected = InterestChanges {
+                entered: now.difference(&seen).copied().collect(),
+                left: seen.difference(&now).copied().collect(),
+                stayed: now.intersection(&seen).copied().collect(),
+            };
+            assert_eq!(changes, expected, "round {round}");
+            seen = now;
+        }
     }
 
     #[test]

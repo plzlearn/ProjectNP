@@ -949,6 +949,48 @@ impl NodeKind {
         }
     }
 
+    /// The child slot of a decorator or sub-tree reference, to change.
+    pub fn child_mut(&mut self) -> Option<&mut Option<NodeId>> {
+        match self {
+            Self::SubTree { root: child, .. }
+            | Self::BlackboardCondition { child, .. }
+            | Self::DistanceCondition { child, .. }
+            | Self::Cooldown { child, .. }
+            | Self::IsCooldownActive { child, .. }
+            | Self::MannequinTag { child, .. }
+            | Self::SetMannequinTag { child, .. }
+            | Self::ActionTargetTracker { child, .. }
+            | Self::Timer { child, .. }
+            | Self::FrequencyLimiter { child, .. }
+            | Self::VariableExists { child, .. }
+            | Self::CountLimiter { child, .. }
+            | Self::LockTargetSelection { child }
+            | Self::RandomChance { child, .. }
+            | Self::StatusEffect { child, .. }
+            | Self::EncounterEvent { child, .. }
+            | Self::AlwaysSucceed { child, .. }
+            | Self::VariableMonitor { child, .. }
+            | Self::VisibilityRaycast { child, .. }
+            | Self::EntityQuery { child, .. }
+            | Self::Repeater { child, .. }
+            | Self::ManualTargeting { child, .. } => Some(child),
+            _ => None,
+        }
+    }
+
+    /// The children of a composite, to change.
+    pub fn children_mut(&mut self) -> Option<&mut Children> {
+        match self {
+            Self::Sequencer(children)
+            | Self::PermissiveSequencer(children)
+            | Self::Selector(children)
+            | Self::UtilitySelector { children, .. }
+            | Self::Parallel { children, .. }
+            | Self::ForEachTarget { children, .. } => Some(children),
+            _ => None,
+        }
+    }
+
     /// The CAGE task a leaf requests, when it is a CAGE, navigation or strafe action.
     pub fn task(&self) -> Option<Param> {
         match self {

@@ -213,6 +213,10 @@ pub struct Admit {
     /// The chat mute and the jail that staff put on the account.
     #[serde(default)]
     pub holds: StaffHolds,
+    /// Undying (T060): the layer the player is placed on: an area sim's own, and the layer the
+    /// tutorial's exit goes to.
+    #[serde(default = "crate::layer::first_layer")]
+    pub layer: u16,
 }
 
 /// The holds that staff put on an account for a time (the admin site's staff actions, global
@@ -289,6 +293,10 @@ pub struct CellTable {
     pub sims: Vec<SimSlot>,
     /// The owner of every cell, row by row, as an index into `sims`.
     pub owners: Vec<Option<u16>>,
+    /// Undying (T060): the layer whose sims own the cells (1 with one layer). The sims of other
+    /// layers, levels and instances follow in `sims` without cells.
+    #[serde(default = "crate::layer::first_layer")]
+    pub layer: u16,
 }
 
 /// Where a carried item is.
@@ -470,6 +478,9 @@ pub struct HandoffOffer {
     /// Whether the account has the game master rank, as in [`Admit::game_master`].
     #[serde(default)]
     pub game_master: bool,
+    /// Undying: the player's time without real input (ms), for the taker's AFK kick.
+    #[serde(default)]
+    pub afk_idle_ms: u64,
     /// Whether the account is in probation, as in [`Admit::account_in_probation`].
     #[serde(default)]
     pub account_in_probation: bool,
@@ -507,6 +518,283 @@ pub struct HandoffOffer {
     /// The account's staff holds, as in [`Admit::holds`].
     #[serde(default)]
     pub holds: StaffHolds,
+    // Undying: the version of the newest global map data (class 3780, the breach points) the
+    // client has; the taker's lists go on above it (each sim counts its own changes).
+    /// The version of the newest global map data the client has.
+    #[serde(default)]
+    pub map_version: u64,
+    // Undying: the client names its areas only when they change, so a taker in the same level
+    // keeps them (area chat, territory loot tags, the territory share of experience).
+    /// The areas and points of interest the client named last; empty for a new level.
+    #[serde(default)]
+    pub areas: Vec<u16>,
+    /// The zone the client named last; `None` for a new level.
+    #[serde(default)]
+    pub zone: Option<u32>,
+    /// Undying (T060): a move to another layer at the same spot (`enter_level` set): the taker
+    /// sends the open-world level change and does not take it for a tutorial exit.
+    #[serde(default)]
+    pub layer_move: bool,
+    /// Undying: it holds the block key, and its guard broke since the press. The taker keeps
+    /// them, so the others do not see its block drop at the border until its next input.
+    #[serde(default)]
+    pub block_key: bool,
+    /// See [`HandoffOffer::block_key`].
+    #[serde(default)]
+    pub guard_broken: bool,
+    /// Undying: the rest of its moment over a sim border (stamina, effects, keys, ride, what
+    /// its viewers have); `None` for a level change.
+    #[serde(default)]
+    pub crossing: Option<CrossingState>,
+}
+
+/// Undying: what a player carries over a sim border besides its saved state (crossing audit
+/// 2026-12-04), so neither it nor anyone who sees it notices the border. Times on a sim's own
+/// clock go as what is left or how long ago at the offer; server times (ms since 2000-01-01) go
+/// as they are. Built once per crossing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CrossingState {
+    /// The counter of the newest input record the giver read: the taker reads none of them again.
+    pub input_counter: Option<u16>,
+    /// The version of the replicated lists its client has (status effects and others).
+    pub list_version: u64,
+    /// Its stamina and its regen.
+    pub stamina: CarriedStamina,
+    /// Its mana, its regen and its heart rune charge.
+    pub mana: CarriedMana,
+    /// Its combat status; `None` out of combat.
+    pub combat: Option<CarriedCombat>,
+    /// Every status effect it holds.
+    pub effects: CarriedEffects,
+    /// What the players who see it have of it.
+    pub remote: Option<CarriedRemote>,
+    /// Its keys and moves as its slayer state read them last.
+    pub slayer: CarriedSlayer,
+    /// Its keys, grit and reaction count as the attacks read them.
+    pub keys: CarriedKeys,
+    /// Its mount: the ride's stamina and dash (the ridden mount is in its progression), and
+    /// its client's dash and walk settings, which the client sends once.
+    pub mount: CarriedRide,
+    /// Its affliction meters.
+    pub afflictions: CarriedAfflictions,
+    /// When each of its passive abilities fires again (lowercase id, server ms).
+    pub passives: Vec<(String, u64)>,
+    /// The top of the fall its body is in.
+    pub fall_apex_z: Option<f32>,
+}
+
+/// A player's stamina at a crossing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedStamina {
+    /// Now.
+    pub current: f32,
+    /// What is left of the regen delay (ms).
+    pub delay_ms: u64,
+    /// In how many ms a land dodge starts the delay again.
+    pub restart_in_ms: Option<u64>,
+    /// The delay ended and regen has not sent its first step yet.
+    pub regen_starting: bool,
+    /// The block key is held: no regen.
+    pub block_held: bool,
+    /// How many more ms a hit reaction holds the regen.
+    pub regen_held_ms: Option<u64>,
+}
+
+/// A player's mana at a crossing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedMana {
+    /// Now.
+    pub current: f32,
+    /// Its max.
+    pub max: f32,
+    /// The value its client has.
+    pub sent: Option<f32>,
+    /// Mana back per second.
+    pub regen_per_s: f32,
+    /// The heart rune charge, points, and the whole percent its client has.
+    pub rune_points: f32,
+    /// See [`CarriedMana::rune_points`].
+    pub rune_sent: Option<u8>,
+}
+
+/// A player's combat status at a crossing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedCombat {
+    /// In how many ms the combat concludes.
+    pub concluded_in_ms: u64,
+    /// How many ms ago its last hit was.
+    pub last_hit_ago_ms: u64,
+}
+
+/// The status effects of a player at a crossing: all of them, so the taker neither drops the
+/// ones a hit or an ability put on it nor adds the standing ones (load, perks, trophies) again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedEffects {
+    /// The held effects, in order.
+    pub held: Vec<CarriedEffect>,
+    /// The equip load whose effects it holds (0 fast, 1 normal, 2 slow, 3 overburdened).
+    pub equip_load: Option<u8>,
+    /// The effects its worn perks hold (effect, potency).
+    pub perk_effects: Vec<(u32, f64)>,
+    /// The effects the trophies of its houses hold (effect, potency).
+    pub trophy_effects: Vec<(u32, f64)>,
+    /// Its client's local map was not empty.
+    pub local_shown: bool,
+    /// Its client's lightweight map was not empty.
+    pub lightweight_shown: bool,
+}
+
+/// One held status effect at a crossing; times are server ms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarriedEffect {
+    /// Its CRC-32.
+    pub crc: u32,
+    /// Its key in the maps.
+    pub key: u16,
+    /// What applied it.
+    pub source: u64,
+    /// A used consumable added it.
+    pub consumable: bool,
+    /// When it was added.
+    pub added_ms: u64,
+    /// When it ends.
+    pub ends_ms: Option<u64>,
+    /// The potency of one stack.
+    pub potency: f64,
+    /// Its stacks.
+    pub stacks: u8,
+    /// Its applications (the wire's count).
+    pub applications: u8,
+    /// When its next vitals change comes.
+    pub next_tick_ms: Option<u64>,
+    /// The hit that applied it.
+    pub hit_amount: f64,
+    /// The hits it took.
+    pub hits_taken: u32,
+    /// What a save keeps of it: the consumable or token, its `StatusID`, `DisablePauseOnPersist`.
+    pub kept: Option<(String, String, bool)>,
+}
+
+/// What the players who see a player have of it at a crossing: the taker goes on from it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CarriedRemote {
+    /// It as its viewers last got it: its ALC clock and number, view, slayer state, posture,
+    /// flags and gear version.
+    pub ghost: PlayerGhost,
+    /// Its facing is a pad run's.
+    pub facing_from_stick: bool,
+}
+
+/// A player's keys and moves as its slayer state read them last.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedSlayer {
+    /// The attack key is down.
+    pub attack_down: bool,
+    /// The block key is down.
+    pub block_down: bool,
+    /// The right-click is held with a weapon drawn.
+    pub alt_held: bool,
+    /// The dodge key is down.
+    pub dodge_held: bool,
+    /// The jump key is down.
+    pub jump_held: bool,
+    /// A weapon is drawn.
+    pub drawn: bool,
+    /// The stance of the weapon drawn.
+    pub drawn_stance: Option<u32>,
+    /// Its posture: 0 stand, 1 crouch, 2 prone.
+    pub posture: u8,
+    /// It moves by its keys: backward or not, and the slayer state of the move.
+    pub moving: Option<(bool, u64)>,
+    /// The slayer state it plays.
+    pub played_state: Option<u64>,
+    /// It rides.
+    pub riding: bool,
+    /// It swims: 0 out, 1 floating, 2 stroking.
+    pub swim: u8,
+}
+
+/// A player's keys as the attacks read them, its grit and its reaction count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedKeys {
+    /// The attack key is down.
+    pub attack_down: bool,
+    /// The last record held block.
+    pub blocking: bool,
+    /// The dodge key is down.
+    pub dodge_held: bool,
+    /// The quick slot key held.
+    pub quick_slot_held: Option<u8>,
+    /// The entity it locks on.
+    pub lock_target: Option<u64>,
+    /// How many ms ago its last attack was.
+    pub last_attack_ago_ms: Option<u64>,
+    /// How many ms ago its last spread shot was.
+    pub last_shot_ago_ms: Option<u64>,
+    /// Its grit.
+    pub grit: f32,
+    /// How many ms ago a hit last took grit.
+    pub grit_hit_ago_ms: Option<u64>,
+    /// Its reaction count.
+    pub reaction_count: f32,
+    /// Its last combo step: the step, the kind (0 light, 1 heavy, 2 charged) and how many ms
+    /// ago it started; the next press goes on from it.
+    pub combo: Option<(u8, u8, u64)>,
+}
+
+/// A player's ride and mount settings at a crossing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedRide {
+    /// The mount's stamina.
+    pub stamina: f32,
+    /// Seconds left before it regenerates.
+    pub regen_delay_s: f32,
+    /// The dash key toggles the dash.
+    pub dash_toggle: bool,
+    /// The dash is toggled on.
+    pub auto_dash: bool,
+    /// The dash key in the newest record.
+    pub dash_held: bool,
+    /// The jump key in the newest record.
+    pub jump_held: bool,
+    /// It dashes.
+    pub dashing: bool,
+    /// The body moved in the last tick.
+    pub moving: bool,
+    /// The walk key gives the slow walk.
+    pub slow_walk: bool,
+}
+
+/// A player's affliction meters at a crossing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedAfflictions {
+    /// The meters, in key order.
+    pub meters: Vec<CarriedMeter>,
+    /// The effects that tick the meters, and when next (server ms).
+    pub runs: Vec<(u32, u64)>,
+    /// The count of meter sends: the lists' id.
+    pub sends: u64,
+}
+
+/// One affliction meter at a crossing; times are server ms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CarriedMeter {
+    /// The kind.
+    pub kind: u32,
+    /// The item key.
+    pub int_id: u8,
+    /// The top.
+    pub top: f32,
+    /// The value at `since_ms`.
+    pub value: f32,
+    /// When the value and the phase were set.
+    pub since_ms: u64,
+    /// The phase: 0 holding until `until_ms`, 1 draining, 2 afflicted.
+    pub phase: u8,
+    /// See [`CarriedMeter::phase`].
+    pub until_ms: u64,
+    /// The full meter's effect is on its holder.
+    pub effect_added: bool,
 }
 
 /// The auto-pin setting of a login: on until the client turns it off.
@@ -1045,7 +1333,15 @@ pub const MAX_GHOST_BYTES: usize = 211
     + U32_BYTES
     + OPTION_F32_BYTES
     + OPTION_U64_PAIR_BYTES
-    + GHOST_PROFILE_BYTES;
+    + GHOST_PROFILE_BYTES
+    + OPTION_F32_BYTES
+    + GHOST_EFFECTS * GHOST_EFFECT_BYTES;
+/// Undying: most remote status effects a player ghost carries; the viewers of a player with more
+/// see the rest drop at a crossing (our choice: 16).
+pub const GHOST_EFFECTS: usize = 16;
+/// Most `postcard` bytes of one ghost effect: the option tag, a 3-byte key, the stacks and the
+/// potent flag.
+const GHOST_EFFECT_BYTES: usize = 6;
 /// Most `postcard` bytes of a player ghost's public profile: the title (a `u32`), the pronoun
 /// and the faction (a `u8` each, one byte) and the three [`GhostPvpFlags`] (one byte each).
 const GHOST_PROFILE_BYTES: usize = U32_BYTES + U8_BYTES + U8_BYTES + GHOST_PVP_FLAGS * BOOL_BYTES;
@@ -1231,6 +1527,25 @@ pub struct PlayerGhost {
     /// The weapon accuracy of its movement (ALC child 37).
     #[serde(default)]
     pub movement_accuracy: f32,
+    /// Undying: the yaw of its view, which is not always its facing: without it the viewers saw
+    /// the look turn to the facing at each crossing.
+    #[serde(default)]
+    pub yaw: Option<f32>,
+    /// Undying: the status effects others see on it (`m_remoteEffectsMap`), by key: without them
+    /// the viewers saw them drop as it crossed and come back.
+    #[serde(default)]
+    pub effects: [Option<GhostEffect>; GHOST_EFFECTS],
+}
+
+/// One status effect others see on a player ghost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostEffect {
+    /// Its key in the map.
+    pub key: u16,
+    /// Its stacks.
+    pub stacks: u8,
+    /// Its potency is above 0.
+    pub potent: bool,
 }
 
 /// How the body of a player ghost holds itself (ALC child 43).
@@ -1376,12 +1691,41 @@ pub struct Hit {
     /// thousandths ([`Hit::block_stamina_milli`]'s unit); 0 for a hit on a mob.
     #[serde(default)]
     pub breakout_milli: u32,
+    /// Undying (T354): a player's hit: where the attacker stood, for the kill credit range of a
+    /// mob that sees no ghost of it (a musket reaches 125 m, ghosts 100 m); `None` for a mob's
+    /// hit or from an older sim. In centimetres east, north and up ([`Hit::cm_of`]), so that a
+    /// hit stays comparable.
+    #[serde(default)]
+    pub attacker_at: Option<[i32; 3]>,
 }
+
+/// Undying (T354): centimetres per metre of [`Hit::attacker_at`].
+const CM_PER_M: f32 = 100.0;
 
 /// Thousandths per unit of [`Hit::block_stamina_milli`].
 const MILLI_PER_UNIT: f32 = 1_000.0;
 
 impl Hit {
+    /// Undying (T354): `point` in the centimetres of [`Hit::attacker_at`].
+    #[must_use]
+    // A world of some 14 km: far within i32 centimetres.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn cm_of(point: Point) -> [i32; 3] {
+        [point.x, point.y, point.z].map(|metres| (metres * CM_PER_M).round() as i32)
+    }
+
+    /// Undying (T354): the point of centimetres `cm` ([`Hit::attacker_at`]).
+    #[must_use]
+    // Centimetres of a world of some 14 km.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn point_of_cm([x, y, z]: [i32; 3]) -> Point {
+        Point {
+            x: x as f32 / CM_PER_M,
+            y: y as f32 / CM_PER_M,
+            z: z as f32 / CM_PER_M,
+        }
+    }
+
     /// `stamina` in the thousandths of [`Hit::block_stamina_milli`].
     #[must_use]
     // A block takes at most the full stamina, never below 0.
@@ -1414,6 +1758,81 @@ impl Hit {
     pub fn breakout(&self) -> f32 {
         self.breakout_milli as f32 / MILLI_PER_UNIT
     }
+}
+
+/// Undying (T354): the credit of a kill of the sender's mob for players of the receiver that
+/// hit it from across the border ([`crate::subject::sim_kill_credit`]). The receiver gives each
+/// its experience, game event, quest kill and loot bag, as the owner does for its own players.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KillCredit {
+    /// The mob's sim.
+    pub from: BusId,
+    /// The mob's entity number.
+    pub mob: u64,
+    /// crc32 of the lower-case vitals id.
+    pub vitals_id: u32,
+    /// crc32 of the lower-case spawn category; `None` for a spawn with none.
+    pub category_id: Option<u32>,
+    /// The spawn level.
+    pub level: u32,
+    /// Where it died (its bags lie there).
+    pub corpse: Point,
+    /// Its spawn point (the loot tracker's place).
+    pub spawn: Point,
+    /// Every player the kill credits, on every sim: the credit modifier's count.
+    pub credited: u32,
+    /// The receiver's players the kill credits.
+    pub players: Vec<u64>,
+    /// The killer, when it is one of [`KillCredit::players`].
+    pub killer: Option<u64>,
+}
+
+/// Undying (T354): which event of an open world encounter an [`EventCredit`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventCreditKind {
+    /// A won breach's reward game event.
+    Reward,
+    /// The encounter's success event, for quests.
+    Success,
+}
+
+/// Undying (T354): an open world encounter of the sender ended while ghosts of the receiver's
+/// players stood in its area ([`crate::subject::sim_event_credit`]); the receiver gives each
+/// the event, as the owner does for its own players.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCredit {
+    /// The encounter's sim.
+    pub from: BusId,
+    /// The event.
+    pub event: String,
+    /// Which event it is.
+    pub kind: EventCreditKind,
+    /// The receiver's players in the area.
+    pub players: Vec<u64>,
+}
+
+/// Undying (T354): a player of the sender harvested a gather node that stands in a cell of the
+/// receiver ([`crate::subject::sim_gather_claim`], request and reply): the node is the
+/// receiver's to deplete, and the harvest counts only when it grants the claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatherClaim {
+    /// The gatherer's sim.
+    pub from: BusId,
+    /// The node's id (raw GDE id, 16 bytes).
+    pub node: [u8; 16],
+    /// Its level gatherable point (the index in the level's gather points).
+    pub point: u64,
+    /// When it grows back after this harvest, ms from now.
+    pub respawn_in_ms: u64,
+}
+
+/// Undying (T354): the node's sim answers a [`GatherClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatherClaimReply {
+    /// The harvest counts: the node was free and is depleted now.
+    pub granted: bool,
+    /// For a depleted node: when it grows back, ms from now.
+    pub respawn_in_ms: Option<u64>,
 }
 
 /// The ghosts of one sim for another, every tick (M5 spec section 3.4), in one or more parts
@@ -1454,6 +1873,9 @@ pub struct SimHeartbeat {
     /// on it), with the instance it runs.
     #[serde(default)]
     pub instance: Option<crate::instance::InstanceBeat>,
+    /// Undying (T060): the layer of an open-map sim (1 with one layer).
+    #[serde(default = "crate::layer::first_layer")]
+    pub layer: u16,
 }
 
 /// Largest batch, in envelope bytes: well below [`MAX_BUS_MESSAGE_BYTES`] (M5 load spec
@@ -1531,6 +1953,23 @@ pub struct Heartbeat {
     pub id: BusId,
     /// Unix milliseconds when the process started.
     pub started_at_ms: u64,
+}
+
+/// Undying (gateway per box): a gateway's load and where players reach it, every heartbeat, for
+/// `world-director`, which hands it to `edge-http` for the login tickets. A message of its own, so
+/// the sims keep reading [`Heartbeat`] unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayStatus {
+    /// The gateway.
+    pub id: BusId,
+    /// Players routed through it.
+    pub players: u32,
+    /// Its `limits.max_connections`.
+    pub max_players: u32,
+    /// The public `IP:port` of its UDP listener; `None`: `edge-http` never hands it out.
+    pub public_address: Option<String>,
+    /// The layers whose area sims run on its machine; empty: none in particular.
+    pub layers: Vec<u16>,
 }
 
 /// How long a process may stay silent before it counts as gone: `misses` heartbeat intervals. A
@@ -1654,6 +2093,13 @@ mod tests {
         round_trip(Heartbeat {
             id: connection().gateway,
             started_at_ms: STARTED_AT_MS,
+        });
+        round_trip(GatewayStatus {
+            id: connection().gateway,
+            players: 7,
+            max_players: 2000,
+            public_address: Some("203.0.113.5:33435".to_owned()),
+            layers: vec![2, 3],
         });
     }
 
@@ -1800,6 +2246,7 @@ mod tests {
                 activated_ns: u64::MAX,
                 mutation_difficulty: Some(u8::MAX),
                 seat: None,
+                return_layer: 1,
             }),
         }
     }
@@ -1923,6 +2370,7 @@ mod tests {
                 chat_muted_until_ms: Some(1_800_000_000_000),
                 jailed_until_ms: None,
             },
+            layer: 2,
         });
         round_trip(AdmitReply::Admitted);
         round_trip(AdmitReply::Refused {
@@ -1938,6 +2386,7 @@ mod tests {
                 generation: STARTED_AT_MS,
             }],
             owners: vec![Some(0), None],
+            layer: 2,
         });
         let offer = HandoffOffer {
             connection: connection(),
@@ -1965,6 +2414,7 @@ mod tests {
             attribute_version: 9,
             fishing_sequence: 4,
             game_master: true,
+            afk_idle_ms: 1_200_000,
             account_in_probation: true,
             entitlements: vec!["Ent_Mount_MTX_1_wolf".to_owned()],
             balances: AccountBalances {
@@ -1979,6 +2429,57 @@ mod tests {
                 chat_muted_until_ms: None,
                 jailed_until_ms: Some(1_800_000_000_000),
             },
+            map_version: 41,
+            areas: vec![6, 4_011],
+            zone: Some(12),
+            layer_move: true,
+            block_key: true,
+            guard_broken: false,
+            crossing: Some(CrossingState {
+                input_counter: Some(u16::MAX),
+                list_version: 7,
+                combat: Some(CarriedCombat {
+                    concluded_in_ms: 9_000,
+                    last_hit_ago_ms: 1_000,
+                }),
+                effects: CarriedEffects {
+                    held: vec![CarriedEffect {
+                        crc: 0xDEAD_BEEF,
+                        key: 3,
+                        source: MOB_ENTITY_BASE,
+                        consumable: false,
+                        added_ms: 1_000,
+                        ends_ms: Some(9_000),
+                        potency: 1.5,
+                        stacks: 2,
+                        applications: 2,
+                        next_tick_ms: Some(2_000),
+                        hit_amount: 40.0,
+                        hits_taken: 1,
+                        kept: Some(("Food".to_owned(), "FoodT2".to_owned(), false)),
+                    }],
+                    equip_load: Some(1),
+                    perk_effects: vec![(5, 2.0)],
+                    ..CarriedEffects::default()
+                },
+                mount: CarriedRide {
+                    stamina: 80.0,
+                    slow_walk: true,
+                    ..CarriedRide::default()
+                },
+                afflictions: CarriedAfflictions {
+                    meters: vec![CarriedMeter {
+                        kind: 9,
+                        phase: 2,
+                        ..CarriedMeter::default()
+                    }],
+                    runs: vec![(4, 5)],
+                    sends: 3,
+                },
+                passives: vec![("passive_a".to_owned(), 5_000)],
+                fall_apex_z: Some(31.5),
+                ..CrossingState::default()
+            }),
             items: Some(vec![CarriedItem {
                 item_id: "PotionHealthT1".to_owned(),
                 quantity: 2,
@@ -2042,6 +2543,7 @@ mod tests {
             max_players: 2000,
             level: "newworld_vitaeeterna".to_owned(),
             instance: None,
+            layer: 2,
         });
         round_trip(SimHeartbeat {
             id: sim(),
@@ -2049,6 +2551,7 @@ mod tests {
             players: 1,
             max_players: 5,
             level: "nw_dungeon_windsward_00".to_owned(),
+            layer: 1,
             instance: Some(crate::instance::InstanceBeat {
                 running: Some(crate::instance::RunningInstance {
                     instance: Uuid::from_u128(1),
@@ -2210,6 +2713,12 @@ mod tests {
                 dodging: true,
                 stamina_segments: u8::MAX,
                 movement_accuracy: f32::MAX,
+                yaw: Some(f32::MAX),
+                effects: [Some(GhostEffect {
+                    key: u16::MAX,
+                    stacks: u8::MAX,
+                    potent: true,
+                }); GHOST_EFFECTS],
             }),
             ..ghost
         };
@@ -2236,6 +2745,7 @@ mod tests {
             hit_stun: 0,
             stagger_milli: 0,
             breakout_milli: 0,
+            attacker_at: Some(Hit::cm_of(POINT)),
         });
         round_trip(Hit {
             target: CONNECTION,
@@ -2250,6 +2760,47 @@ mod tests {
             hit_stun: 18,
             stagger_milli: 50_000,
             breakout_milli: 0,
+            attacker_at: None,
+        });
+    }
+
+    #[test]
+    fn kill_credits_round_trip() {
+        round_trip(KillCredit {
+            from: sim(),
+            mob: MOB_ENTITY_BASE + 7,
+            vitals_id: 11,
+            category_id: Some(12),
+            level: 14,
+            corpse: POINT,
+            spawn: POINT,
+            credited: 2,
+            players: vec![CONNECTION],
+            killer: Some(CONNECTION),
+        });
+    }
+
+    #[test]
+    fn event_credits_round_trip() {
+        round_trip(EventCredit {
+            from: sim(),
+            event: "Event_Breach".to_owned(),
+            kind: EventCreditKind::Success,
+            players: vec![CONNECTION],
+        });
+    }
+
+    #[test]
+    fn gather_claims_round_trip() {
+        round_trip(GatherClaim {
+            from: sim(),
+            node: [7; 16],
+            point: 12,
+            respawn_in_ms: 600_000,
+        });
+        round_trip(GatherClaimReply {
+            granted: false,
+            respawn_in_ms: Some(1_000),
         });
     }
 

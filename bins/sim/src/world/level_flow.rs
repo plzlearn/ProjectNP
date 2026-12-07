@@ -4,8 +4,9 @@
 //!
 //! - About [`LEVEL_INFO_AGAIN_MS`] after a `LevelInfoChangedMsg`, the server sends it again; the
 //!   client acknowledges the level (5181), and the server sends the phases of its sectors (6310).
-//! - Every player starts with the expansion and the achievement of its archetype pick. In the
-//!   tutorial, the quest's task tree sets the achievements that unlock the client's videos and
+//! - Every player starts with the expansion and the achievement of its archetype pick, and in the
+//!   open world with the trading post unlock ([`TRADING_POST_UNLOCK`]). In the tutorial, the
+//!   quest's task tree sets the achievements that unlock the client's videos and
 //!   cutscenes ([`crate::objectives`]). The server allows each cutscene the client asks for
 //!   (6703 → 6707) and closes it when it ends (6705 → 6709).
 //! - When the client asks to leave the tutorial (502), the server shows the loading screen (3951)
@@ -38,6 +39,11 @@ const LATER_ENTRY_VERSION: u64 = 0;
 /// The achievement of the Rise of the Angry Earth expansion; every account of this server has it
 /// (retail sets it 5 s after login).
 const EXPANSION_UNLOCK: &str = "Expansion_2023_Unlock";
+/// Undying: the achievement the client's trading post prompt needs (`uidatabase.uidb`,
+/// `OpenTradingPostOption`, `Required Achievement Name`; without it the post shows its name and
+/// no "E"). Retail sets it in the inn tutorial quest and on every player of a seasonal world;
+/// here every open-world player has it.
+const TRADING_POST_UNLOCK: &str = "S_hearthhome";
 /// The version of the first full achievement state (retail value).
 const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 
@@ -46,6 +52,8 @@ const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 pub struct AchievementRules {
     indexes: AchievementIndexes,
     expansion: Option<u32>,
+    /// The bit of [`TRADING_POST_UNLOCK`].
+    trading_post: Option<u32>,
     /// The bit of each archetype pick, by backstory id.
     archetypes: HashMap<String, u32>,
 }
@@ -71,6 +79,7 @@ impl AchievementRules {
     pub fn of(indexes: &AchievementIndexes, archetype_unlocks: &[(String, String)]) -> Self {
         Self {
             expansion: indexes.index(EXPANSION_UNLOCK),
+            trading_post: indexes.index(TRADING_POST_UNLOCK),
             archetypes: archetype_unlocks
                 .iter()
                 .filter_map(|(backstory, achievement)| {
@@ -211,7 +220,8 @@ pub(super) struct LevelFlow {
 impl LevelFlow {
     /// The flow after `level_info` went to the client of entity `entity` at `now_ms`, after
     /// `phasing_sequence` updates. Every player starts with the expansion and the achievement of
-    /// its archetype pick (`backstory`), and keeps the `carried` bits of the level before; its
+    /// its archetype pick (`backstory`), outside the tutorial with the trading post unlock, and
+    /// keeps the `carried` bits of the level before; its
     /// first full state goes on above `carried_version`, the newest state its client has.
     #[allow(clippy::too_many_arguments, reason = "the flow's start values")]
     pub(super) fn after_level_info(
@@ -233,7 +243,8 @@ impl LevelFlow {
             changes: Vec::new(),
         };
         let archetype = backstory.and_then(|backstory| rules.archetypes.get(backstory).copied());
-        for bit in [rules.expansion, archetype]
+        let trading_post = rules.trading_post.filter(|_| !tutorial);
+        for bit in [rules.expansion, archetype, trading_post]
             .into_iter()
             .flatten()
             .chain(carried.iter().copied())
@@ -580,6 +591,67 @@ mod tests {
             &indexes,
             &[(WARMONGER.to_owned(), "Archetype_Warmonger".to_owned())],
         )
+    }
+
+    /// The index of `S_hearthhome` in build 25810808.
+    const TRADING_POST_BIT: u32 = 2_050;
+
+    fn with_trading_post() -> AchievementRules {
+        let indexes = AchievementIndexes::build([
+            (EXPANSION_UNLOCK.to_owned(), EXPANSION_BIT),
+            (TRADING_POST_UNLOCK.to_owned(), TRADING_POST_BIT),
+        ]);
+        AchievementRules::of(&indexes, &[])
+    }
+
+    fn entry(rules: &AchievementRules, tutorial: bool, carried: &[u32]) -> LevelFlow {
+        LevelFlow::after_level_info(
+            ENTITY,
+            LevelInfoChangedMsg::of_level(TUTORIAL_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
+            NOW,
+            0,
+            rules,
+            tutorial,
+            None,
+            carried,
+            0,
+        )
+    }
+
+    /// The client offers the trading post only to a player with `S_hearthhome`: an open-world
+    /// player has it in its first full state, a saved character without it too, and it is in
+    /// the bits a save writes.
+    #[test]
+    fn an_open_world_player_starts_with_the_trading_post_unlock() {
+        const SAVED: [u32; 1] = [832];
+        let rules = with_trading_post();
+        let mut flow = entry(&rules, false, &SAVED);
+        assert!(flow.has_achievement(&rules, TRADING_POST_UNLOCK));
+        assert!(flow.has_achievement(&rules, "s_Hearthhome"), "any case");
+        let first = flow.first_achievements();
+        assert!(bit(&first, TRADING_POST_BIT));
+        assert_eq!(flow.take_achievement_changes(), None, "in the full state");
+        assert_eq!(
+            flow.achievement_bits(),
+            [SAVED[0], TRADING_POST_BIT, EXPANSION_BIT]
+        );
+    }
+
+    #[test]
+    fn the_tutorial_does_not_set_the_trading_post_unlock() {
+        let rules = with_trading_post();
+        let flow = entry(&rules, true, &[]);
+        assert!(!flow.has_achievement(&rules, TRADING_POST_UNLOCK));
+        assert_eq!(flow.achievement_bits(), [EXPANSION_BIT]);
+    }
+
+    /// The content of the pinned build has the achievement at the bit the client tests.
+    #[test]
+    fn the_content_has_the_trading_post_unlock() {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rules = AchievementRules::of(&AchievementIndexes::from_tables(&bundle.tables), &[]);
+        assert_eq!(rules.trading_post, Some(TRADING_POST_BIT));
     }
 
     fn flow() -> LevelFlow {

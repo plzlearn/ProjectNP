@@ -4,7 +4,7 @@
 //!
 //! - Every player's client gets the week's mutations once it spawned, and again when the week
 //!   turns: `GameModeMutationSchedulerReplicatedState` (2201) as component 6 of entity slot 2
-//!   (Observed in 549 retail ledgers; [`schedule_group`]).
+//!   (Observed in 549 retail ledgers; [`schedule_group_of`]).
 //! - A 5037's byte is the difficulty the player asks for (Inferred: 0 in every capture, all of
 //!   which were normal runs; [`difficulty_of_request`]). An activation of a mutated difficulty
 //!   is refused with `ScheduledNotAvailable` when the game mode is not mutated this week,
@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nw_bus::InstanceStay;
-use nw_content::instances::InstanceMode;
+use nw_content::instances::{InstanceKind, InstanceMode};
 use nw_content::mutations::{AppliedEffect, MutationCatalog, MutationContext, MutationWeek};
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
@@ -49,6 +49,11 @@ const NS_PER_SECOND: u64 = 1_000_000_000;
 pub(super) const FIRST_RANK: u8 = 1;
 /// A completion event's item, once.
 const ONE: u32 = 1;
+/// The rank of an expedition's difficulty progression the end of a normal run gives: its first
+/// mutation difficulty opens (Observed: 18 of 18 retail normal runs whose player had no entry
+/// sent it at rank 1 with the run's end state, 0.01 to 0.07 s apart; Starstone 874.585 s,
+/// `1565843079360020562_Tempest` 2198.551 s).
+const NORMAL_RUN_RANK: u16 = 1;
 
 /// The difficulty a 5037 asks for: `None` for a normal run.
 pub(super) const fn difficulty_of_request(byte: u8) -> Option<u8> {
@@ -131,20 +136,41 @@ fn schedule_state(week: &MutationWeek, version: u64) -> MutationSchedulerState {
 /// # Errors
 ///
 /// Returns [`MessageError`] when the state cannot be encoded.
+// Undying (T389): the bundle step reads the week once a tick ([`schedule_group_of`]); tests
+// still use this.
+#[cfg(test)]
 pub(super) fn schedule_group(
     mutations: &MutationCatalog,
     unix_s: u64,
     view: &mut ScheduleView,
 ) -> Result<Option<BundleGroup>, MessageError> {
-    if mutations.modes().is_empty() {
+    schedule_group_of(schedule_week(mutations, unix_s).as_ref(), view)
+}
+
+/// Undying (T389): the mutation week at `unix_s` that [`schedule_group_of`] sends; `None` when
+/// no expedition can be mutated. The bundle step reads it once a tick, not once a player.
+pub(super) fn schedule_week(mutations: &MutationCatalog, unix_s: u64) -> Option<MutationWeek> {
+    (!mutations.modes().is_empty()).then(|| mutations.week_at(unix_s))
+}
+
+/// Undying (T389): the slot-2 group of the week `week` ([`schedule_week`]), when `view` does not
+/// have that week.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when the state cannot be encoded.
+pub(super) fn schedule_group_of(
+    week: Option<&MutationWeek>,
+    view: &mut ScheduleView,
+) -> Result<Option<BundleGroup>, MessageError> {
+    let Some(week) = week else {
         return Ok(None);
-    }
-    let week = mutations.week_at(unix_s);
+    };
     if week.sets.is_empty() || view.sent_week == Some(week.start_unix_s) {
         return Ok(None);
     }
     let version = view.version.map_or(FIRST_VERSION, |version| version + 1);
-    let group = schedule_state(&week, version).group()?;
+    let group = schedule_state(week, version).group()?;
     view.sent_week = Some(week.start_unix_s);
     view.version = Some(version);
     Ok(Some(group))
@@ -178,12 +204,59 @@ impl SimWorld {
         if shown_level < rules.min_level {
             return Some(ActivateResponse::MutationLevelReq);
         }
-        let rank = player
-            .arena
-            .rank(slot)
-            .unwrap_or(FIRST_RANK)
-            .max(FIRST_RANK);
-        (difficulty > rank).then_some(ActivateResponse::MutationDifficultyReq)
+        let rank = self.difficulty_rank(player, mode).unwrap_or_else(|| {
+            u16::from(player.arena.rank(slot).unwrap_or(FIRST_RANK).max(FIRST_RANK))
+        });
+        (u16::from(difficulty) > rank).then_some(ActivateResponse::MutationDifficultyReq)
+    }
+
+    /// The rank player `player` has of `mode`'s difficulty progression: the client offers the
+    /// difficulties up to it (`dungeonenterscreen.luac`: `GetRank(difficultyProgressionId)`
+    /// against the selected difficulty); 0 without an entry. `None` for a mode without one.
+    pub(super) fn difficulty_rank(&self, player: &Player, mode: &InstanceMode) -> Option<u16> {
+        let id = mode.difficulty_progression.as_deref()?;
+        let progression = &self.content.progression;
+        progression.categorical(id)?;
+        Some(player.masteries.rank(progression, id))
+    }
+
+    /// The expedition run ended: every player in the instance gets its difficulty progression
+    /// at rank 1 after a normal run, at the next difficulty after a mutated one, at most the
+    /// top (Observed: `20261002-184508-050` 4311.003 s 2 to 3 with the run's end state; the
+    /// views after `M1-TEMPEST-HEART`, `M2-TEMPEST-HEART` and `EXP-Empyrian-Forge-M1` held 2,
+    /// 3 and 2). A higher rank stays.
+    pub(super) fn raise_difficulty_progression(&mut self) {
+        let content = Arc::clone(&self.content);
+        let Some(mode) = self
+            .instance_run
+            .as_ref()
+            .and_then(|run| content.instances.by_id(run.game_mode()))
+            .filter(|mode| mode.kind == InstanceKind::Expedition)
+        else {
+            return;
+        };
+        let Some(mastery) = mode
+            .difficulty_progression
+            .as_deref()
+            .and_then(|id| content.progression.categorical(id))
+        else {
+            return;
+        };
+        let rank = self
+            .instance_mutation()
+            .map_or(NORMAL_RUN_RANK, |mutation| {
+                u16::from(mutation.difficulty).saturating_add(1)
+            })
+            .min(mastery.max_rank);
+        let entities: Vec<_> = self.by_connection.values().copied().collect();
+        for entity in entities {
+            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+                continue;
+            };
+            if player.masteries.rank(&content.progression, &mastery.id) < rank {
+                player.masteries.set(mastery, mastery.experience_for_rank(rank));
+            }
+        }
     }
 
     /// The instance mutation, when this sim runs a mutated instance.
@@ -464,6 +537,30 @@ mod tests {
             }]
         );
         assert_eq!(state.cadence_start_ns, Some(1_792_479_600_000_000_000));
+    }
+
+    /// Undying (T389): the group of a week read once a tick is the group of the week read per
+    /// player: sent once per week, its version counting up at the next week.
+    #[test]
+    fn the_week_read_once_sends_its_group_once_per_week() {
+        let mut view = ScheduleView::default();
+        assert_eq!(schedule_group_of(None, &mut view), Ok(None));
+        assert_eq!(view, ScheduleView::default());
+        let first = schedule_group_of(Some(&week()), &mut view).expect("encodes");
+        assert_eq!(
+            first,
+            Some(schedule_state(&week(), FIRST_VERSION).group().expect("a group"))
+        );
+        assert_eq!(schedule_group_of(Some(&week()), &mut view), Ok(None), "once");
+        let next = MutationWeek {
+            start_unix_s: week().start_unix_s + 7 * 86_400,
+            ..week()
+        };
+        let second = schedule_group_of(Some(&next), &mut view).expect("encodes");
+        assert_eq!(
+            second,
+            Some(schedule_state(&next, FIRST_VERSION + 1).group().expect("a group"))
+        );
     }
 
     #[test]

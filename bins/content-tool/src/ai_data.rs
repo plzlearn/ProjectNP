@@ -23,15 +23,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use nw_ai::data::{
-    AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
-    Completion, Creature, DamageTableRows, DelayedEvent, EntityTrigger, FacingLength, FacingMode,
-    FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig, ProcWindow, ProjectileEntity,
-    ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream, SliceTriggerRef,
-    TagActivity, TagEffect, TreeRef, Vision,
+    AiData, ArcTrajectory, Archetype, ArchetypeAmmo, BlockActivity, BlockEffect, CageAction,
+    CageCondition, Completion, Creature, DamageTableRows, DelayedEvent, EntityTrigger,
+    FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
+    ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
+    RangedAttackStream, SliceTriggerRef, TagActivity, TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::NodeId;
 use nw_ai::value::{NameId, Param, Value};
+use nw_content::Tables;
 use nw_content::creature_animations::CreatureRow;
 use nw_content::player_attacks::AttackMotion;
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, slice_assets_in};
@@ -53,16 +54,19 @@ use nw_world::level_script::{
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
 
-use crate::creature_animations::{read_databases, read_entries, text_of, weapon_item};
+use crate::creature_animations::{ammo_items, read_databases, read_entries, text_of, weapon_item};
 use crate::error::ToolError;
 use crate::level_doors::replica_index;
 use crate::melee_shapes::root_path_on;
 use crate::player_attacks::{
     RANGED_ATTACK_DATABASE, RANGED_CLIP, ranged_attack_entries, ranged_attacks, root_motion,
-    slice_flight,
+    slice_flight, slice_path,
 };
+use crate::reconstructed_trees::{ReconstructError, add_reconstructed_trees};
 use crate::source::GameSource;
-use crate::stand_in_trees::{StandInError, fill_missing_trees, stand_in_trees};
+use crate::stand_in_trees::{
+    StandInError, fill_missing_trees, stand_in_trees, unbind_unresolved,
+};
 
 /// Where the user keeps the retrieved Server.pak (server-pak note).
 pub const DEFAULT_SERVER_PAK: &str = "local-data/server-pak/Server.pak";
@@ -244,6 +248,9 @@ pub enum AiDataError {
     /// A stand-in tree cannot be built.
     #[error(transparent)]
     StandIn(#[from] StandInError),
+    /// Undying: a reconstructed tree cannot be built.
+    #[error(transparent)]
+    Reconstruct(#[from] ReconstructError),
     /// The creature animation table has a bad asset id.
     #[error("creature animation table: bad asset {0}")]
     Asset(String),
@@ -280,6 +287,9 @@ pub struct AiDataReport {
     pub missing_trees: BTreeMap<String, BTreeSet<String>>,
     /// CAGE tasks a slice's tree runs that its grid has no action for, by slice.
     pub missing_tasks: BTreeMap<String, BTreeSet<String>>,
+    /// Undying: slices left on the stand-in although a batch tree is built for them, with the
+    /// tasks they cannot play (or why).
+    pub unresolved_rebuilt: BTreeMap<String, BTreeSet<String>>,
     /// Clips whose length is Unknown, with the reason.
     pub unknown_clips: BTreeMap<String, String>,
     /// Fragment entries whose length is Unknown, by animation database.
@@ -290,6 +300,10 @@ pub struct AiDataReport {
     pub projectile_slices: usize,
     /// Projectile slices the ranged clips name, with a replicated entity.
     pub projectile_entities: usize,
+    /// Undying (T147): archetypes whose ammo or weapon item has a projectile slice with a flight.
+    pub ammo_archetypes: usize,
+    /// Undying (T147): ammo projectile slices (of ammo slots or weapon items) with a flight.
+    pub ammo_projectiles: usize,
     /// Files that could not be used, with the reason.
     pub skipped: BTreeMap<String, String>,
 }
@@ -313,6 +327,8 @@ struct SliceAi {
     animation_database: Option<String>,
     damage_table: Option<String>,
     weapon: Option<String>,
+    /// Undying (T147): the items of the paperdoll's ammo slots, with each slot's `AmmoSlot` text.
+    ammo: Vec<(&'static str, String)>,
     /// The slice's `TriggerEntityComponent`s: name, child (main `Id` XOR owner `Id`), component.
     triggers: Vec<(String, u64, u64)>,
     /// `m_initialStatusEffects`, in stream order.
@@ -1431,6 +1447,7 @@ pub fn build_ai_data(
     game_dir: &Path,
     server_pak: &Path,
     creatures: &[CreatureRow],
+    ammo_prefabs: &HashMap<String, String>,
 ) -> Result<(AiData, AiDataReport), ToolError> {
     let mut report = AiDataReport::default();
     let mut decoder = TreeDecoder::default();
@@ -1446,6 +1463,8 @@ pub fn build_ai_data(
                     source,
                 })?;
         }
+        // Undying: the 1.460 trees Server.pak lacks, rebuilt under the paths the slices name.
+        add_reconstructed_trees(&mut decoder).map_err(AiDataError::from)?;
     }
     let slice_paths: HashSet<String> = creatures
         .iter()
@@ -1464,6 +1483,7 @@ pub fn build_ai_data(
             Ok(root) => {
                 let mut slice = SliceAi::read(&root, &mut decoder, path)?;
                 slice.weapon = weapon_item(&root);
+                slice.ammo = ammo_items(&root);
                 // A slice without triggers, or with an unreadable one, runs none.
                 slice.triggers = slice_triggers(&root)
                     .map(|triggers| {
@@ -1709,6 +1729,8 @@ pub fn build_ai_data(
                 .collect(),
             grit_uses_stamina: slice.grit_uses_stamina,
             large_status_effects_fx: slice.large_status_effects_fx,
+            ammo: Vec::new(),
+            weapon_projectile: None,
             triggers: slice
                 .triggers
                 .iter()
@@ -1725,7 +1747,55 @@ pub fn build_ai_data(
         );
         archetypes.push(archetype);
     }
-    let shots = ranged_shots(source, &mut decoder, &builder.actions, &mut report)?;
+    // Undying (T147): the projectiles of the slices' ammo and ammo-row weapons, which the clips
+    // without a `SliceOverride` fire.
+    let ammo_slices: BTreeSet<String> = slices
+        .values()
+        .flat_map(|slice| {
+            slice
+                .ammo
+                .iter()
+                .map(|(_, item)| item.as_str())
+                .chain(slice.weapon.as_deref())
+        })
+        .filter_map(|item| ammo_slice(ammo_prefabs, item))
+        .collect();
+    let shots = ranged_shots(
+        source,
+        &mut decoder,
+        &builder.actions,
+        &ammo_slices,
+        &mut report,
+    )?;
+    let flown: HashSet<String> = shots
+        .flights
+        .iter()
+        .map(|flight| decoder.name(flight.slice).to_owned())
+        .collect();
+    report.ammo_projectiles = ammo_slices
+        .iter()
+        .filter(|path| flown.contains(*path))
+        .count();
+    for (path, slice) in &slices {
+        let Some(&index) = archetype_of_slice.get(path) else {
+            continue;
+        };
+        let Some(archetype) = archetypes.get_mut(index as usize) else {
+            continue;
+        };
+        let (ammo, own) = archetype_ammo(slice, ammo_prefabs, &flown);
+        archetype.ammo = ammo
+            .into_iter()
+            .map(|(slot, projectile)| ArchetypeAmmo {
+                slot: decoder.intern(slot),
+                projectile: decoder.intern(&projectile),
+            })
+            .collect();
+        archetype.weapon_projectile = own.map(|projectile| decoder.intern(&projectile));
+        if !archetype.ammo.is_empty() || archetype.weapon_projectile.is_some() {
+            report.ammo_archetypes += 1;
+        }
+    }
     let damage_table_rows = table_rows(&mut decoder, tables.into_values());
     for archetype in &mut archetypes {
         for reference in &mut archetype.trees {
@@ -1733,6 +1803,13 @@ pub fn build_ai_data(
             reference.tree = decoder.tree_by_path(&path).map(|(index, _)| index);
         }
     }
+    report.unresolved_rebuilt = unbind_unresolved(
+        &decoder,
+        &mut archetypes,
+        &grids,
+        &builder.actions,
+        &damage_table_rows,
+    );
     fill_missing_trees(
         &mut decoder,
         &mut archetypes,
@@ -2014,14 +2091,51 @@ fn slice_assets(
         .collect())
 }
 
+/// Undying (T147): the projectile slices of `AmmoItemDefinitions`: lower-case `AmmoID` to
+/// `AmmoPrefabPath`.
+pub fn ammo_prefabs(tables: &Tables) -> HashMap<String, String> {
+    tables
+        .ammo_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| !row.ammo_prefab_path.trim().is_empty())
+        .map(|row| (row.ammo_id.to_lowercase(), row.ammo_prefab_path.clone()))
+        .collect()
+}
+
+/// Undying (T147): the projectile slice of ammo item `item` (an `AmmoItemDefinitions` row);
+/// `None` for an item that is not ammo.
+fn ammo_slice(ammo_prefabs: &HashMap<String, String>, item: &str) -> Option<String> {
+    ammo_prefabs
+        .get(&item.to_lowercase())
+        .map(|prefab| slice_path(prefab))
+}
+
+/// Undying (T147): the projectiles of `slice`'s ammo slots, by `AmmoSlot` text, and of its
+/// weapon item when that item is ammo; each only when its slice has a flight (`flown`).
+fn archetype_ammo(
+    slice: &SliceAi,
+    ammo_prefabs: &HashMap<String, String>,
+    flown: &HashSet<String>,
+) -> (Vec<(&'static str, String)>, Option<String>) {
+    let flying = |item: &str| ammo_slice(ammo_prefabs, item).filter(|path| flown.contains(path));
+    let ammo = slice
+        .ammo
+        .iter()
+        .filter_map(|(slot, item)| flying(item).map(|path| (*slot, path)))
+        .collect();
+    (ammo, slice.weapon.as_deref().and_then(flying))
+}
+
 /// Every attack of the ranged attack database, and the flight and replicated entity of each
-/// projectile slice that a `CAGE-RangedAttack` clip of `actions` names (`SliceOverride`). A slice
-/// that is missing, has no projectile component or is not in the asset catalog, and an impact
-/// slice that is missing, go to the report's skipped files.
+/// projectile slice that a `CAGE-RangedAttack` clip of `actions` names (`SliceOverride`) or that
+/// is in `ammo_slices`. A slice that is missing, has no projectile component or is not in the
+/// asset catalog, and an impact slice that is missing, go to the report's skipped files.
 fn ranged_shots(
     source: &GameSource,
     decoder: &mut TreeDecoder,
     actions: &[CageAction],
+    ammo_slices: &BTreeSet<String>,
     report: &mut AiDataReport,
 ) -> Result<RangedShots, ToolError> {
     let ranged_clip = decoder.intern(RANGED_CLIP);
@@ -2039,6 +2153,7 @@ fn ranged_shots(
                 .map(|(_, slice)| decoder.name(*slice).to_lowercase())
         })
         .filter(|slice| !slice.is_empty())
+        .chain(ammo_slices.iter().cloned())
         .collect();
     let wanted: HashSet<String> = slice_paths
         .iter()
@@ -3580,6 +3695,64 @@ mod tests {
                 .map(|row| decoder.name(*row))
                 .collect::<Vec<_>>(),
             ["Drowned_Miner_Bomb", "Drowned_Miner_Bomb_Explosion"]
+        );
+    }
+
+    /// Undying (T147): a bowman holds `Arrow_AI` in its arrow slot and a regurgitator fights with
+    /// `Risen_Regurgitator_Weapon`, itself an `AmmoItemDefinitions` row; each fires that row's
+    /// `AmmoPrefabPath` slice. Ammo without a row, or whose slice has no flight, fires none.
+    #[test]
+    fn a_slice_fires_the_projectile_of_its_ammo() {
+        let prefabs: HashMap<String, String> = [
+            ("arrow_ai", "Items/Weapons/AI/Arrow_AI"),
+            (
+                "risen_regurgitator_weapon",
+                "Items/Weapons/AI/Risen_Vomit_Ball",
+            ),
+            ("shott2", "Items/Weapons/basic_shot"),
+        ]
+        .map(|(id, prefab)| (id.to_owned(), prefab.to_owned()))
+        .into();
+        let arrow = "slices/items/weapons/ai/arrow_ai.dynamicslice";
+        let ball = "slices/items/weapons/ai/risen_vomit_ball.dynamicslice";
+        let flown: HashSet<String> = [arrow, ball].map(str::to_owned).into();
+        let bowman = SliceAi {
+            weapon: Some("Weapon_AI_Bow".to_owned()),
+            ammo: vec![
+                ("PaperdollSlotTypes::ARROW_AMMO_SLOT", "Arrow_AI".to_owned()),
+                (
+                    "PaperdollSlotTypes::QUICK_SLOT_1",
+                    "Poison_Unknown".to_owned(),
+                ),
+            ],
+            ..SliceAi::default()
+        };
+        assert_eq!(
+            archetype_ammo(&bowman, &prefabs, &flown),
+            (
+                vec![("PaperdollSlotTypes::ARROW_AMMO_SLOT", arrow.to_owned())],
+                None
+            )
+        );
+        let thrower = SliceAi {
+            weapon: Some("Risen_Regurgitator_Weapon".to_owned()),
+            ..SliceAi::default()
+        };
+        assert_eq!(
+            archetype_ammo(&thrower, &prefabs, &flown),
+            (Vec::new(), Some(ball.to_owned()))
+        );
+        let ghost = SliceAi {
+            ammo: vec![(
+                "PaperdollSlotTypes::CARTRIDGE_AMMO_SLOT",
+                "ShotT2".to_owned(),
+            )],
+            ..SliceAi::default()
+        };
+        assert_eq!(
+            archetype_ammo(&ghost, &prefabs, &flown),
+            (Vec::new(), None),
+            "no flight"
         );
     }
 }

@@ -257,6 +257,8 @@ impl Stack {
             .expect("outputs");
         bus.flush().await.expect("flush");
         let director = DirectorSettings {
+            stripe_borders_m: Vec::new(),
+            area_maps: Vec::new(),
             world_id,
             level: LEVEL.to_owned(),
             starts: vec![START],
@@ -265,6 +267,7 @@ impl Stack {
             heartbeat_interval: HEARTBEAT,
             heartbeat_misses: HEARTBEAT_MISSES,
             instances: None,
+            tutorial_skip: world_director::join::TutorialSkip::default(),
         };
         tokio::spawn(serve_director(
             director,
@@ -298,6 +301,9 @@ impl Stack {
                 join_timeout: JOIN_TIMEOUT,
                 heartbeat_interval: HEARTBEAT,
                 max_resumes_in_flight: RESUMES_IN_FLIGHT,
+                public_address: None,
+                layers: Vec::new(),
+                max_players: 2000,
             },
             GATEWAY_WORKERS,
         )

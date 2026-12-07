@@ -25,7 +25,7 @@ use crate::config::GatewayLimits;
 use crate::events::EventReceiver;
 use crate::peer::{Peer, PeerError, PeerEvent, PeerSettings};
 use crate::registration::{Admission, Refusal, TicketClaims, check_ticket};
-use crate::workers::{ConnectionCount, first_connection};
+use crate::workers::{AddressCount, ConnectionCount, first_connection};
 use crate::world::{World, WorldEvent};
 
 /// Time between polls of every peer.
@@ -101,6 +101,10 @@ const RECEIVE: &str = "receive";
 const DTLS: &str = "dtls";
 /// Drop reason: the gateway has `max_connections` connections.
 const MAX_CONNECTIONS: &str = "max_connections";
+// Undying (T383): drop reason: the address has `connections_per_ip` open connections.
+const CONNECTIONS_PER_IP: &str = "connections_per_ip";
+// Undying (T383): drop reason: the worker's share of `max_connections_without_ticket` is taken.
+const MAX_WITHOUT_TICKET: &str = "max_without_ticket";
 
 /// What the loop needs besides the socket and the world events; each worker has a copy.
 #[derive(Clone)]
@@ -121,6 +125,9 @@ pub struct Gateway<Q, W> {
     pub limits: GatewayLimits,
     /// The open connections of every worker, below the gateway-wide limit.
     pub connections: ConnectionCount,
+    /// Undying (T383): the open connections of each address over every worker, below
+    /// `limits.connections_per_ip`.
+    pub addresses: AddressCount,
     /// The world the players join.
     pub world: W,
 }
@@ -237,7 +244,9 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                 // With the line of a wrong cookie, it shows a client whose address changed in
                 // its handshake (live 2026-11-17: a client's connect timed out after four
                 // ClientHellos with a wrong cookie, and nothing said from where).
-                tracing::info!(%address, "cookie sent");
+                // Undying (T383): debug, not info: a spoofed ClientHello needs no login, so
+                // these lines could flood the log.
+                tracing::debug!(%address, "cookie sent");
                 for datagram in datagrams {
                     send(&self.socket, address, &datagram).await;
                 }
@@ -245,7 +254,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
             }
             Ok(FirstDatagram::Verified(hello)) => hello,
             Ok(FirstDatagram::WrongCookie) => {
-                tracing::warn!(%address, "ClientHello with a wrong cookie refused");
+                tracing::debug!(%address, "ClientHello with a wrong cookie refused");
                 metrics::counter!(METRIC_DROPPED, REASON_LABEL => NO_COOKIE).increment(1);
                 return;
             }
@@ -268,10 +277,17 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
             metrics::counter!(METRIC_DROPPED, REASON_LABEL => MAX_CONNECTIONS).increment(1);
             return;
         }
+        let key = rate_key(address.ip());
+        if !self.gateway.addresses.try_add(key) {
+            self.gateway.connections.remove();
+            metrics::counter!(METRIC_DROPPED, REASON_LABEL => CONNECTIONS_PER_IP).increment(1);
+            return;
+        }
         let session = match hello.start(&self.gateway.dtls, mtu) {
             Ok(session) => session,
             Err(error) => {
                 self.gateway.connections.remove();
+                self.gateway.addresses.remove(key);
                 tracing::debug!(%error, %address, "handshake refused");
                 metrics::counter!(METRIC_DROPPED, REASON_LABEL => DTLS).increment(1);
                 return;
@@ -299,10 +315,17 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
             .values()
             .filter(|peer| !peer.is_established())
             .count();
+        let without_ticket = self
+            .peers
+            .values()
+            .filter(|peer| peer.awaits_ticket())
+            .count();
         if self.gateway.connections.live() >= limits.max_connections {
             Some(MAX_CONNECTIONS)
         } else if handshakes >= limits.max_handshakes {
             Some("max_handshakes")
+        } else if without_ticket >= limits.without_ticket() {
+            Some(MAX_WITHOUT_TICKET)
         } else if !self.handshake_allowed(address.ip()) {
             Some("handshake_rate")
         } else {
@@ -426,6 +449,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
     fn remove_peer(&mut self, address: SocketAddr) {
         if let Some(peer) = self.peers.remove(&address) {
             self.gateway.connections.remove();
+            self.gateway.addresses.remove(rate_key(address.ip()));
             self.connections.remove(&peer.id());
             if peer.is_registered() {
                 self.gateway.world.left(peer.id());
@@ -603,6 +627,9 @@ pub(crate) mod tests {
         silence_timeout_ms: 10_000,
         datagrams_per_connection_per_second: 400,
         ping_interval_ms: 200,
+        connections_per_ip: 16,
+        ticket_timeout_ms: 5_000,
+        max_connections_without_ticket: Some(16),
     };
     static IDENTITY: LazyLock<Identity> =
         LazyLock::new(|| self_signed_identity("test-gateway", VALID_DAYS).expect("identity"));
@@ -639,11 +666,13 @@ pub(crate) mod tests {
             peer_settings: PeerSettings {
                 mtu: MTU,
                 registration_timeout_ms: limits.registration_timeout_ms,
+                ticket_timeout_ms: limits.ticket_timeout_ms,
                 silence_timeout_ms: limits.silence_timeout_ms,
                 ping_interval_ms: limits.ping_interval_ms,
                 datagrams_per_second: limits.datagrams_per_connection_per_second,
             },
             connections: ConnectionCount::new(limits.max_connections),
+            addresses: AddressCount::new(limits.connections_per_ip),
             limits,
             world,
         };
@@ -788,6 +817,147 @@ pub(crate) mod tests {
             .await
             .expect("second");
         assert_eq!(second, RepOutcome::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_connection_limit_per_address_refuses_new_peers() {
+        let one = GatewayLimits {
+            connections_per_ip: 1,
+            ..LIMITS
+        };
+        let (gateway, token) = start(one).await;
+        let first = tokio::spawn(run_rep(
+            gateway,
+            client(token.clone()),
+            Hold::For(HOLD_FIRST),
+            WAIT,
+        ));
+        tokio::time::sleep(SETTLE).await;
+        let second = run_rep(gateway, client(token), Hold::For(HOLD), REFUSED_WAIT)
+            .await
+            .expect("second");
+        assert_eq!(second, RepOutcome::default(), "one connection per address");
+        let first = first.await.expect("join").expect("first");
+        assert_eq!(first.status, Some(REGISTRATION_STATUS_AUTHORIZED));
+    }
+
+    /// A finished DTLS handshake to `gateway` that never sends a ticket; the socket keeps it.
+    async fn handshake_only(gateway: SocketAddr) -> UdpSocket {
+        let config = DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config");
+        let mut session = DtlsSession::connect(&config, MTU).expect("connect");
+        let socket = UdpSocket::bind(LOOPBACK).await.expect("bind");
+        let mut buffer = vec![0_u8; MAX_UDP_DATAGRAM];
+        let deadline = Instant::now() + WAIT;
+        while !session.is_established() {
+            assert!(Instant::now() < deadline, "handshake in time");
+            for datagram in session.take_transmit() {
+                socket.send_to(&datagram, gateway).await.expect("send");
+            }
+            match tokio::time::timeout(TICK, socket.recv_from(&mut buffer)).await {
+                Ok(received) => {
+                    let (len, _) = received.expect("receive");
+                    session.receive(&buffer[..len]).expect("dtls");
+                }
+                Err(_) => session.poll_timer().expect("timer"),
+            }
+        }
+        socket
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_without_a_ticket_have_their_own_budget_and_time() {
+        const TICKET_MS: u64 = 1_500;
+        let one = GatewayLimits {
+            max_connections_without_ticket: Some(1),
+            ticket_timeout_ms: TICKET_MS,
+            ..LIMITS
+        };
+        let (gateway, token) = start(one).await;
+        let _held = handshake_only(gateway).await;
+        let refused = run_rep(gateway, client(token.clone()), Hold::For(HOLD), ONE_HELLO_WAIT)
+            .await
+            .expect("refused");
+        assert_eq!(refused, RepOutcome::default(), "the one place without a ticket is taken");
+        // The held connection sent no ticket in its time and lost its place.
+        tokio::time::sleep(Duration::from_millis(TICKET_MS)).await;
+        let outcome = run_rep(gateway, client(token), Hold::For(HOLD), WAIT)
+            .await
+            .expect("run");
+        assert_eq!(outcome.status, Some(REGISTRATION_STATUS_AUTHORIZED));
+    }
+
+    /// The level and message of each cookie event of this test binary.
+    static COOKIE_EVENTS: std::sync::Mutex<Vec<(tracing::Level, String)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The test binary's global subscriber: keeps the events about cookies.
+    struct Levels;
+
+    impl tracing::Subscriber for Levels {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            if message.0.contains("cookie")
+                && let Ok(mut events) = COOKIE_EVENTS.lock()
+            {
+                events.push((*event.metadata().level(), message.0));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A global subscriber: a thread's own one missed the gateway's events while other tests ran.
+    #[tokio::test]
+    async fn a_cookie_reply_to_any_hello_is_logged_at_debug_only() {
+        // Only this test sets one; an error means it is already set.
+        let _ = tracing::subscriber::set_global_default(Levels);
+        let (gateway, _) = start(LIMITS).await;
+        let hello = DtlsSession::connect(
+            &DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config"),
+            MTU,
+        )
+        .expect("connect")
+        .take_transmit();
+        let spoofer = UdpSocket::bind(LOOPBACK).await.expect("bind");
+        for datagram in &hello {
+            spoofer.send_to(datagram, gateway).await.expect("send");
+        }
+        let mut reply = vec![0_u8; MAX_UDP_DATAGRAM];
+        tokio::time::timeout(WAIT, spoofer.recv_from(&mut reply))
+            .await
+            .expect("a cookie in time")
+            .expect("reply");
+        let events = COOKIE_EVENTS.lock().expect("events").clone();
+        let cookie: Vec<&(tracing::Level, String)> = events
+            .iter()
+            .filter(|(_, message)| message.contains("cookie sent"))
+            .collect();
+        assert!(!cookie.is_empty(), "{events:?}");
+        assert!(
+            cookie.iter().all(|(level, _)| *level == tracing::Level::DEBUG),
+            "{cookie:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

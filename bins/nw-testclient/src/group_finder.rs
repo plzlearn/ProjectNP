@@ -630,7 +630,7 @@ mod tests {
             role: APPLICANT_ROLE,
             level: 1,
             gear_score: 0,
-            icon: [0; nw_messages::social::ICON_LEN],
+            tail: [0; nw_messages::social::group_finder::MEMBER_CARD_TAIL_LEN],
         }
     }
 

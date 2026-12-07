@@ -185,6 +185,7 @@ impl SocialWorld {
             | Effect::CancelTownProject { .. }
             | Effect::TownProjectAnswered { .. }
             | Effect::CompanyAnswered { .. }
+            | Effect::GroupFinderStarted { .. }
             | Effect::FindAccount { .. }
             | Effect::Report(_)
             | Effect::Deliver { .. }
@@ -232,8 +233,49 @@ impl SocialWorld {
                 circle.extend(self.members_of_company(company));
             }
         }
+        // A move changes the group entity alone: its group's members, not the whole circle.
+        let moved: BTreeSet<Uuid> = std::mem::take(&mut self.moved)
+            .into_iter()
+            .flat_map(|character| self.group_circle(character))
+            .filter(|character| !circle.contains(character))
+            .collect();
         for character in circle {
             self.refresh_one(character, now_ms);
+        }
+        for character in moved {
+            self.refresh_group_entity(character);
+        }
+    }
+
+    /// The members whose group entity shows `character`: its group's, or its raid group's.
+    fn group_circle(&self, character: Uuid) -> Vec<Uuid> {
+        if let Some((raid, group)) = self.raid_seat(character) {
+            return raid.members_of(group);
+        }
+        self.people
+            .get(&character)
+            .and_then(|person| person.group)
+            .and_then(|group| self.groups.get(&group))
+            .map(|group| group.members.clone())
+            .unwrap_or_default()
+    }
+
+    /// Sends `character` its group entity when it changed, and nothing else.
+    fn refresh_group_entity(&mut self, character: Uuid) {
+        let Some(sim) = self
+            .people
+            .get(&character)
+            .and_then(|person| person.online.as_ref())
+            .map(|online| online.sim.clone())
+        else {
+            return;
+        };
+        let entity = self.group_entity_view(character);
+        let mut sent = self.sent.remove(&character).unwrap_or_default();
+        let delivery = group_entity_out(character, &mut sent, entity);
+        self.sent.insert(character, sent);
+        if let Some(delivery) = delivery {
+            self.out.push(Effect::GroupEntity { sim, delivery });
         }
     }
 
@@ -324,21 +366,7 @@ impl SocialWorld {
             out.extend(own(character, SocialStateKind::Chat, |w| state.write(w)));
             sent.chat = Some(chat);
         }
-        let entity_out = if sent.group_entity.as_ref() == Some(&entity) {
-            None
-        } else {
-            let view = match &entity {
-                Some((group, state)) => encode(|w| state.write(w)).map(|body| {
-                    Some(GroupEntityView {
-                        group: *group,
-                        body,
-                    })
-                }),
-                None => Some(None),
-            };
-            sent.group_entity = Some(entity);
-            view.map(|view| GroupEntityDelivery { character, view })
-        };
+        let entity_out = group_entity_out(character, &mut sent, entity);
         let gf_entity_out = if sent.group_finder_entity.as_ref() == Some(&group_finder) {
             None
         } else {
@@ -478,10 +506,11 @@ impl SocialWorld {
         )
     }
 
-    fn chat_view(&self, character: Uuid) -> Vec<String> {
+    pub(crate) fn chat_view(&self, character: Uuid) -> Vec<String> {
         self.people
             .get(&character)
-            .map(|person| texts(&person.mutes))
+            // Blocks are chat mutes too (Observed: Hive_Social 41.7 s and its login lists).
+            .map(|person| texts(&(&person.mutes | &person.blocks)))
             .unwrap_or_default()
     }
 
@@ -642,6 +671,12 @@ impl SocialWorld {
             raid_assistant: false,
             faction: person.settings.faction,
             level: u8::try_from(person.settings.level).unwrap_or(u8::MAX),
+            ping: person.group_ping,
+            position: person
+                .online
+                .as_ref()
+                .and(person.group_anchor.map(|(_, child)| child)),
+            relative: person.online.as_ref().and(person.group_relative),
         })
     }
 
@@ -663,9 +698,50 @@ impl SocialWorld {
             .collect();
         Some((
             group.id,
-            GroupDataState::whole(*group.id.as_bytes(), &members),
+            without_own_position(
+                GroupDataState::whole(*group.id.as_bytes(), &members),
+                character,
+            ),
         ))
     }
+}
+
+/// `state` without the positions of `character`: retail sends a member the positions of the
+/// others only (dots1 scan: no own slot carried one).
+pub(crate) fn without_own_position(mut state: GroupDataState, character: Uuid) -> GroupDataState {
+    let own = state.members.iter().position(|block| {
+        block
+            .card
+            .as_ref()
+            .is_some_and(|card| card.character.0 == Some(*character.as_bytes()))
+    });
+    if let Some(place) = own.and_then(|index| state.places.get_mut(index)) {
+        place.position_absolute = None;
+        place.position_relative = None;
+    }
+    state
+}
+
+/// The group entity delivery of `character` when `entity` is not what it was sent.
+fn group_entity_out(
+    character: Uuid,
+    sent: &mut SentViews,
+    entity: Option<(Uuid, GroupDataState)>,
+) -> Option<GroupEntityDelivery> {
+    if sent.group_entity.as_ref() == Some(&entity) {
+        return None;
+    }
+    let view = match &entity {
+        Some((group, state)) => encode(|w| state.write(w)).map(|body| {
+            Some(GroupEntityView {
+                group: *group,
+                body,
+            })
+        }),
+        None => Some(None),
+    };
+    sent.group_entity = Some(entity);
+    view.map(|view| GroupEntityDelivery { character, view })
 }
 
 /// The encoded form of a raid member's raid entity and its raid's other groups.

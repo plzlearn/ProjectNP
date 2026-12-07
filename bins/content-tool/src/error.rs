@@ -47,6 +47,9 @@ pub enum ToolError {
     /// Reading the install failed.
     #[error(transparent)]
     Source(#[from] SourceError),
+    /// The emote text file cannot be written.
+    #[error(transparent)]
+    EmoteTexts(#[from] nw_content::emote_lines::EmoteTextError),
     /// A music chart cannot be read or the chart file written.
     #[error(transparent)]
     MusicCharts(#[from] nw_content::music_charts::MusicChartError),
@@ -80,6 +83,9 @@ pub enum ToolError {
     /// A water file cannot be built, written or read back.
     #[error(transparent)]
     Water(#[from] WaterError),
+    /// Undying (walk map file): the walk map file cannot be written or read back.
+    #[error("walk map: {0}")]
+    WalkMap(String),
     /// The dungeon script file cannot be built.
     #[error(transparent)]
     DungeonScripts(#[from] DungeonScriptsBuildError),
@@ -189,6 +195,12 @@ pub enum ToolError {
         path: std::path::PathBuf,
     },
 
+    /// Undying(T260): `check-tables` found errors in the content tables.
+    #[error("check-tables found {errors} errors")]
+    TableCheck {
+        /// Errors found.
+        errors: usize,
+    },
     /// The capture check found decode failures.
     #[error("capture check found {count} decode failures")]
     CaptureFailures {

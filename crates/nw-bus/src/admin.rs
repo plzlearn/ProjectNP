@@ -40,6 +40,16 @@ pub enum AdminAction {
         /// The account (global database).
         account: Uuid,
     },
+    /// Undying (T084): from the director, before a fresh login of `character` on `connection`.
+    /// A sim that holds the character on another connection kicks and saves it; it answers
+    /// [`AdminReply::Done`] once its saves of the character are in the database,
+    /// [`AdminReply::NotMine`] when it had nothing of the character.
+    TakeOverCharacter {
+        /// The character that logs in.
+        character: Uuid,
+        /// The connection of the new login.
+        connection: crate::message::ConnectionRef,
+    },
     /// Fills the player's health; brings a dead player back.
     Heal {
         /// The player.
@@ -205,6 +215,45 @@ pub enum AdminAction {
         /// Item ids and counts, taken from the bag.
         items: Vec<(String, u32)>,
     },
+}
+
+/// Undying (T003/T089): a maintenance notice to every sim
+/// ([`crate::subject::sims_maintenance`]), from a game master's `!maintenance` or the admin
+/// tool's `maintenance` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceNotice {
+    /// Minutes until every player is saved and sent to the menu (0: now); `None` cancels a
+    /// countdown and opens the logins again.
+    pub minutes: Option<u32>,
+    /// Text that goes with each announcement.
+    pub text: Option<String>,
+    /// Who asked (a character name or `admin`), for the logs.
+    pub by: String,
+}
+
+/// Undying (T355): a game master's chat command that names a player who is not on the GM's sim,
+/// to every sim ([`crate::subject::sims_gm_command`]), request/reply. The GM's sim checked the
+/// rank; only the sim that holds the named player answers ([`GmForwardReply`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmForward {
+    /// The game master's character name, for the logs.
+    pub game_master: String,
+    /// The command line as typed, with its prefix.
+    pub line: String,
+}
+
+/// Undying (T355): the answer of the sim that holds the player of a [`GmForward`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GmForwardReply {
+    /// The sim that ran the command.
+    pub sim: BusId,
+    /// The answer lines for the game master.
+    pub lines: Vec<String>,
+    /// Where the named player is, when that sim is an open-world sim (`!tp <player>`).
+    pub at: Option<Point>,
+    /// Undying (T060): the layer of that open-world sim.
+    #[serde(default)]
+    pub layer: Option<u16>,
 }
 
 /// One running event of a sim.
@@ -373,5 +422,31 @@ mod tests {
                 reply
             );
         }
+    }
+
+    #[test]
+    fn gm_forwards_and_their_replies_round_trip() {
+        let forward = GmForward {
+            game_master: "Ada".to_owned(),
+            line: "!level 5 Bob".to_owned(),
+        };
+        assert_eq!(
+            decode::<GmForward>(&encode(&forward).unwrap()).unwrap(),
+            forward
+        );
+        let reply = GmForwardReply {
+            sim: BusId::try_from("sim-2".to_owned()).unwrap(),
+            lines: vec!["Done.".to_owned()],
+            at: Some(Point {
+                x: 9000.0,
+                y: 4000.0,
+                z: 120.0,
+            }),
+            layer: Some(2),
+        };
+        assert_eq!(
+            decode::<GmForwardReply>(&encode(&reply).unwrap()).unwrap(),
+            reply
+        );
     }
 }

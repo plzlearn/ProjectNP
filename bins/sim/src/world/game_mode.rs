@@ -72,6 +72,12 @@ impl SimWorld {
             return;
         };
         let now_ms = self.last_now_ms;
+        let closed_join = match &call {
+            GameModeClientMsg::JoinQueueForActivities { activities, .. } => activities
+                .first()
+                .and_then(|activity| self.closed_queue(activity.activity)),
+            _ => None,
+        };
         match call {
             GameModeClientMsg::ModifyGroupEligibilitySubscription { subscribed, .. } => {
                 self.group_eligibility(entity, subscribed);
@@ -80,6 +86,23 @@ impl SimWorld {
                 if event == LEAVE_EVENT {
                     self.leave_arena(entity);
                 }
+            }
+            GameModeClientMsg::JoinQueueForActivities { .. } if closed_join.is_some() => {
+                // Undying: a closed mode (`closed_modes`): the client shows its queue failure.
+                let crc = closed_join.unwrap_or_default();
+                metrics::counter!(METRIC_REFUSED_QUEUES).increment(1);
+                tracing::info!(
+                    player = number,
+                    game_mode = crc,
+                    "queue join refused: closed"
+                );
+                answers.push(ServerMessage::GameMode(
+                    GameModeServerMsg::QueueGroupRemoved { header },
+                ));
+                answers.push(ServerMessage::LeftGameModeQueue(
+                    LeftGameModeQueueMsg::failed(header, crc),
+                ));
+                self.tell_mode_closed(entity);
             }
             GameModeClientMsg::JoinQueueForActivities { activities, .. } => {
                 let answer = activities.first().and_then(|activity| {

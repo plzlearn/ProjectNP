@@ -10,6 +10,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -133,18 +134,31 @@ pub(crate) async fn save_character_log_out_state(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for cooldown in &state.ability_cooldowns {
-        sqlx::query(
-            "INSERT INTO character_ability_cooldown \
-             (character_id, ability, press_key, start_us, end_us) VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(character_id)
-        .bind(i64::from(cooldown.ability))
-        .bind(i16::from(cooldown.key))
-        .bind(to_column(cooldown.start_us, "ability cooldown start")?)
-        .bind(to_column(cooldown.end_us, "ability cooldown end")?)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let rows = state
+        .ability_cooldowns
+        .iter()
+        .map(|cooldown| {
+            Ok((
+                i64::from(cooldown.ability),
+                i16::from(cooldown.key),
+                to_column(cooldown.start_us, "ability cooldown start")?,
+                to_column(cooldown.end_us, "ability cooldown end")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_ability_cooldown \
+         (character_id, ability, press_key, start_us, end_us) ",
+        &rows,
+        |row, (ability, key, start_us, end_us)| {
+            row.push_bind(character_id)
+                .push_bind(*ability)
+                .push_bind(*key)
+                .push_bind(*start_us)
+                .push_bind(*end_us);
+        },
+    )
+    .await?;
     Ok(())
 }

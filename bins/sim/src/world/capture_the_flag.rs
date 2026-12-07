@@ -71,6 +71,12 @@
 //!   `CTF_Carrier_JumpPad_*` effect to a flag carrier.
 //! - Participant flags `03ca61080000`; affiliations own team (kind 0) and other team (kind 4);
 //!   statuses 3, `0x20` ready, `0x04` dead.
+//! - A reconnect 30.2 s after a 271 kick in the pregame went back into the match (`CTF_QJ`
+//!   171.834 s: the 1635 of `NW_CTF_003_Long`, the participant state with the same team, 16
+//!   participants with 16 distinct character ids); a second one, 44.9 s after a kick in the
+//!   running match, went to the open world with a queue bar of the mode (351.480 s), as one of
+//!   16 Outpost Rush reconnects did ([`super::outpost_rush`]). What decides it is Unknown, so a
+//!   participant here keeps its entry until the match's end.
 //! - The end tick gives each player its team's end event (`CaptureTheFlag_T4` to the winners,
 //!   `_T2` to the losers; amounts in [`nw_content::game_mode_rewards`]), and 0.1 s later every
 //!   participant's affiliations are empty (`CTF03` 494.317, `CTF04` 754.504).
@@ -1999,6 +2005,7 @@ impl SimWorld {
         if state != ENDED
             && let Some(team) = absent
             && (running.both_teams_seen || (state == PREGAME && now_ms >= ends_ms))
+            && !self.solo_test_match()
         {
             self.end_capture_the_flag(Some(1 - team));
             return;
@@ -2425,9 +2432,81 @@ impl SimWorld {
         self.exit_instance(entity);
     }
 
-    /// A player of the match leaves the sim (a logout or a lost connection).
+    /// A player of the match leaves the sim (a logout or a lost connection): a flag it carries
+    /// goes back to its base, and it stays a participant of its team with no queue bar for its
+    /// reconnect ([`Self::rejoin_capture_the_flag`]).
     pub(super) fn capture_the_flag_left_sim(&mut self, entity: Entity) {
-        self.drop_ctf_participant(entity);
+        let carried = self
+            .arena_matches
+            .capture_the_flag
+            .as_ref()
+            .and_then(|running| {
+                running
+                    .flags
+                    .iter()
+                    .position(|flag| flag.carrier() == Some(entity))
+            });
+        if let Some(team) = carried {
+            self.flag_home(team, RETURN_BUFFER_MS);
+            self.send_ctf_state();
+        }
+    }
+
+    /// Player `entity` came back with no seat (a reconnect, module doc): it takes its old
+    /// participant's entry, team and place and gets the match again. `false` when its character
+    /// played no part in the match.
+    pub(super) fn rejoin_capture_the_flag(&mut self, entity: Entity) -> bool {
+        let Some((number, character, eligible)) = self.world.get::<Player>(entity).map(|player| {
+            (
+                player.number,
+                *player.character.as_bytes(),
+                player.arena.queue_eligible().to_vec(),
+            )
+        }) else {
+            return false;
+        };
+        let server_ms = self.server_ms;
+        let phase = self.instance_run.as_ref().map_or(0, |run| run.phase());
+        let Some(running) = self.arena_matches.capture_the_flag.as_mut() else {
+            return false;
+        };
+        let Some(participant) = running
+            .participants
+            .iter_mut()
+            .find(|participant| participant.character == character)
+        else {
+            return false;
+        };
+        participant.number = number;
+        participant.entity = entity;
+        let team = participant.team;
+        let version = running.next_version();
+        let lists = participant_lists(&running.participants, version, true);
+        running.list_version += 1;
+        let list_version = running.list_version;
+        let entry = MatchEntry {
+            gde_ref: running.gde_ref,
+            mode: running.crc,
+            map: running.map.map_crc,
+            phase,
+            flags: MATCH_FLAGS,
+            team,
+            list_version,
+            eligible,
+        };
+        let ended = running.state == ENDED;
+        let mode_entity = running.entity;
+        self.change_game_mode_state(mode_entity, lists);
+        self.put_match_joined(entity, entry, server_ms);
+        if !ended {
+            self.put_affiliations(entity, list_version, team_affiliations(team));
+        }
+        tracing::info!(
+            player = number,
+            team,
+            "player came back to the capture the flag match"
+        );
+        true
     }
 
     /// Gives player `entity` the status effect `id` (a power-up, a jump pad or a flag).
@@ -2664,6 +2743,7 @@ mod tests {
                     game_mode: mode.id.clone(),
                     phase: PHASE,
                     return_level: "newworld_vitaeeterna".to_owned(),
+                    return_layer: 1,
                     return_position: StoredPoint::default(),
                     activated_ns: 1,
                     mutation_difficulty: None,
@@ -2846,6 +2926,43 @@ mod tests {
         assert_eq!(match_state.layout.folder, "nw_ctf_002_wide");
         assert_eq!(match_state.barriers.len(), 6);
         assert_eq!(match_state.power_ups.len(), 10);
+    }
+
+    #[test]
+    fn a_lost_carrier_gives_the_flag_back_and_its_reconnect_takes_its_entry_again() {
+        const BACK: u64 = 45;
+        let mut world = started();
+        let now = START_MS + PREGAME_MS;
+        assert!(touch_flag(&mut world, BLUE_PLAYER, RED));
+        let blue = world.player_by_number(BLUE_PLAYER).expect("player");
+        let character = world.world.get::<Player>(blue).expect("player").character;
+        let link = crate::world::siege_structures::tests::connection_of(&world, blue);
+        let departure = world.leave(&link).expect("departure");
+        let bars = departure
+            .progression
+            .map(|progression| progression.arena.queue_eligible)
+            .unwrap_or_default();
+        assert!(bars.is_empty(), "a lost connection is no leave");
+        assert_eq!(running(&world).flags[RED].place, FlagPlace::Base);
+        tick_at(&mut world, now + 1);
+        assert_eq!(running(&world).state, RUNNING, "team 1 keeps its away player");
+        let mut admit = crate::world::outpost_rush::tests::reconnect_admit(
+            BACK,
+            character,
+            &capture_the_flag().id,
+        );
+        if let Some(stay) = admit.progression.arena.stay.as_mut() {
+            stay.instance = Uuid::from_u128(INSTANCE);
+            stay.phase = PHASE;
+        }
+        world.admit(&admit, NOW, now + 2).expect("admit");
+        let match_state = running(&world);
+        assert_eq!(match_state.participants.len(), 2, "no second entry");
+        assert_eq!(
+            match_state.raid_seat_of(BACK).map(|(raid, _)| raid),
+            Some(match_state.raids[1]),
+            "the same team"
+        );
     }
 
     #[test]

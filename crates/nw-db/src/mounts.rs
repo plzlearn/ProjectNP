@@ -6,6 +6,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -98,20 +99,31 @@ pub(crate) async fn save_character_mounts(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for (position, mount) in mounts.customized.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO character_mount (character_id, mount_id, dye, name, position) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(character_id)
-        .bind(i64::from(mount.mount_id))
-        .bind(mount.dye.as_slice())
-        .bind(mount.name.as_slice())
-        .bind(i16::try_from(position).map_err(|_| DbError::OutOfRange {
-            field: "mount position",
-        })?)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let rows = mounts
+        .customized
+        .iter()
+        .enumerate()
+        .map(|(position, mount)| {
+            Ok((
+                mount,
+                i16::try_from(position).map_err(|_| DbError::OutOfRange {
+                    field: "mount position",
+                })?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_mount (character_id, mount_id, dye, name, position) ",
+        &rows,
+        |row, (mount, position)| {
+            row.push_bind(character_id)
+                .push_bind(i64::from(mount.mount_id))
+                .push_bind(mount.dye.as_slice())
+                .push_bind(mount.name.as_slice())
+                .push_bind(*position);
+        },
+    )
+    .await?;
     Ok(())
 }

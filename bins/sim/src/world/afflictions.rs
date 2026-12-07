@@ -265,6 +265,68 @@ pub(super) struct AfflictionMeters {
 }
 
 impl AfflictionMeters {
+    /// Undying: the meters and tick runs a sim border carries (server ms cross as they are).
+    pub(super) fn carried(&self) -> nw_bus::CarriedAfflictions {
+        nw_bus::CarriedAfflictions {
+            meters: self
+                .meters
+                .iter()
+                .map(|meter| {
+                    let (phase, until_ms) = match meter.phase {
+                        Phase::Holding { until_ms } => (0, until_ms),
+                        Phase::Draining => (1, 0),
+                        Phase::Afflicted => (2, 0),
+                    };
+                    nw_bus::CarriedMeter {
+                        kind: meter.kind,
+                        int_id: meter.int_id,
+                        top: meter.top,
+                        value: meter.value,
+                        since_ms: meter.since_ms,
+                        phase,
+                        until_ms,
+                        effect_added: meter.effect_added,
+                    }
+                })
+                .collect(),
+            runs: self.runs.iter().map(|run| (run.effect, run.next_ms)).collect(),
+            sends: self.sends,
+        }
+    }
+
+    /// Undying: the taker's meters from `carried`; its client gets the lists again.
+    pub(super) fn continued(carried: &nw_bus::CarriedAfflictions) -> Self {
+        Self {
+            meters: carried
+                .meters
+                .iter()
+                .map(|meter| Meter {
+                    kind: meter.kind,
+                    int_id: meter.int_id,
+                    top: meter.top,
+                    value: meter.value,
+                    since_ms: meter.since_ms,
+                    phase: match meter.phase {
+                        0 => Phase::Holding {
+                            until_ms: meter.until_ms,
+                        },
+                        1 => Phase::Draining,
+                        _ => Phase::Afflicted,
+                    },
+                    effect_added: meter.effect_added,
+                })
+                .collect(),
+            runs: carried
+                .runs
+                .iter()
+                .map(|&(effect, next_ms)| TickRun { effect, next_ms })
+                .collect(),
+            sends: carried.sends,
+            changed: !carried.meters.is_empty(),
+            ..Self::default()
+        }
+    }
+
     /// The lists of the next own state, once after a change: every meter's line, and the cold
     /// items when they differ from what the client holds.
     pub(super) fn take_lists(&mut self) -> Option<AfflictionLists> {
@@ -1841,5 +1903,43 @@ pub(super) mod tests {
             .clear();
         world.tick_effect_areas();
         assert!(holds(&world, entity, GAS), "the gas's effect stays");
+    }
+
+    /// Undying: a sim border carries the meters, their phases and the tick runs.
+    #[test]
+    fn a_crossing_keeps_the_meters_as_they_were() {
+        let old = AfflictionMeters {
+            meters: vec![
+                Meter {
+                    kind: 7,
+                    int_id: 2,
+                    top: 100.0,
+                    value: 40.0,
+                    since_ms: 5_000,
+                    phase: Phase::Holding { until_ms: 9_000 },
+                    effect_added: false,
+                },
+                Meter {
+                    kind: 8,
+                    int_id: 3,
+                    top: 100.0,
+                    value: 100.0,
+                    since_ms: 6_000,
+                    phase: Phase::Afflicted,
+                    effect_added: true,
+                },
+            ],
+            runs: vec![TickRun {
+                effect: 11,
+                next_ms: 7_000,
+            }],
+            sends: 4,
+            ..AfflictionMeters::default()
+        };
+        let new = AfflictionMeters::continued(&old.carried());
+        assert_eq!(new.meters, old.meters);
+        assert_eq!(new.runs, old.runs);
+        assert_eq!(new.sends, old.sends);
+        assert!(new.changed, "its client gets the lists again");
     }
 }

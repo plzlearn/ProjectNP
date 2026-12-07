@@ -15,6 +15,7 @@
 
 pub mod analytics_api;
 pub mod aws_mirror;
+pub mod cosmetics;
 pub mod game_api;
 pub mod launcher_api;
 pub mod login_queue;

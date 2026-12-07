@@ -379,6 +379,7 @@ mod tests {
             generated: false,
             rotation: Vec::new(),
             rotation_span_seconds: None,
+            difficulty_progression: None,
         }
     }
 

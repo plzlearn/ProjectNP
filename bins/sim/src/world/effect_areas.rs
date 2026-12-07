@@ -45,7 +45,7 @@ use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 use nw_world::collision::Affine;
-use nw_world::effect_areas::{AreaRules, EffectArea};
+use nw_world::effect_areas::{AreaRules, EffectArea, PreparedArea};
 
 /// The world origin: the place of the level and stage areas, whose volumes are in the world.
 const ORIGIN: Position = Position {
@@ -99,6 +99,8 @@ struct OpenStage {
     /// The stage's name.
     stage: String,
     areas: Vec<EffectArea>,
+    /// Undying (T389): each area prepared once ([`EffectArea::prepare`]).
+    prepared: Vec<PreparedArea>,
     runs: Vec<Vec<Inside<Entity>>>,
 }
 
@@ -108,6 +110,8 @@ struct OpenSlice {
     /// Its handle ([`SimWorld::open_slice_areas`]).
     handle: u64,
     areas: Vec<EffectArea>,
+    /// Undying (T389): each area prepared once ([`EffectArea::prepare`]).
+    prepared: Vec<PreparedArea>,
     runs: Vec<Vec<Inside<Entity>>>,
 }
 
@@ -116,6 +120,14 @@ struct OpenSlice {
 pub(super) struct EffectAreaRuns {
     /// By level area, in the file's order.
     level: Vec<Vec<Inside<Entity>>>,
+    /// Undying (T389): each level area prepared once ([`EffectArea::prepare`]), in the same order,
+    /// and the content they were prepared from (a new content prepares them again).
+    /// Undying (loop3): with them, the grid of their boxes ([`AreaGrid`]).
+    level_prepared: Option<(
+        Arc<crate::player_content::PlayerContent>,
+        Vec<PreparedArea>,
+        AreaGrid,
+    )>,
     /// By open spell area, then by area of its slice.
     spells: Vec<(SpellKey, Vec<Vec<Inside<Entity>>>)>,
     /// The open stage areas, in the order they opened.
@@ -124,6 +136,82 @@ pub(super) struct EffectAreaRuns {
     slices: Vec<OpenSlice>,
     /// The handles given so far.
     handles: u64,
+}
+
+/// Undying (loop3): the side of a cell of the level areas' grid, m.
+const GRID_CELL_M: f32 = 64.0;
+/// Undying (loop3): an area whose box covers more cells than this is tested for every player.
+const GRID_MAX_CELLS: i64 = 1024;
+
+/// Undying (loop3): the level areas by the grid cells their boxes cover, so that a player is
+/// tested only against the areas of its cell (a box test of every level area for every player
+/// each tick was the largest gameplay step with spread players). Areas over more than
+/// [`GRID_MAX_CELLS`] cells are tested for every player.
+#[derive(Debug, Clone, Default)]
+pub(super) struct AreaGrid {
+    /// The areas of each cell, in area order.
+    cells: rustc_hash::FxHashMap<(i64, i64), Vec<u32>>,
+    /// The wide areas, in area order.
+    wide: Vec<u32>,
+}
+
+/// The grid cell row or column of `value` (a NaN goes to 0; its box holds no point).
+#[allow(clippy::cast_possible_truncation, reason = "saturates; a far box is a wide one")]
+fn grid_cell(value: f32) -> i64 {
+    (value / GRID_CELL_M).floor() as i64
+}
+
+impl AreaGrid {
+    /// The grid of `areas`, by their boxes.
+    fn build(areas: &[&EffectArea]) -> Self {
+        let mut grid = Self::default();
+        for (index, area) in (0_u32..).zip(areas) {
+            let bounds = area.bounds();
+            let (min, max) = (bounds.min(), bounds.max());
+            let (x0, x1) = (grid_cell(min[0]), grid_cell(max[0]));
+            let (y0, y1) = (grid_cell(min[1]), grid_cell(max[1]));
+            let cells = (x1.saturating_sub(x0).saturating_add(1))
+                .saturating_mul(y1.saturating_sub(y0).saturating_add(1));
+            if !(1..=GRID_MAX_CELLS).contains(&cells) {
+                grid.wide.push(index);
+                continue;
+            }
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    grid.cells.entry((x, y)).or_default().push(index);
+                }
+            }
+        }
+        grid
+    }
+
+    /// Each player of `players` inside each area of `areas` (prepared as `prepared`), as
+    /// (area, player) in area order, then in the order of `players`: the same as testing every
+    /// area against every player.
+    fn present<T: Copy>(
+        &self,
+        players: &[(T, Position)],
+        areas: &[&EffectArea],
+        prepared: &[PreparedArea],
+    ) -> Vec<(u32, T)> {
+        let mut present = Vec::new();
+        for (who, at) in players {
+            let point = [at.x, at.y, at.z];
+            let cell = self
+                .cells
+                .get(&(grid_cell(at.x), grid_cell(at.y)))
+                .map_or(&[][..], Vec::as_slice);
+            for &index in self.wide.iter().chain(cell) {
+                let slot = index as usize;
+                if areas[slot].holds_prepared(&prepared[slot], point) {
+                    present.push((index, *who));
+                }
+            }
+        }
+        // Stable: each area keeps the players' order.
+        present.sort_by_key(|(index, _)| *index);
+        present
+    }
 }
 
 /// The world place of a slice standing at `at`, turned `yaw_deg` counter-clockwise about the up
@@ -202,19 +290,38 @@ impl SimWorld {
             .collect();
         // The box first: a load run with 110 players spent a seventh of the sim's time in the
         // mesh test of every level area for every player (profile, 2026-11-15).
-        let within = |area: &EffectArea, centre: Position| -> Vec<Entity> {
-            let bounds = area.bounds();
+        // Undying (T389): the box and the inverse place of an area come prepared (once at its
+        // opening, or once for the level areas), not again for every tick.
+        let within = |area: &EffectArea, prepared: &PreparedArea, centre: Position| -> Vec<Entity> {
             players
                 .iter()
                 .map(|(entity, at)| (entity, [at.x - centre.x, at.y - centre.y, at.z - centre.z]))
-                .filter(|(_, point)| bounds.holds(*point) && area.contains(*point))
+                .filter(|(_, point)| area.holds_prepared(prepared, *point))
                 .map(|(entity, _)| *entity)
                 .collect()
         };
         let level: Vec<&EffectArea> = areas.levels.values().flatten().collect();
         self.effect_area_runs.level.resize(level.len(), Vec::new());
+        let (prepared, grid) = match self.effect_area_runs.level_prepared.take() {
+            Some((from, prepared, grid)) if Arc::ptr_eq(&from, &content) => (prepared, grid),
+            _ => (
+                level.iter().map(|area| area.prepare()).collect(),
+                AreaGrid::build(&level),
+            ),
+        };
+        // Undying (loop3): the players of each area from the grid; an area with no one inside
+        // now and before steps to nothing, so it is skipped.
+        let found = grid.present(&players, &level, &prepared);
+        let mut next = 0;
         for (index, area) in level.into_iter().enumerate() {
-            let present = within(area, ORIGIN);
+            let first = next;
+            while found.get(next).is_some_and(|(at, _)| *at as usize == index) {
+                next += 1;
+            }
+            let present: Vec<Entity> = found[first..next].iter().map(|(_, who)| *who).collect();
+            if present.is_empty() && self.effect_area_runs.level[index].is_empty() {
+                continue;
+            }
             let done = step(
                 &mut self.effect_area_runs.level[index],
                 &present,
@@ -223,10 +330,11 @@ impl SimWorld {
             );
             self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
         }
+        self.effect_area_runs.level_prepared = Some((Arc::clone(&content), prepared, grid));
         let mut stages = std::mem::take(&mut self.effect_area_runs.stages);
         for open in &mut stages {
-            for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, ORIGIN);
+            for ((area, prepared), run) in open.areas.iter().zip(&open.prepared).zip(&mut open.runs) {
+                let present = within(area, prepared, ORIGIN);
                 let done = step(run, &present, area.rules, now_ms);
                 self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
             }
@@ -234,8 +342,8 @@ impl SimWorld {
         self.effect_area_runs.stages = stages;
         let mut slices = std::mem::take(&mut self.effect_area_runs.slices);
         for open in &mut slices {
-            for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, ORIGIN);
+            for ((area, prepared), run) in open.areas.iter().zip(&open.prepared).zip(&mut open.runs) {
+                let present = within(area, prepared, ORIGIN);
                 let done = step(run, &present, area.rules, now_ms);
                 self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
             }
@@ -283,7 +391,7 @@ impl SimWorld {
                 }
             };
             for (slot, area) in slice_areas.iter().enumerate() {
-                let present = within(area, centre);
+                let present = within(area, &area.prepare(), centre);
                 let done = step(
                     &mut self.effect_area_runs.spells[index].1[slot],
                     &present,
@@ -321,6 +429,7 @@ impl SimWorld {
         self.effect_area_runs.stages.push(OpenStage {
             stage: stage.to_owned(),
             runs: vec![Vec::new(); areas.len()],
+            prepared: areas.iter().map(EffectArea::prepare).collect(),
             areas,
         });
     }
@@ -367,6 +476,7 @@ impl SimWorld {
         runs.slices.push(OpenSlice {
             handle,
             runs: vec![Vec::new(); areas.len()],
+            prepared: areas.iter().map(EffectArea::prepare).collect(),
             areas,
         });
         Some(handle)
@@ -475,6 +585,87 @@ mod tests {
             again: again.to_vec(),
             lost: lost.to_vec(),
         }
+    }
+
+    /// Undying (loop3): the grid gives every area the same players, in the same order, as the
+    /// test of every area against every player: spheres and boxes of all sizes, on and across
+    /// cell edges, one over the whole level, and players on the edges.
+    #[test]
+    fn the_area_grid_finds_the_same_players_as_the_full_scan() {
+        use nw_world::collision::Geometry;
+        use nw_world::dungeon_scripts::Detector;
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |span: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            #[allow(clippy::cast_precision_loss, reason = "a test spread")]
+            let unit = seed as f32 / u32::MAX as f32;
+            (unit - 0.5) * span
+        };
+        let place = |x: f32, y: f32, z: f32| [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]];
+        let area = |shape: Geometry, at: [f32; 3]| EffectArea {
+            effects: Vec::new(),
+            removes: Vec::new(),
+            volume: Detector {
+                shape,
+                place: place(at[0], at[1], at[2]),
+            },
+            rules: CORRUPTION,
+        };
+        let mut areas = Vec::new();
+        for index in 0..300 {
+            let at = [next(1200.0), next(1200.0), next(20.0)];
+            let size = if index % 50 == 0 { 300.0 } else { 1.0 + next(60.0).abs() };
+            areas.push(if index % 2 == 0 {
+                area(Geometry::Sphere { radius: size }, at)
+            } else {
+                area(
+                    Geometry::Box {
+                        half_extents: [size, size * 0.5, 10.0],
+                    },
+                    at,
+                )
+            });
+        }
+        areas.push(area(Geometry::Sphere { radius: 100_000.0 }, [0.0; 3]));
+        areas.push(area(Geometry::Sphere { radius: 32.0 }, [64.0, 64.0, 0.0]));
+        areas.push(area(
+            Geometry::Box {
+                half_extents: [32.0, 32.0, 5.0],
+            },
+            [32.0, -32.0, 0.0],
+        ));
+        let level: Vec<&EffectArea> = areas.iter().collect();
+        let prepared: Vec<PreparedArea> = level.iter().map(|area| area.prepare()).collect();
+        let grid = AreaGrid::build(&level);
+        let mut players: Vec<(u64, Position)> = (0..2000)
+            .map(|number| {
+                (
+                    number,
+                    Position {
+                        x: next(1400.0),
+                        y: next(1400.0),
+                        z: next(10.0),
+                    },
+                )
+            })
+            .collect();
+        for (number, (x, y)) in (5000..).zip([(64.0, 64.0), (0.0, 0.0), (64.0, 32.0), (96.0, 64.0), (0.0, -64.0), (-0.0, 64.0)]) {
+            players.push((number, Position { x, y, z: 0.0 }));
+        }
+        let scan: Vec<(u32, u64)> = (0_u32..)
+            .zip(level.iter().zip(&prepared))
+            .flat_map(|(index, (area, ready))| {
+                players
+                    .iter()
+                    .filter(|(_, at)| area.holds_prepared(ready, [at.x, at.y, at.z]))
+                    .map(move |(number, _)| (index, *number))
+            })
+            .collect();
+        assert!(scan.len() > 2000, "players in areas: {}", scan.len());
+        assert!(!grid.wide.is_empty() && !grid.cells.is_empty());
+        assert_eq!(grid.present(&players, &level, &prepared), scan);
     }
 
     #[test]

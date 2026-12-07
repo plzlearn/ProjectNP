@@ -150,6 +150,26 @@ pub struct FragmentRow {
     pub transitions: Vec<FragmentTransition>,
     /// The hit of its clips (as a basic attack's); `None` for a fragment that holds none.
     pub hit: Option<BasicAttack>,
+    /// The spells its `CAGE-CastSpell` clips cast that its hit does not fire, by start
+    /// ([`ClipCast`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub casts: Vec<ClipCast>,
+}
+
+/// A `CAGE-CastSpell` clip of a fragment: its spell is cast once when the clip starts and its
+/// condition holds. Observed (client data, build 25810808): `Ability_IceMagic_Spikes` casts
+/// `IceMagic_Spell_Spikes` at 0.2 s, `Ability_Fire_Staff_Incinerate_Loop` casts
+/// `Spell_Ability_FireStaff_Incinerate` at 0.05 s, `Ability_VoidGauntlet_NullChamber` casts
+/// `VoidGauntlet_NullChamber_AoE` at 0.2 s; no action of their lists casts these spells.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipCast {
+    /// When the clip starts, ms after the fragment starts.
+    pub start_ms: u64,
+    /// The clip's named condition, resolved; `None` for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
+    /// Its spell.
+    pub spell: SpellRow,
 }
 
 impl FragmentRow {
@@ -174,6 +194,15 @@ impl FragmentRow {
     /// loop is never done.
     pub fn done_at(&self, since_start_ms: u64, exit_offset_ms: u32) -> bool {
         !self.loops && since_start_ms + u64::from(exit_offset_ms) >= self.length_ms
+    }
+
+    /// The indices of its clip casts that have started `since_start_ms` after it started.
+    pub fn casts_due(&self, since_start_ms: u64) -> impl Iterator<Item = usize> + '_ {
+        self.casts
+            .iter()
+            .enumerate()
+            .filter(move |(_, cast)| cast.start_ms <= since_start_ms)
+            .map(|(index, _)| index)
     }
 }
 
@@ -552,6 +581,7 @@ mod tests {
                 }],
                 transitions: Vec::new(),
                 hit: None,
+                casts: Vec::new(),
             }],
             cooldowns_ms: BTreeMap::from([(COOLDOWN.to_owned(), COOLDOWN_MS)]),
             mana_costs: BTreeMap::from([("LifeStaff_Smite".to_owned(), 16.0)]),
@@ -599,6 +629,7 @@ mod tests {
             markers: Vec::new(),
             transitions: Vec::new(),
             hit: None,
+            casts: Vec::new(),
         };
         let mut list = smite_list();
         list.fragments = vec![entry(&["Bow"], 1), entry(&["Bow", "PenetratingAim"], 2)];
@@ -641,6 +672,7 @@ mod tests {
                 buffer_start_ms: None,
             }],
             hit: None,
+            casts: Vec::new(),
         };
         assert!(!fragment.done_at(LONG_AFTER_MS, 0), "a loop is never done");
         assert_eq!(fragment.markers_at(LONG_AFTER_MS), [BLOCK_DISABLED]);

@@ -69,6 +69,18 @@ struct WeaponPoint {
 /// ability table, the slot (0 to 2) and the ability's `ProgressionPointId`.
 pub(super) type SavedSlot = (String, u8, String);
 
+/// The pool list change of a rank change ([`Masteries::pool_diff`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PoolDiff {
+    /// The three lists whole.
+    Whole,
+    /// The new pools (list index, pool) and the changed counts (list index, count).
+    Changes {
+        added: Vec<(u32, PointPool)>,
+        counts: Vec<(u32, u16)>,
+    },
+}
+
 /// Why a change of a mapped slot (2701) is refused; the slots stay as they were.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MapRefusal {
@@ -118,6 +130,8 @@ pub(super) struct Masteries {
     version: u64,
     /// The version of the newest 3681 pool list the client has.
     pools_version: u64,
+    /// The pools the client has (pool id, unspent count), in its list order.
+    pools_sent: Vec<(u32, u16)>,
     /// The weapon progression points with assigned points, in the order first assigned.
     points: Vec<WeaponPoint>,
     /// The territory standing points spent with a 4040, in the order first spent.
@@ -738,20 +752,18 @@ impl Masteries {
         self.version = next_full_version(self.version);
         self.pools_version = next_full_version(self.pools_version);
         let entries: Vec<MasteryEntry> = self.wire_entries(progression).collect();
+        let pools = self.pools(progression);
+        self.pools_sent = pools.iter().map(|pool| (pool.pool, pool.count)).collect();
         (
             CategoricalProgressionState::full(self.version, &entries),
-            ProgressionPointState::full(
-                self.pools_version,
-                &self.pools(progression),
-                &self.point_entries(),
-            ),
+            ProgressionPointState::full(self.pools_version, &pools, &self.point_entries()),
         )
     }
 
     /// The changes since the last bundle: the 911 changes (`None` without one), and the point
-    /// lists: the whole pool lists when a rank changed, else the counts of the pools an
-    /// assignment changed, with the whole point list after an assignment (retail answer to a
-    /// 1112, newchar 2026-09-18); `None` without a change.
+    /// lists: after a rank change the pools that changed ([`Self::pool_diff`]), else the counts
+    /// of the pools an assignment changed, with the whole point list after an assignment
+    /// (retail answer to a 1112, newchar 2026-09-18); `None` without a change.
     pub(super) fn take_change(
         &mut self,
         progression: &Progression,
@@ -762,11 +774,18 @@ impl Masteries {
         let assigned = std::mem::take(&mut self.assigned);
         let ranked = !std::mem::take(&mut self.ranked).is_empty();
         let territory = std::mem::take(&mut self.territory_changed);
-        let points = (ranked || !assigned.is_empty() || territory).then(|| {
+        let pools = self.client_pools(progression);
+        let diff = if ranked { self.pool_diff(&pools) } else { None };
+        let points = (diff.is_some() || !assigned.is_empty() || territory).then(|| {
             self.pools_version += 1;
-            let pools = self.pools(progression);
-            let state = if ranked {
-                ProgressionPointState::pools(self.pools_version, &pools)
+            let state = if let Some(diff) = diff {
+                self.pools_sent = pools.iter().map(|pool| (pool.pool, pool.count)).collect();
+                match diff {
+                    PoolDiff::Whole => ProgressionPointState::pools(self.pools_version, &pools),
+                    PoolDiff::Changes { added, counts } => {
+                        ProgressionPointState::pool_changes(self.pools_version, &added, &counts)
+                    }
+                }
             } else if !assigned.is_empty() {
                 let counts: Vec<(u32, u16)> = pools
                     .iter()
@@ -774,6 +793,14 @@ impl Masteries {
                     .filter(|(_, pool)| assigned.contains(&pool.pool))
                     .filter_map(|(index, pool)| Some((u32::try_from(index).ok()?, pool.count)))
                     .collect();
+                for (index, count) in &counts {
+                    if let Some(sent) = usize::try_from(*index)
+                        .ok()
+                        .and_then(|index| self.pools_sent.get_mut(index))
+                    {
+                        sent.1 = *count;
+                    }
+                }
                 ProgressionPointState::pool_counts(self.pools_version, &counts)
             } else {
                 // Only a territory point changed: the whole point list alone.
@@ -808,6 +835,53 @@ impl Masteries {
             })
             .collect();
         Some(CategoricalProgressionState::changes(self.version, &changes))
+    }
+
+    /// The pools in the client's list order: the ones it has as it has them, then the new ones
+    /// (retail adds a new pool at the end of the list, `Playthrough_Part_03` rec 447740).
+    fn client_pools(&self, progression: &Progression) -> Vec<PointPool> {
+        let mut pools = self.pools(progression);
+        pools.sort_by_key(|pool| {
+            self.pools_sent
+                .iter()
+                .position(|(sent, _)| *sent == pool.pool)
+                .unwrap_or(usize::MAX)
+        });
+        pools
+    }
+
+    /// What a rank change sends of `pools` (in the client's order): `None` when no pool changed
+    /// (a tradeskill rank); the whole lists for the first pool, or when a pool the client has is
+    /// gone; else the new pools and the changed counts (Observed, retail Playthrough_Part_01
+    /// to 21 and levelling_weapon_up: 283 rank ups sent the changed counts alone, 16 a new pool's
+    /// entries, 1 the whole lists: the first pool of a new character).
+    fn pool_diff(&self, pools: &[PointPool]) -> Option<PoolDiff> {
+        let sent = self.pools_sent.len();
+        if pools.len() < sent
+            || pools
+                .iter()
+                .zip(&self.pools_sent)
+                .any(|(pool, (id, _))| pool.pool != *id)
+        {
+            return Some(PoolDiff::Whole);
+        }
+        if sent == 0 {
+            return (!pools.is_empty()).then_some(PoolDiff::Whole);
+        }
+        let counts: Vec<(u32, u16)> = pools
+            .iter()
+            .zip(&self.pools_sent)
+            .enumerate()
+            .filter(|(_, (pool, (_, count)))| pool.count != *count)
+            .filter_map(|(index, (pool, _))| Some((u32::try_from(index).ok()?, pool.count)))
+            .collect();
+        let added: Vec<(u32, PointPool)> = pools
+            .iter()
+            .enumerate()
+            .skip(sent)
+            .filter_map(|(index, pool)| Some((u32::try_from(index).ok()?, *pool)))
+            .collect();
+        (!counts.is_empty() || !added.is_empty()).then_some(PoolDiff::Changes { added, counts })
     }
 
     fn position(&self, mastery: &Mastery) -> Option<usize> {
@@ -1362,6 +1436,47 @@ mod tests {
             ))
         );
         assert_eq!(pools, None);
+    }
+
+    #[test]
+    fn a_rank_up_sends_its_pool_count_alone_and_a_new_pool_at_the_list_end() {
+        let progression = progression();
+        let sword = progression.mastery(SWORD).expect("sword").clone();
+        let buss = progression.mastery(BUSS).expect("buss").clone();
+        // The blunderbuss comes first in the masteries, without a rank: no pool.
+        let saved = BTreeMap::from([(BUSS.to_owned(), 4), (SWORD.to_owned(), 20)]);
+        let mut masteries = Masteries::of(&saved, &progression, (0, 0));
+        let weapon = |pool, count| PointPool {
+            pool,
+            count,
+            category: PoolCategory::Weapon,
+        };
+        let (_, pools) = masteries.first_states(&progression);
+        assert_eq!(
+            pools,
+            ProgressionPointState::full(FIRST_VERSION, &[weapon(sword.crc, 1)], &[])
+        );
+        // Retail `Playthrough_Part_03` rec 447740: a new pool goes at the end of the list.
+        masteries.set(&buss, 20);
+        let (_, pools) = masteries.take_change(&progression);
+        assert_eq!(
+            pools,
+            Some(ProgressionPointState::pool_changes(
+                FIRST_VERSION + 1,
+                &[(1, weapon(buss.crc, 1))],
+                &[]
+            ))
+        );
+        // Retail `Playthrough_Part_03` rec 21859: the count of the ranked pool alone.
+        masteries.set(&sword, 60);
+        let (_, pools) = masteries.take_change(&progression);
+        assert_eq!(
+            pools,
+            Some(ProgressionPointState::pool_counts(
+                FIRST_VERSION + 2,
+                &[(0, 2)]
+            ))
+        );
     }
 
     #[test]

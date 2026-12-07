@@ -10,19 +10,21 @@
 
 use std::collections::BTreeSet;
 
+use nw_bus::GroupFinderStart;
 use nw_db::SocialGroup;
 use nw_messages::FullList;
 use nw_messages::lookups::LOBBY_COUNT_SLOTS;
 use nw_messages::social::group_data::GROUP_SIZE;
+use nw_messages::social::group_finder::MEMBER_CARD_TAIL_LEN;
 use nw_messages::social::group_finder::{
     GroupFinderCall, GroupFinderGroupDataState, GroupFinderGroupListEntry,
     GroupFinderGroupMetadata, GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush,
     NO_PLATFORM_ID_KIND,
 };
-use nw_messages::social::{CharacterRef, ICON_LEN, SocialPush};
+use nw_messages::social::{CharacterRef, SocialPush};
 use uuid::Uuid;
 
-use crate::effects::StoreOp;
+use crate::effects::{Effect, StoreOp};
 use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld, TAKEN};
 
 /// Maximum listings returned in one `3461` page.
@@ -742,6 +744,18 @@ impl SocialWorld {
             return;
         }
         let leader = lobby.creator;
+        // Retail queued every member for the lobby's game mode 0.17 to 0.42 s after the last
+        // 4739, with no call of the member (6 of 6 ledgers of post 1566049684898713680).
+        for member in &members {
+            if let Some(sim) = self.sim_of(*member) {
+                let start = GroupFinderStart {
+                    character: *member,
+                    game_mode_crc: lobby.metadata.game_mode_crc,
+                    mutator_crc: lobby.metadata.mutator_crc,
+                };
+                self.out.push(Effect::GroupFinderStarted { sim, start });
+            }
+        }
         let group_id = Uuid::new_v4();
         let group = SocialGroup {
             id: group_id,
@@ -888,23 +902,12 @@ impl SocialWorld {
     }
 
     fn member_blob(&self, member: &GroupFinderMember) -> GroupFinderMemberBlob {
-        let (level, icon) = self
-            .people
-            .get(&member.character)
-            .map(|person| {
-                let level = person
-                    .online
-                    .as_ref()
-                    .map_or(person.settings.level, |o| o.level);
-                let icon = person
-                    .online
-                    .as_ref()
-                    .map(|o| o.icon)
-                    .or(person.settings.icon)
-                    .unwrap_or([0; ICON_LEN]);
-                (level, icon)
-            })
-            .unwrap_or((1, [0; ICON_LEN]));
+        let level = self.people.get(&member.character).map_or(1, |person| {
+            person
+                .online
+                .as_ref()
+                .map_or(person.settings.level, |o| o.level)
+        });
         GroupFinderMemberBlob {
             character_id: member.character.hyphenated().to_string(),
             platform_id_kind: NO_PLATFORM_ID_KIND,
@@ -912,7 +915,8 @@ impl SocialWorld {
             role: member.role,
             level,
             gear_score: member.gear_score,
-            icon,
+            // Undying: the card tail's meaning is Unknown; zeros.
+            tail: [0; MEMBER_CARD_TAIL_LEN],
         }
     }
 
@@ -1217,5 +1221,22 @@ mod tests {
         );
         assert_eq!(world.group_finder_lobby_count(AMRINE_CRC), 0);
         assert_eq!(world.people[&ann].group, world.people[&bob].group);
+        // Retail queued each member for the lobby's mode with no call of its own (T042).
+        let mut started: Vec<(Uuid, u32)> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::GroupFinderStarted { start, .. } => {
+                    Some((start.character, start.game_mode_crc))
+                }
+                _ => None,
+            })
+            .collect();
+        started.sort();
+        let mut expected = vec![(ann, AMRINE_CRC), (bob, AMRINE_CRC)];
+        expected.sort();
+        assert_eq!(
+            started, expected,
+            "every member's sim activates the lobby's mode"
+        );
     }
 }

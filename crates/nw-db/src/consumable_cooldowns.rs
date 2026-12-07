@@ -6,6 +6,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -54,17 +55,28 @@ pub(crate) async fn save_character_consumable_cooldowns(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for cooldown in cooldowns {
-        sqlx::query(
-            "INSERT INTO character_consumable_cooldown \
-             (character_id, cooldown_group, consumable, end_us) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(character_id)
-        .bind(i64::from(cooldown.group))
-        .bind(i64::from(cooldown.consumable))
-        .bind(to_column(cooldown.end_us, "consumable cooldown end")?)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let rows = cooldowns
+        .iter()
+        .map(|cooldown| {
+            Ok((
+                i64::from(cooldown.group),
+                i64::from(cooldown.consumable),
+                to_column(cooldown.end_us, "consumable cooldown end")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_consumable_cooldown \
+         (character_id, cooldown_group, consumable, end_us) ",
+        &rows,
+        |row, (group, consumable, end_us)| {
+            row.push_bind(character_id)
+                .push_bind(*group)
+                .push_bind(*consumable)
+                .push_bind(*end_us);
+        },
+    )
+    .await?;
     Ok(())
 }

@@ -15,8 +15,8 @@
 //! [`end::ELIGIBILITY_FAILED`] to the caller (retail: 1 to an accept that failed). An invite
 //! that runs out is cleared at the next economy round.
 //!
-//! The other activities (musical performance, shard) are not served here: their invite is
-//! refused with [`end::SYSTEM_ERROR`].
+//! Undying (T060): the `Shard` activity goes to another sim ([`super::shard_invites`]). The
+//! musical performance is not served here: its invite is refused with [`end::SYSTEM_ERROR`].
 
 use std::collections::HashMap;
 
@@ -30,11 +30,12 @@ use nw_messages::{BundleMember, EconomyMessage, FacetHeader, MemberState, Server
 use uuid::Uuid;
 
 use super::duel::DUEL_MODE;
+use super::shard_invites::SHARD_ACTIVITY;
 use super::{Body, Player, SimWorld, send_now};
 
 /// The activities this sim serves (`GenericInvites` `ActivityCrc`).
 const TRADE_ACTIVITY: &str = "Trade";
-const SERVED_ACTIVITIES: [&str; 2] = [TRADE_ACTIVITY, DUEL_MODE];
+const SERVED_ACTIVITIES: [&str; 3] = [TRADE_ACTIVITY, DUEL_MODE, SHARD_ACTIVITY];
 /// Nanoseconds per millisecond: the expiry is server nanoseconds since 2000-01-01.
 const NS_PER_MS: u64 = 1_000_000;
 /// The activity of a failure that names no invite.
@@ -83,16 +84,43 @@ impl SimWorld {
                 target,
                 ..
             } => {
-                if let Err(reason) = self.send_invite(entity, number, *activity, *forward, target) {
-                    tracing::info!(player = number, reason, "invite refused");
+                // Undying: every invite call, to follow a real client's flow.
+                tracing::debug!(
+                    player = number,
+                    activity,
+                    forward,
+                    target = %String::from_utf8_lossy(target),
+                    "invite call"
+                );
+                if let Err((reason, why)) =
+                    self.send_invite(entity, number, *activity, *forward, target)
+                {
+                    tracing::info!(player = number, activity, reason, why, "invite refused");
                     self.invite_failed(entity, number, *activity, reason);
                 }
             }
-            InviteCall::Reply { accept, .. } => self.reply_to_invite(entity, number, *accept),
+            InviteCall::Reply { accept, .. } => {
+                tracing::debug!(player = number, accept, "invite reply");
+                self.reply_to_invite(entity, number, *accept);
+            }
+        }
+    }
+
+    /// Undying: what keeps player `number` from an invite: another invite, a trade or a duel.
+    pub(super) fn busy_with(&self, number: u64) -> Option<&'static str> {
+        if self.economy.invites.of(number).is_some() || self.shard_invites.has(number) {
+            Some("an open invite")
+        } else if self.trading(number) {
+            Some("a trade")
+        } else if self.duels.dueling(number) {
+            Some("a duel")
+        } else {
+            None
         }
     }
 
     /// Player `number` (`entity`) invites the character of UUID text `target` to `activity`.
+    /// Undying: a refusal names its check for the log.
     fn send_invite(
         &mut self,
         entity: Entity,
@@ -100,7 +128,8 @@ impl SimWorld {
         activity: u32,
         forward: u8,
         target: &[u8],
-    ) -> Result<(), u32> {
+    ) -> Result<(), (u32, &'static str)> {
+        const NOT_ELIGIBLE: u32 = end::ELIGIBILITY_FAILED;
         let rules = self
             .content
             .invites
@@ -110,12 +139,23 @@ impl SimWorld {
                     .iter()
                     .any(|served| rules.name.eq_ignore_ascii_case(served))
             })
-            .ok_or(end::SYSTEM_ERROR)?;
+            .ok_or((end::SYSTEM_ERROR, "activity not served"))?;
         let (duration_ms, max_distance_m) = (rules.duration_ms, rules.max_distance_m);
+        let shard = rules.name.eq_ignore_ascii_case(SHARD_ACTIVITY);
         let character = std::str::from_utf8(target)
             .ok()
             .and_then(|text| Uuid::parse_str(text).ok())
-            .ok_or(end::ELIGIBILITY_FAILED)?;
+            .ok_or((NOT_ELIGIBLE, "target is not a character id"))?;
+        // Undying (T060): a shard invite goes to another sim ([`super::shard_invites`]).
+        if shard {
+            return self.send_shard_invite(
+                (entity, number),
+                activity,
+                forward,
+                character,
+                duration_ms,
+            );
+        }
         let (invitee, invitee_number) = self
             .by_connection
             .values()
@@ -123,23 +163,32 @@ impl SimWorld {
                 let player = self.world.get::<Player>(*other)?;
                 (player.character == character).then_some((*other, player.number))
             })
-            .ok_or(end::ELIGIBILITY_FAILED)?;
-        let busy = |world: &Self, number| {
-            world.economy.invites.of(number).is_some()
-                || world.trading(number)
-                || world.duels.dueling(number)
-        };
-        if invitee_number == number || busy(self, number) || busy(self, invitee_number) {
-            return Err(end::ELIGIBILITY_FAILED);
+            .ok_or((NOT_ELIGIBLE, "target not on this sim"))?;
+        if invitee_number == number {
+            return Err((NOT_ELIGIBLE, "self invite"));
+        }
+        // Undying: a trade whose window never opened (nothing offered or locked on either side)
+        // must not block every later invite: the inviter's new invite ends it.
+        if self.end_idle_trade(number) {
+            tracing::info!(player = number, "idle trade ended by a new invite");
+        }
+        if let Some(why) = self.busy_with(number) {
+            tracing::info!(player = number, busy = why, "inviter busy");
+            return Err((NOT_ELIGIBLE, "inviter busy"));
+        }
+        if let Some(why) = self.busy_with(invitee_number) {
+            tracing::info!(player = invitee_number, busy = why, "invitee busy");
+            return Err((NOT_ELIGIBLE, "invitee busy"));
         }
         if !self.within(entity, invitee, max_distance_m) {
-            return Err(end::ELIGIBILITY_FAILED);
+            tracing::info!(player = number, max_distance_m, "invitee too far");
+            return Err((NOT_ELIGIBLE, "invitee too far"));
         }
         let inviter_character = self
             .world
             .get::<Player>(entity)
             .map(|player| player.character)
-            .ok_or(end::ELIGIBILITY_FAILED)?;
+            .ok_or((NOT_ELIGIBLE, "inviter gone"))?;
         let id = *Uuid::new_v4().as_bytes();
         let expires_ms = self.server_ms.saturating_add(duration_ms);
         self.economy.invites.pending.insert(
@@ -180,6 +229,10 @@ impl SimWorld {
 
     /// Player `number` (`entity`) answers the invite it got.
     fn reply_to_invite(&mut self, entity: Entity, number: u64, accept: bool) {
+        // Undying (T060): an invite of another sim's player to its shard.
+        if self.reply_to_shard_invite(entity, number, accept) {
+            return;
+        }
         let found = self
             .economy
             .invites
@@ -188,6 +241,7 @@ impl SimWorld {
             .find(|(_, invite)| invite.invitee.0 == number)
             .map(|(id, invite)| (*id, *invite));
         let Some((id, invite)) = found else {
+            tracing::info!(player = number, accept, "invite reply without an open invite");
             if accept {
                 // No invite waits for this player: the activity is unknown, so none is named.
                 self.invite_failed(entity, number, NO_ACTIVITY, end::ELIGIBILITY_FAILED);
@@ -196,12 +250,20 @@ impl SimWorld {
         };
         self.drop_invite(id);
         if invite.expires_ms <= self.server_ms {
+            tracing::info!(player = number, accept, "invite reply after the invite ran out");
             if accept {
                 self.invite_failed(entity, number, invite.activity, end::ELIGIBILITY_FAILED);
             }
             return;
         }
         let (inviter_number, inviter) = invite.inviter;
+        tracing::info!(
+            inviter = inviter_number,
+            invitee = number,
+            activity = invite.activity,
+            accept,
+            "invite answered"
+        );
         if !accept {
             self.invite_failed(
                 inviter,
@@ -221,6 +283,7 @@ impl SimWorld {
                 self.start_trade(inviter, entity)
             };
         if !started {
+            tracing::info!(player = number, duel, "accepted invite did not start");
             self.invite_failed(entity, number, invite.activity, end::ELIGIBILITY_FAILED);
         }
     }
@@ -239,6 +302,7 @@ impl SimWorld {
         for id in expired {
             self.drop_invite(id);
         }
+        self.expire_shard_invites();
     }
 
     /// Player `number` left: its invite ends.
@@ -246,6 +310,7 @@ impl SimWorld {
         if let Some(id) = self.economy.invites.of(number) {
             self.drop_invite(id);
         }
+        self.shard_invites_left(number);
     }
 
     /// Ends invite `id` without its activity: both states are cleared.
@@ -269,7 +334,7 @@ impl SimWorld {
         }
     }
 
-    fn put_invite_state(&mut self, entity: Entity, state: GenericInviteState) {
+    pub(super) fn put_invite_state(&mut self, entity: Entity, state: GenericInviteState) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.extra_members.push(BundleMember {
                 component: GENERIC_INVITE_STATE_KEY,
@@ -279,7 +344,13 @@ impl SimWorld {
     }
 
     /// Tells player `number` (`entity`) that its invite to `activity` failed for `reason`.
-    fn invite_failed(&mut self, entity: Entity, number: u64, activity: u32, reason: u32) {
+    pub(super) fn invite_failed(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        activity: u32,
+        reason: u32,
+    ) {
         let Some(connection) = self
             .world
             .get::<Player>(entity)
@@ -456,6 +527,20 @@ mod tests {
         assert!(invite_states(&world, invitee).is_empty());
         invite(&mut world, inviter, invitee, DUEL);
         assert_eq!(failures(&mut world, INVITER), vec![end::SYSTEM_ERROR]);
+    }
+
+    /// Undying: an accepted trade that saw no offer does not block the next invite.
+    #[test]
+    fn a_new_invite_ends_an_idle_trade() {
+        let (mut world, inviter, invitee) = two_players(NEAR_X);
+        invite(&mut world, inviter, invitee, TRADE);
+        reply(&mut world, invitee, true);
+        assert!(world.trading(INVITER) && world.trading(INVITEE));
+        world.take_messages();
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(!world.trading(INVITER) && !world.trading(INVITEE));
+        assert!(failures(&mut world, INVITER).is_empty());
+        assert!(world.economy.invites.of(INVITEE).is_some());
     }
 
     #[test]

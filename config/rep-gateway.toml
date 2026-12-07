@@ -35,8 +35,17 @@ mtu = 1200
 # How much the gateway logs: "error", "warn", "info", "debug" or "trace", or a filter per
 # module, for example "info,rep_gateway=debug".
 log_filter = "info"
-# The name of this gateway on the message bus.
+# The name of this gateway on the message bus. Every gateway of a world needs its own name.
 gateway_id = "gw-1"
+# Undying (gateway per box): with one gateway per machine, the public IP address and port that
+# players reach udp_listen at. edge-http then hands this gateway out in the login tickets of the
+# players the world director puts on this machine, instead of rep_address in config/edge.toml.
+# Left out (one gateway): never handed out; rep_address points here.
+# public_address = "203.0.113.10:33435"
+# Undying (gateway per box): the layers (layer of config/sim.toml) whose area sims run on this
+# machine. The director puts a player who came through this gateway on them first, and a
+# character goes back to the gateway of its last layer. Left out: none in particular.
+# layers = [2]
 # The NATS message bus that links the servers. Keep it on an address that only your servers
 # can reach.
 nats_url = "nats://127.0.0.1:4222"
@@ -49,7 +58,7 @@ heartbeat_interval_ms = 1000
 # The number of worker threads on udp_listen. Use one for each CPU core you give the gateway.
 # More than one needs Linux (SO_REUSEPORT). The counts in [limits] are shared out over the
 # workers.
-workers = 1
+workers = 2
 # The receive and send buffer of each socket, in bytes. Linux caps it at net.core.rmem_max and
 # net.core.wmem_max. Raise those with sysctl if you raise this value.
 udp_buffer_bytes = 4194304
@@ -74,3 +83,13 @@ silence_timeout_ms = 10000
 datagrams_per_connection_per_second = 400
 # How often, in milliseconds, the gateway pings each client.
 ping_interval_ms = 1000
+# Undying (T383): the most open connections from one IP address (for IPv6, from one /64
+# network), over all workers. A load test that runs its bots from one address must raise it,
+# for example NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP=5000.
+connections_per_ip = 8
+# Undying (T383): the longest time, in milliseconds, from the end of the encryption handshake
+# to the client's entry ticket. A client that sends none in this time is dropped.
+ticket_timeout_ms = 5000
+# Undying (T383): the most connections that have not sent their entry ticket yet. Without this
+# key it is a quarter of max_connections, so such connections can never take every place.
+# max_connections_without_ticket = 500

@@ -77,6 +77,41 @@ pub async fn delete_old_analytics_events(
     Ok(result.rows_affected())
 }
 
+/// Undying (Esc menu layers): the id of the newest stored record; 0 when there is none.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails.
+pub async fn latest_analytics_event_id(pool: &PgPool) -> Result<i64, DbError> {
+    let id: Option<i64> = sqlx::query_scalar("SELECT max(event_id) FROM analytics_event")
+        .fetch_one(pool)
+        .await?;
+    Ok(id.unwrap_or_default())
+}
+
+/// Undying (Esc menu layers): the records of type `event_type` after record `after`, oldest
+/// first, at most `limit`: each one's id and the `attributes.character_id` text of its JSON.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails.
+pub async fn analytics_characters_after(
+    pool: &PgPool,
+    event_type: &str,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<(i64, Option<String>)>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT event_id, payload->'attributes'->>'character_id' FROM analytics_event \
+         WHERE event_type = $1 AND event_id > $2 ORDER BY event_id LIMIT $3",
+    )
+    .bind(event_type)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
 #[cfg(all(test, feature = "infra"))]
 mod tests {
     use super::*;
@@ -123,6 +158,41 @@ mod tests {
         })
         .await;
         assert_eq!((deleted, left), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn the_characters_of_new_records_of_a_type_are_read_in_order() {
+        let (latest, found) = with_test_schema(async |pool| {
+            GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
+            let record = |data: &str| AnalyticsRecord {
+                partition_key: "p".to_owned(),
+                data: data.as_bytes().to_vec(),
+            };
+            let ids = insert_analytics_events(
+                pool,
+                STREAM,
+                &[
+                    record(r#"{"type":"PlayerFeedback","attributes":{"character_id":"a"}}"#),
+                    record(r#"{"type":"closed_map","attributes":{"character_id":"b"}}"#),
+                    record(r#"{"type":"PlayerFeedback","attributes":{"character_id":"c"}}"#),
+                    record(r#"{"type":"PlayerFeedback","attributes":{}}"#),
+                ],
+            )
+            .await
+            .expect("insert");
+            let latest = latest_analytics_event_id(pool).await.expect("latest");
+            assert_eq!(latest, ids[3]);
+            let found = analytics_characters_after(pool, "PlayerFeedback", ids[0], 10)
+                .await
+                .expect("read");
+            (latest, found)
+        })
+        .await;
+        assert_eq!(
+            found,
+            [(latest - 1, Some("c".to_owned())), (latest, None)],
+            "after the first, only its type, oldest first"
+        );
     }
 
     #[tokio::test]

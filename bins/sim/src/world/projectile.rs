@@ -34,15 +34,18 @@
 //! 17:35:43 and 17:35:46 with the camera's look 0.03 to 0.14 m beside the boar), and the old
 //! rule met 2,245 of 2,876 of those retail hits, the new one 2,568.
 
+use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::player_attacks::Flight;
-use nw_sim_core::Position;
+use nw_sim_core::{CameraView, Position};
+use nw_sim_core::camera_check::MAX_BOOM_M;
 
-use super::SimWorld;
+use super::area_blockers::area_reaches;
 use super::attack::{Aim, Pace};
 use super::hit_shape::PLAYER_CAPSULE;
 use super::mob_timeline::yaw_toward;
-use super::turrets::{body_on_line, point_on};
+use super::turrets::{GROUND_STEP_M, body_on_line, point_on};
+use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::{Capsule, spawn_index};
 
@@ -183,6 +186,15 @@ pub(super) struct ProjectileFlight {
     headshot: bool,
     /// The slot key of its projectile entity ([`super::shot_entity`]), when it has one.
     entity: Option<u64>,
+    /// Undying: the shot, the shooter's place and the aim of a flight to a body ([`impact_on`]).
+    line: Option<(Shot, Position, AimLine)>,
+}
+
+impl ProjectileFlight {
+    /// Undying: the player that shot it, for a sim border that waits for its landing.
+    pub(super) const fn attacker(&self) -> &ConnectionRef {
+        &self.attacker
+    }
 }
 
 /// A flight of `flight_s` seconds in whole milliseconds.
@@ -283,6 +295,19 @@ fn point_along(shot: &Shot, muzzle: Position, aim: AimLine, along_m: f32) -> Pos
     }
 }
 
+/// Undying (T116): how far a chord of a falling path may sag under it, m (our choice: 1 cm).
+const PATH_SAG_M: f32 = 0.01;
+
+/// Undying (T116): the longest chord of the path of a shot of `flight` that sags at most
+/// [`PATH_SAG_M`] under it (a chord of length `c` of a fall under `g` at speed `v` sags
+/// `g c^2 / 8 v^2`; at its base speed, its slowest): 9.0 m for the bow's arrow, 22.6 m for the
+/// musket's ball; `None` for a flight of no gravity, whose path is straight.
+fn path_chord_m(flight: &Flight) -> Option<f32> {
+    const EIGHT: f32 = 8.0;
+    (flight.gravity_mps2 > 0.0)
+        .then(|| (EIGHT * PATH_SAG_M / flight.gravity_mps2).sqrt() * flight.base_speed_mps.max(1.0))
+}
+
 /// How long `shot` flies to `along_m` metres (in the ground plane): 0 for a hit scan; the end of
 /// its lifetime when its flight does not get that far.
 fn flight_time_to(shot: &Shot, along_m: f32) -> f32 {
@@ -291,11 +316,189 @@ fn flight_time_to(shot: &Shot, along_m: f32) -> f32 {
     })
 }
 
+/// Undying (T116): `line` from a shooter standing at `from` to `point`, raised by the fall of
+/// `shot` at the point ([`line_at`]: the fall counts by the time to its distance in the ground
+/// plane), so its path, its level stops and its impact meet the point under the crosshair.
+/// Before, the line led straight at the point and the shot fell under it: the bow's arrow
+/// (9.8 m/s^2) 0.19 m at 20 m, 1.13 m at 50 m, and on flat ground at 50 m it met the terrain
+/// 10 m short. Unchanged for a hit scan, a shot of no gravity, a point beyond the flight.
+fn lifted(shot: &Shot, from: Position, point: Position, line: AimLine) -> AimLine {
+    let Some(flight) = shot.flight.as_ref().filter(|flight| flight.gravity_mps2 > 0.0) else {
+        return line;
+    };
+    let muzzle = muzzle_of(from);
+    let along_m = muzzle.horizontal_distance(point);
+    if along_m <= f32::EPSILON {
+        return line;
+    }
+    let Some(time_s) = flight.time_to(along_m) else {
+        return line;
+    };
+    let rise_m = point.z - muzzle.z + flight.drop_at(time_s);
+    AimLine {
+        pitch: -(rise_m / along_m).atan(),
+        ..line
+    }
+}
+
+/// Undying (T116): how far along the camera ray a falling shot is raised for when the server
+/// knows nothing under the crosshair, m (our choice: 20 m keeps the arrow within 5 cm of the ray
+/// from 3 to 10 m, 0.26 degree under it at 30 m and 0.95 degree under at 60 m; 25 m passed 7 cm
+/// over it at 10 m). `!aim lift` changes it live.
+pub(super) const DEFAULT_LIFT_M: f32 = 20.0;
+
+/// Undying (T116): the live offsets of player shots along the camera ray (`!aim`,
+/// [`super::gm_chat`]): the origin moved right, up and ahead of the point of the ray abreast of
+/// the muzzle, the direction turned right and up, and the distance a shot is raised for when
+/// nothing known is under the crosshair. For the owner to dial in on screen; the values are
+/// logged on every change, to be baked into constants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AimTuning {
+    pub(super) side_m: f32,
+    pub(super) up_m: f32,
+    pub(super) fwd_m: f32,
+    pub(super) lift_m: f32,
+    pub(super) yaw_deg: f32,
+    pub(super) pitch_deg: f32,
+}
+
+impl Default for AimTuning {
+    fn default() -> Self {
+        Self {
+            side_m: 0.0,
+            up_m: 0.0,
+            fwd_m: 0.0,
+            lift_m: DEFAULT_LIFT_M,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+        }
+    }
+}
+
+/// Undying (T116): a shot of `shot` along the ray of a camera at `camera` looking along `look`,
+/// for a shooter whose muzzle is at `muzzle`: it leaves the point of the ray abreast of the
+/// muzzle (the foot of the perpendicular from the muzzle; never behind the camera) and flies
+/// along the look, raised by its fall at `known` (the point under the crosshair the server knows)
+/// or at the tuning's default distance ([`lifted`]); `tuning` moves the origin and turns the
+/// direction. Gives the place to hand the shot functions (its [`muzzle_of`] is the origin), the
+/// line and the distance raised for. A shot of no gravity flies exactly along the ray. The
+/// projectile entity has one start (child 0) and one velocity (child 2): the arrow shows leaving
+/// the ray, about 0.5 m right of the bow hand.
+pub(super) fn camera_ray_shot(
+    shot: &Shot,
+    muzzle: Position,
+    (camera, look): (Position, AimLine),
+    known: Option<Position>,
+    tuning: AimTuning,
+) -> (Position, AimLine, f32) {
+    let ahead = point_on(camera, look, 1.0);
+    let depth_m = ((muzzle.x - camera.x) * (ahead.x - camera.x)
+        + (muzzle.y - camera.y) * (ahead.y - camera.y)
+        + (muzzle.z - camera.z) * (ahead.z - camera.z))
+        .max(0.0);
+    let abreast = point_on(camera, look, depth_m);
+    let (east, north) = (-look.yaw.sin(), look.yaw.cos());
+    let origin = Position {
+        x: abreast.x + tuning.side_m * north + tuning.fwd_m * east,
+        y: abreast.y - tuning.side_m * east + tuning.fwd_m * north,
+        z: abreast.z + tuning.up_m,
+    };
+    let place = Position {
+        z: origin.z - PLAYER_CAPSULE.height_m * HALF,
+        ..origin
+    };
+    // Yaw grows to the west (left); a positive pitch looks down.
+    let flight = AimLine {
+        yaw: look.yaw - tuning.yaw_deg.to_radians(),
+        pitch: look.pitch - tuning.pitch_deg.to_radians(),
+    };
+    let lift_m = known.map_or(tuning.lift_m, |point| {
+        let (dx, dy, dz) = (point.x - origin.x, point.y - origin.y, point.z - origin.z);
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    });
+    let line = lifted(shot, place, point_on(origin, flight, lift_m), flight);
+    (place, line, lift_m)
+}
+
 /// The place a shot leaves from a shooter standing at `from`: the middle of its body.
 pub(super) fn muzzle_of(from: Position) -> Position {
     Position {
         z: from.z + PLAYER_CAPSULE.height_m * HALF,
         ..from
+    }
+}
+
+/// Undying: how high over its feet a player's shot leaves, m: the player skeleton's
+/// `aim_direction` joint, the `m_aimJoint` of 295 of the 323 attacks of
+/// `rangedattackdatabase.radb`, stands 1.433 m up in the bind pose of `player_male.chr` and
+/// `player_female.chr` (build 25810808; `Head` 1.613 m, `Neck` 1.494 m). Before, a shot left
+/// the middle of the body, 1.0 m up. Unknown: how far the aim pose moves the joint.
+pub(super) const AIM_JOINT_RISE_M: f32 = 1.433;
+/// Undying: how far ahead of the body's axis the `aim_direction` joint stands, m (the same bind
+/// pose: 0.253 m forward, on the axis).
+pub(super) const AIM_JOINT_AHEAD_M: f32 = 0.253;
+/// Undying: how far the client's body that the camera shows may stand from the server's and still
+/// be where a shot leaves, m (our choice: the keys-only body of a held aim erred 1.4 m at the
+/// 90th percentile in the 2026-11-18 replay; a camera farther off is not on the body's boom).
+pub(super) const CAMERA_BODY_TRUST_M: f32 = 3.0;
+/// Undying: halvings of the step a shot's path enters the terrain in (0.5 m over 2^8 is 2 mm).
+const TERRAIN_HALVINGS: u32 = 8;
+
+/// Undying: the place to hand the shot functions for a player whose body stands at `body` and
+/// fires along `yaw`: [`muzzle_of`] takes it to the `aim_direction` joint
+/// ([`AIM_JOINT_RISE_M`], [`AIM_JOINT_AHEAD_M`]), so the line, its level stops, its head test and
+/// its projectile entity all leave from the joint.
+pub(super) fn shot_place(body: Position, yaw: Option<f32>) -> Position {
+    let (east, north) = yaw.map_or((0.0, 0.0), |yaw| (-yaw.sin(), yaw.cos()));
+    Position {
+        x: body.x + east * AIM_JOINT_AHEAD_M,
+        y: body.y + north * AIM_JOINT_AHEAD_M,
+        z: body.z + AIM_JOINT_RISE_M - PLAYER_CAPSULE.height_m * HALF,
+    }
+}
+
+/// Undying: where the client's body stands under its camera `view`, from the server's body at
+/// `server_at` moving at `velocity`: the camera sits on a boom behind the body's shoulder
+/// ([`CameraView::body`]), so the body is on the camera's line; the server's body is taken onto
+/// that line (its distance along the view gives the boom). The client's own place differs from
+/// the server's across the view, where a shot's start shows, and while a bow or a gun aims the
+/// server moves the body by its keys alone (`world.rs` `aim_camera_hold`: 1.38 m off at the
+/// median in the 2026-11-18 replay of moving aims). The server's body when there is no camera,
+/// no line in the ground plane, or the line's body stands more than [`CAMERA_BODY_TRUST_M`] off.
+pub(super) fn body_under_camera(
+    server_at: Position,
+    view: Option<CameraView>,
+    velocity: [f32; 2],
+) -> Position {
+    let Some(view) = view else {
+        return server_at;
+    };
+    let base = view.body(0.0, velocity);
+    let step = view.body(1.0, velocity);
+    let ray = [step.x - base.x, step.y - base.y];
+    let level = ray[0] * ray[0] + ray[1] * ray[1];
+    if level <= f32::EPSILON {
+        return server_at;
+    }
+    let boom_m = (((server_at.x - base.x) * ray[0] + (server_at.y - base.y) * ray[1]) / level)
+        .clamp(0.0, MAX_BOOM_M);
+    let body = view.body(boom_m, velocity);
+    let off_m = body.horizontal_distance(server_at).max((body.z - server_at.z).abs());
+    if off_m > CAMERA_BODY_TRUST_M {
+        return server_at;
+    }
+    body
+}
+
+/// Undying: where a shot from a shooter at `from` along `aim` meets a body standing at `at`: at
+/// the height its line passes the body, within the body. Before, every hit showed in the middle
+/// of the body, wherever the shot flew.
+pub(super) fn impact_on(shot: &Shot, (from, aim): (Position, AimLine), at: Position) -> Position {
+    let muzzle = muzzle_of(from);
+    let passes = point_along(shot, muzzle, aim, muzzle.horizontal_distance(at));
+    Position {
+        z: passes.z.clamp(at.z, at.z + PLAYER_CAPSULE.height_m),
+        ..at
     }
 }
 
@@ -368,7 +571,7 @@ impl SimWorld {
                     attacker,
                     (shot, ShotHit { headshot, ..hit }),
                     (target, entity),
-                    flight_s,
+                    (flight_s, (position, aim)),
                     now_ms,
                 );
                 Vec::new()
@@ -392,6 +595,38 @@ impl SimWorld {
         })
     }
 
+    /// Undying (T116): the first solid of the level on the path of `shot` from `muzzle` along
+    /// `aim`, up to `way_m` in the ground plane ([`point_along`]): chord by chord of
+    /// [`path_chord_m`] for a falling shot, one straight line for a shot of no gravity. Before,
+    /// one chord from the muzzle to the path's end, which sags under the path: an arrow aimed at
+    /// a wall 12.8 m out stopped 0.43 m under the crosshair (live 2026-12-03 17:02:58; the
+    /// owner's `!aim up 0.5` lifted it back at that distance only).
+    fn path_stop(
+        &self,
+        shot: &Shot,
+        (muzzle, aim): (Position, AimLine),
+        way_m: f32,
+    ) -> Option<LevelStop> {
+        let Some(chord_m) = shot.flight.as_ref().and_then(path_chord_m) else {
+            return self.level_stop(muzzle, point_along(shot, muzzle, aim, way_m));
+        };
+        let mut from = muzzle;
+        let mut along_m = 0.0;
+        while along_m < way_m {
+            along_m = (along_m + chord_m).min(way_m);
+            let to = point_along(shot, muzzle, aim, along_m);
+            if let Some((at, entity)) = self.ground.first_solid(from, to) {
+                return Some(LevelStop {
+                    at,
+                    along_m: muzzle.horizontal_distance(at),
+                    entity,
+                });
+            }
+            from = to;
+        }
+        None
+    }
+
     /// Where `shot` from a shooter standing at `position` along `aim` ends: on the body `met`
     /// ([`first_on_line`] of `places`) unless a solid of the level stands on the way to it,
     /// else on the first solid within its reach (module doc **Level stops**).
@@ -409,19 +644,96 @@ impl SimWorld {
             places
                 .iter()
                 .find(|(number, _, _)| *number == target)
-                .map(|(_, at, _)| (target, flight_s, muzzle.horizontal_distance(*at)))
+                .map(|(_, at, capsule)| {
+                    (target, flight_s, muzzle.horizontal_distance(*at), capsule.radius_m)
+                })
         });
-        let way_m = body.map_or(shot.end().0, |(_, _, along_m)| along_m);
-        if let Some(stop) = self.level_stop(muzzle, point_along(shot, muzzle, aim, way_m)) {
+        let way_m = body.map_or(shot.end().0, |(_, _, along_m, _)| along_m);
+        let solid = self.path_stop(shot, (muzzle, aim), way_m);
+        // Undying: so does the terrain, up to the edge of the body it met (T123). The terrain
+        // has no solid ([`nw_sim_core::Ground::first_solid`] of the height map is none), so a
+        // shot into the ground met nothing: no impact showed, and the arrow flew on under it.
+        let terrain_way_m = body.map_or(way_m, |(_, _, along_m, radius_m)| {
+            (along_m - radius_m).max(0.0)
+        });
+        let terrain = self
+            .terrain_entry(terrain_way_m, |along_m| {
+                point_along(shot, muzzle, aim, along_m)
+            })
+            .map(|along_m| LevelStop {
+                at: point_along(shot, muzzle, aim, along_m),
+                along_m,
+                entity: None,
+            });
+        let first = match (solid, terrain) {
+            (Some(solid), Some(terrain)) => Some(if solid.along_m <= terrain.along_m {
+                solid
+            } else {
+                terrain
+            }),
+            (one, other) => one.or(other),
+        };
+        if let Some(stop) = first {
             return ShotEnd::Level {
                 stop,
                 flight_s: flight_time_to(shot, stop.along_m),
             };
         }
-        body.map_or(ShotEnd::Free, |(target, flight_s, _)| ShotEnd::Body {
+        body.map_or(ShotEnd::Free, |(target, flight_s, _, _)| ShotEnd::Body {
             target,
             flight_s,
         })
+    }
+
+    /// Undying: how far along a path from 0 to `way_m` (`at` gives its point at a distance) it
+    /// first goes under the terrain, to [`TERRAIN_HALVINGS`] halvings of the step it enters in;
+    /// `None` when it stays over the terrain, or starts under it (Inferred: a cave or a floor of a
+    /// building under the height map, where the height map is no ground).
+    fn terrain_entry(&self, way_m: f32, at: impl Fn(f32) -> Position) -> Option<f32> {
+        let under = |along_m: f32| {
+            let point = at(along_m);
+            self.ground
+                .height_at(point.x, point.y)
+                .is_some_and(|height| point.z <= height)
+        };
+        if way_m <= 0.0 || under(0.0) {
+            return None;
+        }
+        // A way of at most a shot's range, a few hundred steps.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a few hundred steps"
+        )]
+        let entry = (1..=(way_m / GROUND_STEP_M).ceil() as u32)
+            .map(|step| (step as f32 * GROUND_STEP_M).min(way_m))
+            .find(|along_m| under(*along_m))?;
+        let (mut above_m, mut below_m) = ((entry - GROUND_STEP_M).max(0.0), entry);
+        for _ in 0..TERRAIN_HALVINGS {
+            let middle_m = (above_m + below_m) * HALF;
+            if under(middle_m) {
+                below_m = middle_m;
+            } else {
+                above_m = middle_m;
+            }
+        }
+        Some(below_m)
+    }
+
+    /// Undying: where player `entity`, whose server body stands at `body`, fires a shot along
+    /// `yaw` from, as the shot functions take it ([`shot_place`]): the `aim_direction` joint of
+    /// the body its client's camera shows ([`body_under_camera`]). Before, a shot left the
+    /// middle of the server's body (T116: shots started slightly off).
+    pub(super) fn shot_from(&self, entity: Entity, body: Position, yaw: Option<f32>) -> Position {
+        let client = self.world.get::<Player>(entity).map_or(body, |player| {
+            let view = player
+                .camera
+                .zip(player.view)
+                .map(|(camera, look)| CameraView::new(camera, look.yaw, look.pitch));
+            body_under_camera(body, view, player.tracked.velocity())
+        });
+        shot_place(client, yaw)
     }
 
     /// Spawns the projectile entity of `shot` with the hit `hit`, which the player of
@@ -441,13 +753,15 @@ impl SimWorld {
     }
 
     /// Sends `shot` of `attacker` with the hit `hit` to `target`, which it gets to after
-    /// `flight_s` from `now_ms`; `entity` is the slot key of its projectile entity.
+    /// `flight_s` from `now_ms` along `line` (the shooter's place and the aim, Undying: its
+    /// impact shows where the line passes the target, [`impact_on`]); `entity` is the slot key
+    /// of its projectile entity.
     pub(super) fn launch(
         &mut self,
         attacker: &ConnectionRef,
         (shot, hit): (Shot, ShotHit<'_>),
         (target, entity): (u64, Option<u64>),
-        flight_s: f32,
+        (flight_s, line): (f32, (Position, AimLine)),
         now_ms: u64,
     ) {
         self.push_flight(
@@ -457,6 +771,9 @@ impl SimWorld {
             flight_s,
             now_ms,
         );
+        if let Some(flight) = self.projectile_flights.last_mut() {
+            flight.line = Some((shot, line.0, line.1));
+        }
     }
 
     /// Sends `shot` of `attacker` with the hit `hit` to the solid of the level at `stop`, which
@@ -501,6 +818,7 @@ impl SimWorld {
                 .effects
                 .map(|(effects, source)| (effects.to_vec(), source)),
             headshot: hit.headshot,
+            line: None,
         });
     }
 
@@ -509,14 +827,56 @@ impl SimWorld {
     /// point of the input; else to the point under the crosshair of the input's camera
     /// ([`SimWorld::crosshair_point`], module doc **Crosshair**); else along the camera's
     /// angles. `None` without a yaw or a pitch.
+    ///
+    /// Undying (T116): gives the place to hand the shot functions with the line. An unlocked aim
+    /// with a camera and no input aim point flies along the camera's ray
+    /// ([`camera_ray_shot`]): the client flies the arrow itself from our spawn point and velocity
+    /// and meets its own geometry, which the server lacks (live 2026-12-03 13:15:24, build 0019:
+    /// led to a body 7.9 m out, the arrow stuck in a crate 4-5 m out 15-20 cm left of and 10 cm
+    /// under the crosshair; the old line passed 24 cm left and 12 cm under the ray there).
     pub(super) fn shot_aim(
         &self,
         shot: &Shot,
         (from, aim): (Position, Aim),
         bodies: &[(u64, Position, Capsule)],
-    ) -> Option<AimLine> {
+    ) -> Option<(Position, AimLine)> {
         let yaw = Self::aim_yaw(aim.lock_target, aim.facing, from, bodies);
         let unlocked = aim.lock_target.is_none();
+        // Undying (T116): along the camera ray, raised for what the server knows under the
+        // crosshair, else for the tuning's default distance.
+        if unlocked
+            && aim.point.is_none()
+            && let (Some(camera), Some(view_yaw), Some(view_pitch)) =
+                (aim.camera, aim.facing, aim.pitch)
+        {
+            let look = AimLine {
+                yaw: view_yaw,
+                pitch: view_pitch,
+            };
+            let (point, known) = self.crosshair_hit(shot, from, (camera, look), bodies);
+            let (place, line, lift_m) = camera_ray_shot(
+                shot,
+                muzzle_of(from),
+                (camera, look),
+                known.then_some(point),
+                self.aim_tuning,
+            );
+            tracing::debug!(
+                muzzle = ?muzzle_of(place),
+                body_muzzle = ?muzzle_of(from),
+                camera = ?aim.camera,
+                view_yaw = ?aim.facing,
+                view_pitch = ?aim.pitch,
+                lock = ?aim.lock_target,
+                input_point = ?aim.point,
+                point = ?Some(point),
+                known,
+                lift_m,
+                line = ?Some(line),
+                "shot aim"
+            );
+            return Some((place, line));
+        }
         let point = aim.point.filter(|_| unlocked).or_else(|| {
             let camera = aim.camera.filter(|_| unlocked)?;
             let look = AimLine {
@@ -525,7 +885,24 @@ impl SimWorld {
             };
             Some(self.crosshair_point(shot, from, (camera, look), bodies))
         });
-        AimLine::of(from, point, yaw, aim.pitch)
+        // Undying (T116): a falling shot is raised so that its fall brings it onto the point.
+        let line = AimLine::of(from, point, yaw, aim.pitch)
+            .map(|line| point.map_or(line, |point| lifted(shot, from, point, line)));
+        // Undying (T116): one line per shot with what the client sent (camera, view angles, aim
+        // point, lock) and what the server made of it (muzzle, crosshair point, line), so a live
+        // session's shots replay against the crosshair (`reports/bow/bowshots.py`).
+        tracing::debug!(
+            muzzle = ?muzzle_of(from),
+            camera = ?aim.camera,
+            view_yaw = ?aim.facing,
+            view_pitch = ?aim.pitch,
+            lock = ?aim.lock_target,
+            input_point = ?aim.point,
+            point = ?point,
+            ?line,
+            "shot aim"
+        );
+        line.map(|line| (from, line))
     }
 
     /// The point under the crosshair of a camera at `camera` that looks along `look`, for `shot`
@@ -542,6 +919,18 @@ impl SimWorld {
         (camera, look): (Position, AimLine),
         bodies: &[(u64, Position, Capsule)],
     ) -> Position {
+        self.crosshair_hit(shot, from, (camera, look), bodies).0
+    }
+
+    /// Undying (T116): [`SimWorld::crosshair_point`], and whether the server knows what is there
+    /// (a body, a solid, the terrain; not the end of the range).
+    pub(super) fn crosshair_hit(
+        &self,
+        shot: &Shot,
+        from: Position,
+        (camera, look): (Position, AimLine),
+        bodies: &[(u64, Position, Capsule)],
+    ) -> (Position, bool) {
         let ahead = point_on(camera, look, 1.0);
         let muzzle = muzzle_of(from);
         let depth_m = ((muzzle.x - camera.x) * (ahead.x - camera.x)
@@ -549,12 +938,29 @@ impl SimWorld {
             + (muzzle.z - camera.z) * (ahead.z - camera.z))
             .max(0.0);
         let start = point_on(camera, look, depth_m);
-        let reach_m = body_on_line(start, look, (shot.range_m, CROSSHAIR_RAY_RADIUS_M), bodies)
-            .map_or(shot.range_m, |(_, along_m)| along_m);
+        let body = body_on_line(start, look, (shot.range_m, CROSSHAIR_RAY_RADIUS_M), bodies);
+        let reach_m = body.map_or(shot.range_m, |(_, along_m)| along_m);
         let end = point_on(start, look, reach_m);
-        self.ground
-            .first_solid(start, end)
-            .map_or(end, |(at, _)| at)
+        let solid = self.ground.first_solid(start, end).map(|(at, _)| at);
+        // Undying: the terrain under the crosshair holds it too (a look at the ground met no
+        // solid, and the shot flew to the end of its range under the ground).
+        let terrain = self
+            .terrain_entry(reach_m, |along_m| point_on(start, look, along_m))
+            .map(|along_m| point_on(start, look, along_m));
+        let from_start = |at: &Position| {
+            let (dx, dy, dz) = (at.x - start.x, at.y - start.y, at.z - start.z);
+            dx * dx + dy * dy + dz * dz
+        };
+        match (solid, terrain) {
+            (Some(solid), Some(terrain)) => {
+                if from_start(&solid) <= from_start(&terrain) {
+                    (solid, true)
+                } else {
+                    (terrain, true)
+                }
+            }
+            (one, other) => one.or(other).map_or((end, body.is_some()), |at| (at, true)),
+        }
     }
 
     /// The yaw of an attack from `from` with the aim of a lock on `lock_target` (toward it when it
@@ -592,12 +998,16 @@ impl SimWorld {
             let (first, centre) = match flight.end {
                 FlightEnd::Body(target) => {
                     let at = self.target_at(target);
-                    // The projectile entity shows the hit where its target is now.
+                    // The projectile entity shows the hit where its target is now, at the
+                    // height its line passes it (Undying).
                     if let Some((entity, at)) = flight.entity.zip(at) {
-                        let impact = Position {
-                            z: at.z + PLAYER_CAPSULE.height_m * HALF,
-                            ..at
-                        };
+                        let impact = flight.line.map_or(
+                            Position {
+                                z: at.z + PLAYER_CAPSULE.height_m * HALF,
+                                ..at
+                            },
+                            |(shot, from, aim)| impact_on(&shot, (from, aim), at),
+                        );
                         self.shot_entity_hit(entity, target, impact, now_ms);
                     }
                     (Some(target), at)
@@ -624,8 +1034,11 @@ impl SimWorld {
                     paced,
                     headshot: paced && flight.headshot,
                 };
+                // Undying (skillc): a splash pushes from its centre, the shot from the shooter.
+                self.forced.origin = if paced { None } else { centre };
                 let result =
                     self.hit_paced(&flight.attacker, target, damage_id, None, pace, now_ms);
+                self.forced.origin = None;
                 if let (Ok(AttackOutcome::Hit { target, .. }), Some((effects, source))) =
                     (&result, &flight.effects)
                 {
@@ -653,13 +1066,15 @@ impl SimWorld {
             .get(&flight.attacker)
             .copied()
             .map_or_else(Vec::new, |attacker| self.foe_places(attacker));
+        // Undying (T476): not through a closed barrier or gate, nor far over or under it.
+        let walls = self.closed_walls();
         let mobs = self
             .mob_states()
             .filter(|(_, _, state)| state.health > 0)
             .map(|(mob, at, _)| (mob, at));
         mobs.chain(foes.into_iter().map(|(foe, at, _)| (foe, at)))
             .filter(|(other, at)| {
-                Some(*other) != flown_to && at.horizontal_distance(centre) <= flight.splash_m
+                Some(*other) != flown_to && area_reaches(&walls, centre, flight.splash_m, *at)
             })
             .map(|(other, _)| other)
             .collect()
@@ -1073,7 +1488,7 @@ mod tests {
             None,
             "the camera's angles from the body pass under the boar"
         );
-        let aim = world
+        let (body, aim) = world
             .shot_aim(&ARROW, (body, live_aim(yaw, pitch, camera)), &boar)
             .expect("aim");
         let met = first_on_line(&ARROW, body, aim, &boar);
@@ -1093,7 +1508,7 @@ mod tests {
             y: 3_094.860_8,
             z: 46.599_518,
         };
-        let aim = world
+        let (body, aim) = world
             .shot_aim(
                 &ARROW,
                 (body, live_aim(-0.549_958_2, -0.006_171_383, camera)),
@@ -1160,7 +1575,9 @@ mod tests {
             ..live_aim(0.0, 0.1, camera)
         };
         assert_eq!(
-            world.shot_aim(&ARROW, (FROM, angles), &bodies),
+            world
+                .shot_aim(&ARROW, (FROM, angles), &bodies)
+                .map(|(_, line)| line),
             Some(AimLine {
                 yaw: 0.0,
                 pitch: 0.1
@@ -1171,7 +1588,9 @@ mod tests {
             ..live_aim(1.0, 0.1, camera)
         };
         assert_eq!(
-            world.shot_aim(&ARROW, (FROM, locked), &bodies),
+            world
+                .shot_aim(&ARROW, (FROM, locked), &bodies)
+                .map(|(_, line)| line),
             Some(AimLine {
                 yaw: 0.0,
                 pitch: 0.1
@@ -1182,7 +1601,7 @@ mod tests {
             point: Some(at(3.0, 6.0)),
             ..live_aim(0.0, 0.1, camera)
         };
-        let line = world
+        let (_, line) = world
             .shot_aim(&ARROW, (FROM, pointed), &bodies)
             .expect("aim");
         assert!(
@@ -1192,6 +1611,144 @@ mod tests {
         assert_eq!(
             world.shot_aim(&ARROW, (FROM, Aim::default()), &bodies),
             None
+        );
+    }
+
+    /// Undying (T116): a shot leaves the `aim_direction` joint, 1.433 m up and 0.253 m ahead of
+    /// the body along the shot's yaw, not the middle of the body.
+    #[test]
+    fn a_player_shot_leaves_its_aim_joint() {
+        let east = -std::f32::consts::FRAC_PI_2;
+        let muzzle = muzzle_of(shot_place(FROM, Some(east)));
+        assert!((muzzle.z - (FROM.z + AIM_JOINT_RISE_M)).abs() < 1e-4, "{muzzle:?}");
+        assert!((muzzle.x - (FROM.x + AIM_JOINT_AHEAD_M)).abs() < 1e-4, "{muzzle:?}");
+        assert!((muzzle.y - FROM.y).abs() < 1e-4, "{muzzle:?}");
+        let level = muzzle_of(shot_place(FROM, None));
+        assert!((level.x - FROM.x).abs() < 1e-4 && (level.y - FROM.y).abs() < 1e-4);
+    }
+
+    /// Undying (T116): the client's body is on its camera's line; the server's body is taken
+    /// onto it. A server body 1.2 m beside the client's (a held aim moves it by the keys alone)
+    /// gives the client's place across the view, and keeps its own distance along it.
+    #[test]
+    fn a_shot_leaves_the_body_its_camera_shows() {
+        const YAW: f32 = 0.4;
+        const PITCH: f32 = 0.1;
+        const AIM_BOOM_M: f32 = 1.0;
+        let client = at(3.0, 2.0);
+        let view = CameraView::of_body(client, YAW, PITCH, AIM_BOOM_M, [0.0, 0.0]);
+        let (east, north) = (-YAW.sin(), YAW.cos());
+        // 1.2 m to the right of the view and 0.3 m ahead along it, 0.4 m low.
+        let server = Position {
+            x: client.x + north * 1.2 + east * 0.3,
+            y: client.y - east * 1.2 + north * 0.3,
+            z: client.z - 0.4,
+        };
+        let body = body_under_camera(server, Some(view), [0.0, 0.0]);
+        let (dx, dy) = (body.x - client.x, body.y - client.y);
+        let across = dx * north - dy * east;
+        let along = dx * east + dy * north;
+        assert!(across.abs() < 1e-3, "across the view: {body:?}");
+        assert!((along - 0.3).abs() < 1e-3, "the server's own distance along it: {body:?}");
+        assert!(
+            (body.z - (client.z - 0.3 * PITCH.tan())).abs() < 0.01,
+            "the camera's height: {body:?}"
+        );
+        assert_eq!(body_under_camera(server, None, [0.0, 0.0]), server, "no camera");
+        let far = Position {
+            x: client.x + north * 5.0,
+            y: client.y - east * 5.0,
+            ..client
+        };
+        assert_eq!(
+            body_under_camera(far, Some(view), [0.0, 0.0]),
+            far,
+            "a camera that is not on the body's boom"
+        );
+    }
+
+    /// Undying (T123): a shot into the ground ends on the terrain, with no level entity, so its
+    /// projectile shows the impact; before, the height map had no solid and the shot met nothing.
+    #[test]
+    fn a_shot_into_the_ground_ends_on_the_terrain() {
+        let world = wall_world();
+        let muzzle = muzzle_of(FROM);
+        // South, down to the flat ground 15 m away.
+        let down = AimLine {
+            yaw: std::f32::consts::PI,
+            pitch: (muzzle.z / 15.0).atan(),
+        };
+        let ShotEnd::Level { stop, flight_s } = world.shot_stop(&BOLT, (FROM, down), None, &[])
+        else {
+            panic!("the ground stops the bolt");
+        };
+        assert_eq!(stop.entity, None, "a hit of the world");
+        assert!((stop.along_m - 15.0).abs() < 0.01, "{stop:?}");
+        assert!(stop.at.z.abs() < 0.01, "{stop:?}");
+        assert!(flight_s > 0.0);
+        let level = AimLine {
+            yaw: std::f32::consts::PI,
+            pitch: 0.0,
+        };
+        assert_eq!(
+            world.shot_stop(&BOLT, (FROM, level), None, &[]),
+            ShotEnd::Free,
+            "a level shot stays over the ground"
+        );
+        let under = Position { z: -5.0, ..FROM };
+        assert_eq!(
+            world.shot_stop(&BOLT, (under, down), None, &[]),
+            ShotEnd::Free,
+            "a shooter under the height map is not stopped by it"
+        );
+        // A body the line meets before the ground still takes it.
+        let body = [(1, Position { z: 6.0, ..at(0.0, -10.0) }, BODY)];
+        let met = first_on_line(&BOLT, FROM, down, &body);
+        assert!(met.is_some());
+        assert!(matches!(
+            world.shot_stop(&BOLT, (FROM, down), met, &body),
+            ShotEnd::Body { target: 1, .. }
+        ));
+    }
+
+    /// Undying: a look at the ground holds the crosshair on the ground, not at the end of the
+    /// shot's range under it.
+    #[test]
+    fn the_crosshair_on_the_ground_is_where_the_look_meets_it() {
+        let world = wall_world();
+        let camera = Position {
+            z: FROM.z + 1.7,
+            ..at(0.0, 4.0)
+        };
+        let look = AimLine {
+            yaw: std::f32::consts::PI,
+            pitch: (camera.z / 20.0).atan(),
+        };
+        let point = world.crosshair_point(&BOLT, FROM, (camera, look), &[]);
+        assert!(point.z.abs() < 0.01, "on the ground: {point:?}");
+        assert!((point.y - (camera.y - 20.0)).abs() < 0.05, "{point:?}");
+    }
+
+    /// Undying: a hit shows where the shot's line passes the body, not in its middle.
+    #[test]
+    fn a_hit_shows_where_the_line_passes_the_body() {
+        let target = at(0.0, 10.0);
+        let rise = AimLine {
+            yaw: 0.0,
+            pitch: -(0.8_f32 / 10.0).atan(),
+        };
+        let impact = impact_on(&BOLT, (FROM, rise), target);
+        let muzzle = muzzle_of(FROM);
+        assert!((impact.z - (muzzle.z + 0.8)).abs() < 0.01, "{impact:?}");
+        assert_eq!((impact.x, impact.y), (target.x, target.y));
+        let over = AimLine {
+            yaw: 0.0,
+            pitch: -(5.0_f32 / 10.0).atan(),
+        };
+        let impact = impact_on(&BOLT, (FROM, over), target);
+        assert!(
+            (impact.z - (target.z + PLAYER_CAPSULE.height_m)).abs() < 1e-3,
+            "within the body: {impact:?}"
         );
     }
 
@@ -1207,5 +1764,571 @@ mod tests {
             first_on_line(&spread, FROM, NORTH, &[(1, at(0.0, 15.0), BODY)]),
             None
         );
+    }
+
+    /// Undying (T116): the camera of a bow's aim over the shoulder of a body at `body` looking
+    /// at `target` (retail aim boom 1.0 m, [`nw_sim_core::camera_check::SHOULDER_RIGHT_M`] to
+    /// the right, [`nw_sim_core::camera_check::CAMERA_RISE_M`] over the feet), with its look.
+    fn aim_camera(body: Position, target: Position) -> (Position, AimLine) {
+        use nw_sim_core::camera_check::{CAMERA_RISE_M, SHOULDER_RIGHT_M};
+        const AIM_BOOM_M: f32 = 1.0;
+        let yaw = yaw_toward(body, target);
+        let (east, north) = (-yaw.sin(), yaw.cos());
+        let pivot = Position {
+            x: body.x + SHOULDER_RIGHT_M * north,
+            y: body.y - SHOULDER_RIGHT_M * east,
+            z: body.z + CAMERA_RISE_M,
+        };
+        let look_at = |from: Position| {
+            let along = from.horizontal_distance(target);
+            AimLine {
+                yaw: yaw_toward(from, target),
+                pitch: -((target.z - from.z) / along).atan(),
+            }
+        };
+        let look = look_at(pivot);
+        let back = point_on(pivot, look, -AIM_BOOM_M);
+        (back, look_at(back))
+    }
+
+    /// Undying (T116): the angle at `eye` between the points `a` and `b`, degrees.
+    fn angle_deg(eye: Position, a: Position, b: Position) -> f32 {
+        let u = [a.x - eye.x, a.y - eye.y, a.z - eye.z];
+        let v = [b.x - eye.x, b.y - eye.y, b.z - eye.z];
+        let dot: f32 = u.iter().zip(&v).map(|(p, q)| p * q).sum();
+        let len = |w: [f32; 3]| w.iter().map(|c| c * c).sum::<f32>().sqrt();
+        (dot / (len(u) * len(v))).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+
+    /// Undying (T116): the radius of the bow's crosshair circle we hold a shot to, degrees (our
+    /// choice, no retail value read: half a degree is 9 px of a 1080 px screen with a 60 degree
+    /// view, smaller than the bow reticle's ring; the pass mark is a landing inside it).
+    const CROSSHAIR_CIRCLE_DEG: f32 = 0.5;
+
+    /// Undying (T116): a shooter strafing east at 5 m/s fires an aimed arrow (fire 33 ms after
+    /// the input; the hip shot's 400 ms too) at a boar 10, 30 and 60 m north: the path the
+    /// server flies, with its fall, and the impact it sends pass within the crosshair circle.
+    /// Before, the arrow led straight at the point and fell under it: 1.5 degrees at 60 m.
+    #[test]
+    fn a_strafing_archers_arrow_lands_in_the_crosshair() {
+        const STRAFE_MPS: f32 = 5.0;
+        let world = wall_world();
+        for distance_m in [10.0_f32, 30.0, 60.0] {
+            for fire_s in [0.033_f32, 0.4] {
+                let body = at(-40.0, -400.0);
+                let boar = (1, at(-40.0, -400.0 + distance_m), BODY);
+                let middle = Position {
+                    z: boar.1.z + BODY.height_m * HALF,
+                    ..boar.1
+                };
+                let (camera, look) = aim_camera(body, middle);
+                // The body moved on before the shot left; the look stays the input's.
+                let fired_from = Position {
+                    x: body.x + STRAFE_MPS * fire_s,
+                    ..body
+                };
+                let from = shot_place(fired_from, Some(look.yaw));
+                let (from, aim) = world
+                    .shot_aim(&ARROW, (from, live_aim(look.yaw, look.pitch, camera)), &[boar])
+                    .expect("aim");
+                let muzzle = muzzle_of(from);
+                let passes = point_along(&ARROW, muzzle, aim, muzzle.horizontal_distance(middle));
+                let off = angle_deg(camera, middle, passes);
+                assert!(
+                    off <= CROSSHAIR_CIRCLE_DEG,
+                    "{distance_m} m, fired {fire_s} s on: {off} degrees off, {passes:?}"
+                );
+                let impact = impact_on(&ARROW, (from, aim), boar.1);
+                let shown = angle_deg(camera, middle, impact);
+                assert!(shown <= CROSSHAIR_CIRCLE_DEG, "impact {shown} degrees off");
+                assert_eq!(
+                    first_on_line(&ARROW, from, aim, &[boar]).map(|(mob, _)| mob),
+                    Some(1)
+                );
+            }
+        }
+    }
+
+    /// Undying (T116): an arrow at the crosshair on flat ground 30 and 50 m ahead stops on the
+    /// ground at the crosshair. Before, it met the ground 3.6 m and 10 m short.
+    #[test]
+    fn an_arrow_at_the_ground_lands_at_the_crosshair() {
+        let world = wall_world();
+        for distance_m in [30.0_f32, 50.0] {
+            let body = Position { z: 0.0, ..at(0.0, -5.0) };
+            let spot = Position { z: 0.0, ..at(0.0, -5.0 - distance_m) };
+            let (camera, look) = aim_camera(body, spot);
+            let from = shot_place(body, Some(look.yaw));
+            let (from, aim) = world
+                .shot_aim(&ARROW, (from, live_aim(look.yaw, look.pitch, camera)), &[])
+                .expect("aim");
+            let ShotEnd::Level { stop, .. } = world.shot_stop(&ARROW, (from, aim), None, &[])
+            else {
+                panic!("the ground stops the arrow");
+            };
+            assert!(
+                stop.at.horizontal_distance(spot) < 0.5,
+                "{distance_m} m: {stop:?} against {spot:?}"
+            );
+        }
+    }
+
+    /// Undying (T116): a shot of no gravity (the fire staff's and the gauntlets' bolts) keeps
+    /// the straight line to the point; the musket's ball (12 m/s^2 at 250 m/s) rises a little.
+    #[test]
+    fn only_a_falling_shot_is_raised() {
+        let point = Position { z: FROM.z + 0.9, ..at(0.0, 40.0) };
+        let straight = AimLine::of(FROM, Some(point), Some(0.0), Some(0.0)).expect("line");
+        assert_eq!(lifted(&BOLT, FROM, point, straight), straight);
+        assert_eq!(lifted(&Shot::hit_scan(14.0), FROM, point, straight), straight);
+        let ball = Shot::projectile(
+            125.0,
+            0.1,
+            Flight {
+                base_speed_mps: 250.0,
+                extra_speed_mps: 50.0,
+                time_for_max_speed_s: 0.33,
+                gravity_mps2: 12.0,
+                lifetime_s: 1.0,
+            },
+        );
+        let raised = lifted(&ball, FROM, point, straight);
+        let lift_deg = (straight.pitch - raised.pitch).to_degrees();
+        assert!(lift_deg > 0.0 && lift_deg < 0.3, "{lift_deg}");
+        let arrow = lifted(&ARROW, FROM, point, straight);
+        let lift_deg = (straight.pitch - arrow.pitch).to_degrees();
+        assert!((lift_deg - 1.0).abs() < 0.2, "{lift_deg}");
+    }
+
+    /// Undying (T116): moving the muzzle does not move where the line meets the crosshair
+    /// point, since the line is led to the point from wherever the shot leaves (why T116's new
+    /// aim joint changed nothing the owner could see at the target).
+    #[test]
+    fn the_muzzle_does_not_move_the_point_the_line_meets() {
+        let world = wall_world();
+        let body = at(0.0, -30.0);
+        let boar = (1, at(0.0, 0.0), BODY);
+        let middle = Position { z: boar.1.z + BODY.height_m * HALF, ..boar.1 };
+        let (camera, look) = aim_camera(body, middle);
+        for from in [body, shot_place(body, Some(look.yaw))] {
+            let (from, aim) = world
+                .shot_aim(&BOLT, (from, live_aim(look.yaw, look.pitch, camera)), &[boar])
+                .expect("aim");
+            let muzzle = muzzle_of(from);
+            let passes = point_along(&BOLT, muzzle, aim, muzzle.horizontal_distance(middle));
+            assert!(angle_deg(camera, middle, passes) < 0.01, "{passes:?}");
+        }
+    }
+
+    /// Undying (T116): the shot table of the report: each shot through `shot_aim`, with the
+    /// angle between the camera's look and the server's line and the miss at the target seen
+    /// from the camera, straight and with the fall. `cargo test shot_table -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "prints the report's table"]
+    #[allow(clippy::print_stderr, reason = "the report's table")]
+    fn shot_table() {
+        let world = wall_world();
+        // Live 2026-11-19 17:35:43.74 and 17:35:57.17 (the boar test above), then strafing
+        // aims and a look at nothing (the point at the end of the range).
+        let live: [(&str, Position, Position, f32, f32); 2] = [
+            (
+                "live 17:35:43",
+                Position { x: 7_302.975, y: 3_096.334_2, z: 44.907_288 },
+                Position { x: 7_301.08, y: 3_092.295, z: 47.539_474 },
+                -0.550_917_3,
+                0.056_706_02,
+            ),
+            (
+                "live 17:35:57",
+                Position { x: 7_302.792_5, y: 3_096.244_4, z: 44.914_318 },
+                Position { x: 7_302.531, y: 3_094.860_8, z: 46.599_518 },
+                -0.549_958_2,
+                -0.006_171_383,
+            ),
+        ];
+        // A shot: its name, the body, the camera, its look, the bodies, the target's middle.
+        type Row = (String, Position, Position, AimLine, Vec<(u64, Position, Capsule)>, Position);
+        let mut rows: Vec<Row> = Vec::new();
+        for (name, body, camera, yaw, pitch) in live {
+            let target = Position {
+                z: LIVE_BOAR.1.z + LIVE_BOAR.2.height_m * HALF,
+                ..LIVE_BOAR.1
+            };
+            rows.push((name.to_owned(), body, camera, AimLine { yaw, pitch }, vec![LIVE_BOAR], target));
+        }
+        for distance_m in [10.0_f32, 20.0, 30.0, 40.0, 50.0, 60.0, 80.0] {
+            let body = at(-40.0, -400.0);
+            let boar = (1, at(-40.0, -400.0 + distance_m), BODY);
+            let middle = Position { z: boar.1.z + BODY.height_m * HALF, ..boar.1 };
+            let (camera, look) = aim_camera(body, middle);
+            rows.push((format!("boar {distance_m} m"), body, camera, look, vec![boar], middle));
+            // The same look with nothing under the crosshair that the server knows.
+            rows.push((format!("prop {distance_m} m"), body, camera, look, Vec::new(), middle));
+        }
+        eprintln!("shot | view yaw,pitch deg | muzzle | line yaw,pitch deg | look-line deg | miss at target deg (straight / with fall) | miss m with fall where the look is 20 m / 50 m out");
+        for (name, body, camera, look, bodies, middle) in rows {
+            // The crosshair: the point of the look nearest the target's middle.
+            let ahead = point_on(camera, look, 1.0);
+            let depth = (middle.x - camera.x) * (ahead.x - camera.x)
+                + (middle.y - camera.y) * (ahead.y - camera.y)
+                + (middle.z - camera.z) * (ahead.z - camera.z);
+            let target = point_on(camera, look, depth);
+            let from = shot_place(body, Some(look.yaw));
+            let (from, aim) = world
+                .shot_aim(&ARROW, (from, live_aim(look.yaw, look.pitch, camera)), &bodies)
+                .expect("aim");
+            let muzzle = muzzle_of(from);
+            let along = muzzle.horizontal_distance(target);
+            let straight = point_on(muzzle, aim, along / aim.pitch.cos());
+            let falling = point_along(&ARROW, muzzle, aim, along);
+            let ray = |d: f32| point_on(camera, look, d);
+            let look_line = angle_deg(
+                Position { x: 0.0, y: 0.0, z: 0.0 },
+                point_on(Position { x: 0.0, y: 0.0, z: 0.0 }, look, 1.0),
+                point_on(Position { x: 0.0, y: 0.0, z: 0.0 }, aim, 1.0),
+            );
+            let miss_at = |d: f32| {
+                let on_ray = ray(d);
+                let at_m = muzzle.horizontal_distance(on_ray);
+                point_along(&ARROW, muzzle, aim, at_m).horizontal_distance(on_ray).hypot(
+                    point_along(&ARROW, muzzle, aim, at_m).z - on_ray.z,
+                )
+            };
+            eprintln!(
+                "{name} | {:.2},{:.2} | {:.2},{:.2},{:.2} | {:.2},{:.2} | {:.2} | {:.2} / {:.2} | {:.2} / {:.2}",
+                look.yaw.to_degrees(),
+                look.pitch.to_degrees(),
+                muzzle.x,
+                muzzle.y,
+                muzzle.z,
+                aim.yaw.to_degrees(),
+                aim.pitch.to_degrees(),
+                look_line,
+                angle_deg(camera, target, straight),
+                angle_deg(camera, target, falling),
+                miss_at(20.0),
+                miss_at(50.0),
+            );
+        }
+    }
+
+    /// Undying (T116): where the path of `shot` leaving `place` along `line` is when it is
+    /// abreast of the point `s_m` out on the camera's ray, and that point.
+    fn path_by_ray(
+        shot: &Shot,
+        (place, line): (Position, AimLine),
+        (camera, look): (Position, AimLine),
+        s_m: f32,
+    ) -> (Position, Position) {
+        let on_ray = point_on(camera, look, s_m);
+        let muzzle = muzzle_of(place);
+        (point_along(shot, muzzle, line, muzzle.horizontal_distance(on_ray)), on_ray)
+    }
+
+    /// Undying (T116): how close to the ray a shot along it passes a prop the server does not
+    /// know, at 3 to 10 m (the client meets its own geometry there), m.
+    const NEAR_RAY_M: f32 = 0.05;
+    /// Undying (T116): the circle a shot at a far prop the server does not know is held to,
+    /// degrees. Under 9.8 m/s^2 no one raise keeps both 10 m within [`NEAR_RAY_M`] (it needs a
+    /// raise for 20 m or less) and 60 m within half a degree (it needs 42 m or more): with the
+    /// 20 m default, 60 m passes 0.95 degree under the crosshair. `!aim lift` trades the two.
+    const FAR_PROP_CIRCLE_DEG: f32 = 1.0;
+
+    /// Undying (T116): a strafing archer (5 m/s east, aim camera on its 1 m boom over the right
+    /// shoulder) shoots at props on the camera's ray that the server does not know, 3 to 60 m
+    /// out: the arrow passes within 5 cm of the ray at 3, 5 and 10 m, within half a degree at
+    /// 30 m and within [`FAR_PROP_CIRCLE_DEG`] at 60 m. Before, it was led to a point 100 m out
+    /// and passed the 5 m prop 45 cm left and under the crosshair (live 2026-12-03: a crate).
+    #[test]
+    fn an_arrow_at_a_prop_the_server_does_not_know_flies_along_the_crosshair() {
+        const STRAFE_MPS: f32 = 5.0;
+        let world = wall_world();
+        let body = at(-40.0, -400.0);
+        let (camera, look) = aim_camera(body, at(-40.0, -300.0));
+        for fire_s in [0.033_f32, 0.4] {
+            let moved = Position {
+                x: body.x + STRAFE_MPS * fire_s,
+                ..body
+            };
+            let from = shot_place(moved, Some(look.yaw));
+            let shot = world
+                .shot_aim(&ARROW, (from, live_aim(look.yaw, look.pitch, camera)), &[])
+                .expect("aim");
+            for s_m in [3.0_f32, 5.0, 10.0, 30.0, 60.0] {
+                let (passes, on_ray) = path_by_ray(&ARROW, shot, (camera, look), s_m);
+                let off_m = passes.horizontal_distance(on_ray).hypot(passes.z - on_ray.z);
+                let off_deg = angle_deg(camera, on_ray, passes);
+                if s_m <= 10.0 {
+                    assert!(off_m <= NEAR_RAY_M, "{s_m} m, {fire_s} s: {off_m} m off");
+                } else if s_m <= 30.0 {
+                    assert!(off_deg <= CROSSHAIR_CIRCLE_DEG, "{s_m} m: {off_deg} degrees");
+                } else {
+                    assert!(off_deg <= FAR_PROP_CIRCLE_DEG, "{s_m} m: {off_deg} degrees");
+                }
+            }
+        }
+    }
+
+    /// Undying (T116): a level of one wall across the north, its `.0` metres north of [`FROM`], a solid
+    /// of [`PERIMETER`].
+    struct WallAt(f32);
+
+    impl nw_sim_core::Ground for WallAt {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let wall = FROM.y + self.0;
+            let rise = to.y - from.y;
+            if rise.abs() <= f32::EPSILON || (from.y - wall) * (to.y - wall) > 0.0 {
+                return None;
+            }
+            let share = (wall - from.y) / rise;
+            let at = Position {
+                x: from.x + (to.x - from.x) * share,
+                y: wall,
+                z: from.z + (to.z - from.z) * share,
+            };
+            Some((at, Some(PERIMETER)))
+        }
+    }
+
+    /// Undying (T116): the musket's shot (`Musket` / `Basic`: 125 m; 250 m/s, 50 more over 1 s,
+    /// gravity 12).
+    const BULLET: Shot = Shot::projectile(
+        125.0,
+        0.1,
+        Flight {
+            base_speed_mps: 250.0,
+            extra_speed_mps: 50.0,
+            time_for_max_speed_s: 1.0,
+            gravity_mps2: 12.0,
+            lifetime_s: 2.0,
+        },
+    );
+
+    /// Undying (T116): a shot at a wall the server knows, aimed with the bow's aim camera at a
+    /// point of the wall level with the camera or 25 degrees over it (the owner's look of
+    /// 2026-12-03 17:03, pitch -24.5 degrees), stops on that point, within 3 cm, at 5, 15, 30
+    /// and 60 m: the arrow, the musket's ball and the bolts of no gravity (fire staff, ice
+    /// gauntlet). Before, the wall was sought on the straight chord from the muzzle to the end
+    /// of the falling path, which sags under the path: the arrow stopped 0.43 m under the
+    /// crosshair at 12.8 m (live 17:02:58, `point` z 173.80, the stop's z 173.37), and the owner
+    /// dialled `!aim up 0.5` to lift it back.
+    #[test]
+    fn a_shot_at_a_wall_the_server_knows_stops_on_the_crosshair() {
+        use std::sync::Arc;
+
+        use super::super::tests::{MANY, MAX_PLAYERS, settings, slot};
+        use crate::combat::tests::test_combat;
+        use crate::login::WorldIds;
+
+        for wall_m in [5.0_f32, 15.0, 30.0, 60.0] {
+            let world = SimWorld::new(
+                settings(MANY, MAX_PLAYERS),
+                WorldIds::random(0).expect("ids"),
+                Arc::new(WallAt(wall_m)),
+                slot("sim-a"),
+                test_combat(),
+                Arc::default(),
+            );
+            for up_deg in [0.0_f32, 25.0] {
+                let rise_m = 1.685 + (wall_m + 1.0) * up_deg.to_radians().tan();
+                let point = Position {
+                    z: FROM.z + rise_m,
+                    ..at(0.0, wall_m)
+                };
+                let (camera, look) = aim_camera(FROM, point);
+                let from = shot_place(FROM, Some(look.yaw));
+                for (name, shot) in [("arrow", ARROW), ("ball", BULLET), ("bolt", BOLT)] {
+                    if wall_m > shot.end().0 {
+                        continue;
+                    }
+                    let (place, line) = world
+                        .shot_aim(&shot, (from, live_aim(look.yaw, look.pitch, camera)), &[])
+                        .expect("aim");
+                    let ShotEnd::Level { stop, .. } =
+                        world.shot_stop(&shot, (place, line), None, &[])
+                    else {
+                        panic!("{name} at {wall_m} m, {up_deg} degrees: the wall stops it");
+                    };
+                    let off_m = stop
+                        .at
+                        .horizontal_distance(point)
+                        .hypot(stop.at.z - point.z);
+                    assert!(
+                        off_m < 0.03,
+                        "{name} at {wall_m} m, {up_deg} degrees: {off_m} m off, {:+.3} m high",
+                        stop.at.z - point.z
+                    );
+                }
+            }
+        }
+    }
+
+    /// Undying (T116): the owner's shot of 2026-12-03 13:15:25.17 (build 0019): the server knew
+    /// a body 7.9 m out under the crosshair; the crate he hit stood about 4.5 m out. Along the
+    /// camera ray the arrow passes the crate within 2 cm of the crosshair. Before: 24 cm left and
+    /// 12 cm under (he saw 15-20 cm left, 10 cm under).
+    #[test]
+    fn the_owners_crate_shot_lands_on_the_crosshair() {
+        let world = wall_world();
+        let camera = Position { x: 11_100.606, y: 7_395.314, z: 157.396_82 };
+        let look = AimLine { yaw: 1.747_600_6, pitch: 0.002_343_353_1 };
+        let muzzle = Position { x: 11_099.867, y: 7_394.674, z: 157.143_45 };
+        let from = Position { z: muzzle.z - PLAYER_CAPSULE.height_m * HALF, ..muzzle };
+        let beyond = point_on(camera, look, 7.9);
+        let mob = (1, Position { z: beyond.z - BODY.height_m * HALF, ..beyond }, BODY);
+        let shot = world
+            .shot_aim(&ARROW, (from, live_aim(look.yaw, look.pitch, camera)), &[mob])
+            .expect("aim");
+        let (passes, on_ray) = path_by_ray(&ARROW, shot, (camera, look), 4.5);
+        let off_m = passes.horizontal_distance(on_ray).hypot(passes.z - on_ray.z);
+        assert!(off_m < 0.02, "{off_m} m off at the crate: {passes:?} {on_ray:?}");
+    }
+
+    /// Undying (T116): a bolt of no gravity (the fire staff's) flies exactly along the camera
+    /// ray, whatever is under the crosshair.
+    #[test]
+    fn a_fire_staff_bolt_flies_exactly_along_the_camera_ray() {
+        let world = wall_world();
+        let body = at(-40.0, -400.0);
+        let target = at(-40.0, -380.0);
+        let (camera, look) = aim_camera(body, Position { z: target.z + 0.9, ..target });
+        let from = shot_place(body, Some(look.yaw));
+        for bodies in [vec![], vec![(1, target, BODY)]] {
+            let shot = world
+                .shot_aim(&BOLT, (from, live_aim(look.yaw, look.pitch, camera)), &bodies)
+                .expect("aim");
+            assert_eq!(shot.1, look, "the view's own angles");
+            for s_m in [2.0_f32, 10.0, 40.0] {
+                let (passes, on_ray) = path_by_ray(&BOLT, shot, (camera, look), s_m);
+                let off_m = passes.horizontal_distance(on_ray).hypot(passes.z - on_ray.z);
+                assert!(off_m < 1e-3, "{s_m} m: {off_m} m off");
+            }
+        }
+    }
+
+    /// Undying (T116): the shot leaves the ray abreast of the muzzle, never behind the camera.
+    #[test]
+    fn a_camera_ray_shot_leaves_the_ray_abreast_of_the_muzzle() {
+        let camera = Position { z: FROM.z + 1.7, ..at(0.5, -1.0) };
+        let muzzle = muzzle_of(FROM);
+        let tuning = AimTuning::default();
+        let (place, line, lift_m) =
+            camera_ray_shot(&BOLT, muzzle, (camera, NORTH), None, tuning);
+        let origin = muzzle_of(place);
+        assert!((origin.y - FROM.y).abs() < 1e-4, "abreast: {origin:?}");
+        assert!((origin.x - camera.x).abs() < 1e-4 && (origin.z - camera.z).abs() < 1e-4);
+        assert_eq!((line, lift_m), (NORTH, DEFAULT_LIFT_M));
+        // A muzzle behind the camera: the shot leaves the camera.
+        let behind = Position { y: camera.y - 2.0, ..muzzle };
+        let (place, _, _) = camera_ray_shot(&BOLT, behind, (camera, NORTH), None, tuning);
+        assert!(muzzle_of(place).horizontal_distance(camera) < 1e-4);
+    }
+
+    /// Undying (T116): the world's `!aim` offsets move and turn the next shot: right, up and
+    /// ahead of the ray's point abreast of the muzzle, turned right and up, raised for the set
+    /// distance when nothing is known under the crosshair.
+    #[test]
+    fn the_aim_tuning_moves_and_turns_the_next_shot() {
+        let mut world = wall_world();
+        let body = at(-40.0, -400.0);
+        let (camera, look) = aim_camera(body, at(-40.0, -300.0));
+        let from = shot_place(body, Some(look.yaw));
+        let aim = live_aim(look.yaw, look.pitch, camera);
+        let (place, line) = world.shot_aim(&BOLT, (from, aim), &[]).expect("aim");
+        world.aim_tuning = AimTuning {
+            side_m: 0.3,
+            up_m: 0.1,
+            fwd_m: 0.2,
+            yaw_deg: 1.0,
+            pitch_deg: 2.0,
+            ..AimTuning::default()
+        };
+        let (moved, turned) = world.shot_aim(&BOLT, (from, aim), &[]).expect("aim");
+        // Ahead along the look's yaw (yaw 0 looks north, +y); right is ahead turned clockwise.
+        let (ahead_x, ahead_y) = (-look.yaw.sin(), look.yaw.cos());
+        let (dx, dy, dz) = (moved.x - place.x, moved.y - place.y, moved.z - place.z);
+        let right_m = dx * ahead_y - dy * ahead_x;
+        let ahead_m = dx * ahead_x + dy * ahead_y;
+        assert!((right_m - 0.3).abs() < 1e-3, "right {right_m}");
+        assert!((ahead_m - 0.2).abs() < 1e-3 && (dz - 0.1).abs() < 1e-3, "{ahead_m} {dz}");
+        assert!((line.yaw - turned.yaw - 1_f32.to_radians()).abs() < 1e-5, "turned right");
+        assert!((line.pitch - turned.pitch - 2_f32.to_radians()).abs() < 1e-5, "turned up");
+        // A falling shot raised for 40 m instead of 20 m leaves higher.
+        world.aim_tuning = AimTuning::default();
+        let (_, near) = world.shot_aim(&ARROW, (from, aim), &[]).expect("aim");
+        world.aim_tuning.lift_m = 40.0;
+        let (_, far) = world.shot_aim(&ARROW, (from, aim), &[]).expect("aim");
+        assert!(far.pitch < near.pitch, "{far:?} {near:?}");
+    }
+
+    /// Undying (T116): the owner's logged shots (`BOW_SHOTS`: the TSV of
+    /// `reports/bow/bowshots.py --tsv`) replayed: where the logged line (before) and the line along
+    /// the camera ray (after, default tuning) pass a prop the server does not know on the camera
+    /// ray 4.5 m from the camera (the crate), or 3.7 m past the muzzle when the camera sits
+    /// further back (hip shots on the long boom), right and up of the crosshair in cm, and the
+    /// miss in degrees
+    /// at the point the server knew. `BOW_SHOTS=... cargo test -p sim --lib replay_owner -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads a TSV of a live log"]
+    fn replay_owner_shots() {
+        const CRATE_M: f32 = 4.5;
+        const PAST_MUZZLE_M: f32 = 3.7;
+        let path = std::env::var("BOW_SHOTS").expect("BOW_SHOTS");
+        let text = std::fs::read_to_string(path).expect("read");
+        println!("time\tpoint_m\tknown\tprop_m\tbefore_right_cm\tbefore_up_cm\tafter_right_cm\tafter_up_cm\tbefore_deg_at_point\tafter_deg_at_point");
+        for row in text.lines().skip(1) {
+            let cols: Vec<&str> = row.split('\t').collect();
+            let v: Vec<f32> = cols[1..].iter().map(|c| c.parse().unwrap_or(f32::NAN)).collect();
+            let camera = Position { x: v[0], y: v[1], z: v[2] };
+            let look = AimLine { yaw: v[3], pitch: v[4] };
+            let muzzle = Position { x: v[5], y: v[6], z: v[7] };
+            let point = (!v[8].is_nan()).then_some(Position { x: v[8], y: v[9], z: v[10] });
+            let logged = AimLine { yaw: v[11], pitch: v[12] };
+            let from = Position { z: muzzle.z - PLAYER_CAPSULE.height_m * HALF, ..muzzle };
+            let point_m = point.map_or(f32::NAN, |point| {
+                let (dx, dy, dz) = (point.x - camera.x, point.y - camera.y, point.z - camera.z);
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            });
+            // The server knew a body, a solid or the terrain short of the range's end.
+            let known = point.filter(|_| point_m < ARROW.range_m - 1.0);
+            let (place, line, _) =
+                camera_ray_shot(&ARROW, muzzle, (camera, look), known, AimTuning::default());
+            let (right_x, right_y) = (look.yaw.cos(), look.yaw.sin());
+            let ahead = point_on(camera, look, 1.0);
+            let depth_m = (muzzle.x - camera.x) * (ahead.x - camera.x)
+                + (muzzle.y - camera.y) * (ahead.y - camera.y)
+                + (muzzle.z - camera.z) * (ahead.z - camera.z);
+            let prop_m = CRATE_M.max(depth_m + PAST_MUZZLE_M);
+            let off_cm = |shot: (Position, AimLine)| {
+                let (passes, on_ray) = path_by_ray(&ARROW, shot, (camera, look), prop_m);
+                let (dx, dy) = (passes.x - on_ray.x, passes.y - on_ray.y);
+                ((dx * right_x + dy * right_y) * 100.0, (passes.z - on_ray.z) * 100.0)
+            };
+            let at_point_deg = |shot: (Position, AimLine)| {
+                point.map_or(f32::NAN, |point| {
+                    let muzzle = muzzle_of(shot.0);
+                    let passes = point_along(&ARROW, muzzle, shot.1, muzzle.horizontal_distance(point));
+                    angle_deg(camera, point, passes)
+                })
+            };
+            let (before, after) = ((from, logged), (place, line));
+            let (b, a) = (off_cm(before), off_cm(after));
+            println!(
+                "{}\t{point_m:.1}\t{}\t{prop_m:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.2}\t{:.2}",
+                cols[0],
+                known.is_some(),
+                b.0,
+                b.1,
+                a.0,
+                a.1,
+                at_point_deg(before),
+                at_point_deg(after)
+            );
+        }
     }
 }

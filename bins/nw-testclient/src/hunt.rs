@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use nw_messages::{
     BodyCodec, ClientInputMsg, FrameKey, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
-    REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, WorldPosition,
+    REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, SPREADSHOT_REQUEST_TYPE_INDEX, WorldPosition,
 };
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position, yaw_toward};
@@ -31,6 +31,7 @@ use crate::fleet::{
 use crate::pair::{Check, INPUT_CHANNEL, SEND_INTERVAL};
 use crate::record_walk::{InputDevice, Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
+use crate::spread::SpreadTrip;
 use crate::udp::RepOutcome;
 use crate::view::CombatView;
 use tokio::sync::watch;
@@ -84,6 +85,11 @@ pub struct HuntSettings {
     pub respawn_wait: Duration,
     /// Longest gap between two own bundles.
     pub max_bundle_gap: Duration,
+    /// Undying (T353): bot `n` asks for start `n` modulo the count with `!tp`
+    /// ([`crate::spread`]) before it hunts; off: it hunts at the start nearest where it appears.
+    pub spread: bool,
+    /// Undying (T389): the bots ask the way search around solids (`[swarm] way_search`).
+    pub way_search: bool,
 }
 
 /// What a bot does on one tick.
@@ -107,9 +113,10 @@ pub enum HuntAction {
 }
 
 /// Where a bot is in its life.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 enum Phase {
-    Hunting,
+    #[default]
+    Alive,
     /// Dead since a time.
     Dead {
         since: Duration,
@@ -118,6 +125,109 @@ enum Phase {
     Asked {
         at_time: Duration,
     },
+}
+
+/// Undying (T359): what a bot does next in its life ([`Life::step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifeStep {
+    /// It lives and goes on.
+    Alive,
+    /// The server placed it after its request: it lives again from that place.
+    LivedAgain,
+    /// It is dead, or waits for its respawn: it does nothing.
+    Dead,
+    /// It asks to respawn now with a 1938.
+    Respawn,
+}
+
+/// Undying (T359): the life of one bot, shared by `hunt` and `swarm`. A bot that gets a 4299,
+/// or whose own vitals say it is dead (also at login), waits, asks to respawn, and lives again
+/// at the next place the server sends.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Life {
+    phase: Phase,
+    deaths_seen: u64,
+    lived_again: u64,
+    /// It was dead at some time.
+    was_dead: bool,
+    /// Respawn requests it sent.
+    requests: u64,
+}
+
+impl Life {
+    /// The next step `since` the registration: `placed_again` when the server sent a new own
+    /// place after an earlier one, `deaths` the 4299 count so far, `wait` from death to request.
+    pub fn step(
+        &mut self,
+        placed_again: bool,
+        deaths: u64,
+        since: Duration,
+        wait: Duration,
+    ) -> LifeStep {
+        if placed_again && matches!(self.phase, Phase::Asked { .. }) {
+            self.lived_again += 1;
+            self.phase = Phase::Alive;
+            return LifeStep::LivedAgain;
+        }
+        if deaths > self.deaths_seen {
+            self.deaths_seen = deaths;
+            if matches!(self.phase, Phase::Asked { .. }) {
+                self.lived_again += 1;
+            }
+            self.phase = Phase::Dead { since };
+            self.was_dead = true;
+            return LifeStep::Dead;
+        }
+        match self.phase {
+            Phase::Dead { since: died } => {
+                if since.saturating_sub(died) < wait {
+                    return LifeStep::Dead;
+                }
+                self.phase = Phase::Asked { at_time: since };
+                self.requests += 1;
+                LifeStep::Respawn
+            }
+            Phase::Asked { .. } => LifeStep::Dead,
+            Phase::Alive => LifeStep::Alive,
+        }
+    }
+
+    /// The bot's own vitals say it is dead (`dead`) `since` the registration: a bot that logs in
+    /// dead (saved at no health) gets no 4299, and waits and asks to respawn as after one.
+    pub fn saw_own_life(&mut self, dead: bool, since: Duration) {
+        if dead && self.phase == Phase::Alive {
+            self.phase = Phase::Dead { since };
+            self.was_dead = true;
+        }
+    }
+
+    /// Whether it lives (not dead, not waiting for its respawn).
+    pub fn alive(&self) -> bool {
+        self.phase == Phase::Alive
+    }
+
+    /// Respawns seen to work: a step after the request, or a later death.
+    pub const fn lived_again(&self) -> u64 {
+        self.lived_again
+    }
+
+    /// Whether it was dead at some time.
+    pub const fn was_dead(&self) -> bool {
+        self.was_dead
+    }
+
+    /// Respawn requests sent.
+    pub const fn requests(&self) -> u64 {
+        self.requests
+    }
+
+    /// The time of a request not answered yet.
+    pub const fn waiting_since(&self) -> Option<Duration> {
+        match self.phase {
+            Phase::Asked { at_time, .. } => Some(at_time),
+            Phase::Alive | Phase::Dead { .. } => None,
+        }
+    }
 }
 
 /// The decisions of one bot.
@@ -133,8 +243,8 @@ pub struct Hunter {
     start_distance_m: Option<f32>,
     /// The index of that start in the hunt starts.
     start: Option<usize>,
-    phase: Phase,
-    deaths_seen: u64,
+    /// Undying (T359): its life ([`Life`]).
+    life: Life,
     last_sent: Option<Duration>,
     last_attack: Option<Duration>,
     /// The last own place the server sent; a new one means the server placed the bot (its
@@ -142,7 +252,6 @@ pub struct Hunter {
     server_place: Option<WorldPosition>,
     /// Where the bot is: its body, or the server's newer place.
     here: Option<[f32; 3]>,
-    lived_again: u64,
     /// The bot's 2071 count so far.
     hits_seen: u64,
     /// The mob it swings at, and its swings at it since its last hit.
@@ -160,13 +269,11 @@ impl Hunter {
             home: None,
             start_distance_m: None,
             start: None,
-            phase: Phase::Hunting,
-            deaths_seen: 0,
+            life: Life::default(),
             last_sent: None,
             last_attack: None,
             server_place: None,
             here: None,
-            lived_again: 0,
             hits_seen: 0,
             swinging_at: None,
             left: std::collections::BTreeMap::new(),
@@ -186,48 +293,31 @@ impl Hunter {
         since: Duration,
         ground: &(dyn Ground + Send + Sync),
     ) -> Option<HuntAction> {
+        let mut placed_again = false;
         if self.server_place != Some(own) {
-            let placed_again = self.server_place.is_some();
+            placed_again = self.server_place.is_some();
             self.server_place = Some(own);
             self.here = Some([own.x, own.y, own.z()]);
-            if placed_again && matches!(self.phase, Phase::Asked { .. }) {
-                self.lived_again += 1;
-                self.phase = Phase::Hunting;
-                return None;
-            }
         } else if let Some(body) = body {
             self.here = Some([body.x, body.y, body.z]);
         }
         if self.home.is_none() {
             self.settle(own);
         }
-        if deaths > self.deaths_seen {
-            self.deaths_seen = deaths;
-            if matches!(self.phase, Phase::Asked { .. }) {
-                self.lived_again += 1;
-            }
-            self.phase = Phase::Dead { since };
-            return None;
-        }
-        match self.phase {
-            Phase::Dead { since: died } => {
-                if since.saturating_sub(died) < self.settings.respawn_wait {
-                    return None;
-                }
-                self.phase = Phase::Asked { at_time: since };
-                Some(HuntAction::Respawn)
-            }
-            Phase::Asked { .. } => None,
-            Phase::Hunting => self.hunt(mobs, since, ground),
+        // Undying (T359): the life steps live in [`Life`], shared with the swarm.
+        match self
+            .life
+            .step(placed_again, deaths, since, self.settings.respawn_wait)
+        {
+            LifeStep::Alive => self.hunt(mobs, since, ground),
+            LifeStep::Respawn => Some(HuntAction::Respawn),
+            LifeStep::LivedAgain | LifeStep::Dead => None,
         }
     }
 
-    /// The bot's own vitals say it is dead (`dead`) `since` the registration: a bot that logs in
-    /// dead (saved at no health) gets no 4299, and waits and asks to respawn as after one.
+    /// The bot's own vitals say it is dead (`dead`) `since` the registration ([`Life`]).
     pub fn saw_own_life(&mut self, dead: bool, since: Duration) {
-        if dead && self.phase == Phase::Hunting {
-            self.phase = Phase::Dead { since };
-        }
+        self.life.saw_own_life(dead, since);
     }
 
     /// The bot's 2071 count is `hits`: a new hit starts its swings at its mob over.
@@ -297,7 +387,8 @@ impl Hunter {
                     Some((at, swings)) if at == number => swings + 1,
                     _ => 1,
                 };
-                if swings > MAX_SWINGS_WITHOUT_HIT {
+                // Undying (T390): a spamming bot clicks many times per hit and stays on its mob.
+                if swings > MAX_SWINGS_WITHOUT_HIT && crate::combat_ledger::spam_frames().is_none() {
                     self.left.insert(number, since + LEAVE_MOB);
                     self.swinging_at = None;
                     return None;
@@ -364,6 +455,11 @@ impl Hunter {
         self.start_distance_m
     }
 
+    /// Undying (T390): the mob it swings at; `None` while it swings at none.
+    pub fn target(&self) -> Option<u64> {
+        self.swinging_at.map(|(number, _)| number)
+    }
+
     /// The index of the bot's hunt start; `None` before its first position.
     pub const fn start(&self) -> Option<usize> {
         self.start
@@ -371,15 +467,12 @@ impl Hunter {
 
     /// Respawns seen to work: a step after the request, or a later death.
     pub const fn lived_again(&self) -> u64 {
-        self.lived_again
+        self.life.lived_again()
     }
 
     /// The time of a request not answered yet.
     pub const fn waiting_since(&self) -> Option<Duration> {
-        match self.phase {
-            Phase::Asked { at_time, .. } => Some(at_time),
-            Phase::Hunting | Phase::Dead { .. } => None,
-        }
+        self.life.waiting_since()
     }
 }
 
@@ -535,6 +628,16 @@ const LEVEL_PITCH: f32 = 0.0;
 pub(crate) const ATTACK_FRAMES: [&[FrameKey]; 2] =
     [&[FrameKey::AttackPress], &[FrameKey::AttackRelease]];
 
+/// Undying (T390): how far a moving bot steps sideways at each swing, m.
+const MOVING_STEP_M: f32 = 3.0;
+
+impl HuntBot {
+    /// Undying (T390): writes what the bot saw since the last call to the combat ledger.
+    fn note_combat(&mut self) {
+        crate::combat_ledger::note_view(self.n, &mut self.view, &mut self.dealt_noted);
+    }
+}
+
 /// One bot during its run.
 struct HuntBot {
     hunter: Hunter,
@@ -546,6 +649,19 @@ struct HuntBot {
     clock: BundleClock,
     unread_messages: u64,
     first_unread: Option<String>,
+    /// Undying (T353): its way to its start point.
+    spread: SpreadTrip,
+    /// Undying (T390): its number in the run, for the combat ledger.
+    n: usize,
+    /// Undying (T390): the kit lines ([`crate::combat_ledger::kit_lines`]) are said, and its own
+    /// number is in the ledger.
+    kit_said: bool,
+    /// Undying (T390): its 2071 count already in the ledger.
+    dealt_noted: u64,
+    /// Undying (T390): a passive bot reached its mob and stands there until it dies.
+    planted: bool,
+    /// Undying (T390): when it last fired a blunderbuss shot ([`crate::blunderbuss`]).
+    last_shot: Option<Duration>,
 }
 
 impl FleetBot for HuntBot {
@@ -579,9 +695,27 @@ impl FleetBot for HuntBot {
         let bundles = self.view.bundles() - bundles_before;
         self.clock
             .saw(usize::try_from(bundles).unwrap_or(usize::MAX), since);
+        self.note_combat();
         let Some(own) = self.own else {
             return Ok(());
         };
+        // Undying (T353): a spread bot hunts only at its own start point.
+        if !self
+            .spread
+            .ready(client, self.view.own_number(), own, &*self.ground, since)?
+        {
+            return Ok(());
+        }
+        // Undying (T390): the kit lines once, before the hunt.
+        if !self.kit_said
+            && let Some(number) = self.view.own_number()
+        {
+            self.kit_said = true;
+            crate::combat_ledger::note(self.n, format_args!("me\t{number}"));
+            for line in crate::combat_ledger::kit_lines() {
+                crate::play::say_in_area(client, number, &line)?;
+            }
+        }
         let mobs: Vec<(u64, WorldPosition)> = self.view.mobs().collect();
         self.hunter.saw_hits(self.view.hits_dealt());
         self.hunter.saw_own_life(self.view.own_dead(), since);
@@ -595,21 +729,80 @@ impl FleetBot for HuntBot {
         );
         match action {
             None => {}
-            Some(HuntAction::Move { to, stop_m }) => self.mover.go_to(to, stop_m),
-            Some(HuntAction::Attack { yaw }) => {
+            // Undying (T390): a passive bot that reached its mob stays where it stands: one that
+            // followed its mob walked out of the swings (passive run 2026-12-03, build 0017: 25
+            // of 34 windows closed out of reach on bots that walked 0.7 to 8.7 m).
+            Some(HuntAction::Move { .. }) if self.planted => self.mover.halt(),
+            Some(HuntAction::Move { to, stop_m }) => {
+                // Undying (T390): a walk to a mob looks ahead again.
+                self.mover.end_strafe();
+                self.mover.go_to(to, stop_m);
+            }
+            Some(HuntAction::Attack { yaw }) if crate::combat_ledger::passive() => {
+                // Undying (T390): a passive bot stands by its mob and faces it, no swing.
+                self.planted = true;
                 self.mover.halt();
                 self.mover.look([yaw, LEVEL_PITCH]);
-                self.mover.press(&ATTACK_FRAMES);
             }
-            Some(HuntAction::Respawn) => client.send_message(
-                INPUT_CHANNEL,
-                true,
-                REQUEST_RESPAWN_TYPE_INDEX,
-                RequestRespawnMsg::default().encode()?,
-            )?,
+            Some(HuntAction::Attack { yaw }) => {
+                // Undying (T390): a moving bot steps sideways past its mob while it swings.
+                match self.mover.place().filter(|_| crate::combat_ledger::moving()) {
+                    Some(here) => self.mover.go_to(
+                        Position {
+                            x: here.x + MOVING_STEP_M * yaw.cos(),
+                            y: here.y + MOVING_STEP_M * yaw.sin(),
+                            z: here.z,
+                        },
+                        0.0,
+                    ),
+                    None => self.mover.halt(),
+                }
+                // Undying (T390): the camera stays on the mob while it steps.
+                self.mover.strafe_look([yaw, LEVEL_PITCH]);
+                // Undying (T390): a spamming bot's click ([`crate::combat_ledger::spam_frames`]).
+                self.mover
+                    .press(crate::combat_ledger::spam_frames().unwrap_or(&ATTACK_FRAMES));
+                // Undying (T390): a blunderbuss fires through its own request, at most once a
+                // shot gap.
+                if crate::blunderbuss::enabled()
+                    && self.last_shot.is_none_or(|last| {
+                        since.saturating_sub(last) >= crate::blunderbuss::SHOT_GAP
+                    })
+                    && let (Some(own_number), Some(here), Some(target)) = (
+                        self.view.own_number(),
+                        self.mover.place(),
+                        self.hunter.target(),
+                    )
+                    && let Some((_, at)) = mobs.iter().find(|(number, _)| *number == target)
+                    && let Some(shot) = crate::blunderbuss::shot_at(
+                        own_number,
+                        self.mover.counter(),
+                        here,
+                        target,
+                        *at,
+                    )
+                {
+                    self.last_shot = Some(since);
+                    crate::combat_ledger::note(self.n, format_args!("spread\t{target}"));
+                    client.send_message(
+                        INPUT_CHANNEL,
+                        true,
+                        SPREADSHOT_REQUEST_TYPE_INDEX,
+                        shot.encode()?,
+                    )?;
+                }
+            }
+            Some(HuntAction::Respawn) => {
+                self.planted = false;
+                send_respawn(client)?;
+            }
         }
         match self.mover.frame(since) {
-            Some(input) => send_input(client, &input),
+            Some(input) => {
+                // Undying (T390): the attack key records it sends.
+                crate::combat_ledger::note_input(self.n, &input);
+                send_input(client, &input)
+            }
             None => Ok(()),
         }
     }
@@ -659,6 +852,16 @@ pub(crate) fn send_input(client: &mut RepClient, input: &ClientInputMsg) -> Resu
     )
 }
 
+/// Undying (T359): sends a respawn request (1938), reliable, on the input channel.
+pub(crate) fn send_respawn(client: &mut RepClient) -> Result<(), RepError> {
+    client.send_message(
+        INPUT_CHANNEL,
+        true,
+        REQUEST_RESPAWN_TYPE_INDEX,
+        RequestRespawnMsg::default().encode()?,
+    )
+}
+
 /// Runs every bot and reads the sim metrics before and after.
 pub async fn run_hunt(
     http: &Client,
@@ -670,14 +873,21 @@ pub async fn run_hunt(
 ) -> HuntReport {
     let fleet = Arc::new(settings.fleet.clone());
     let new_bot: NewBot<HuntBot> = Arc::new(move |n| HuntBot {
+        spread: SpreadTrip::new(&settings.starts, n, settings.spread),
         hunter: Hunter::new(Arc::clone(&settings), n),
         ground: Arc::clone(&ground.0),
-        mover: Mover::new(InputDevice::Keys, (Arc::clone(&ground.0), ground.1)),
+        mover: Mover::new(InputDevice::Keys, (Arc::clone(&ground.0), ground.1))
+            .with_way_search(settings.way_search),
         view: CombatView::default(),
         own: None,
         clock: BundleClock::new(),
         unread_messages: 0,
         first_unread: None,
+        n,
+        kit_said: false,
+        dealt_noted: 0,
+        planted: false,
+        last_shot: None,
     });
     run_fleet(http, fleet, new_client, new_bot, stop, report).await
 }
@@ -709,6 +919,8 @@ mod tests {
             attack_interval: ATTACK_INTERVAL,
             respawn_wait: RESPAWN_WAIT,
             max_bundle_gap: Duration::from_millis(250),
+            spread: false,
+            way_search: true,
         })
     }
 

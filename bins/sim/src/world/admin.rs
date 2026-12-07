@@ -35,6 +35,18 @@ pub const NO_BAG: &str = "the player has no bag (its character has no starter ki
 #[derive(Component, Debug, Clone, Copy)]
 pub(super) struct GodMode;
 
+/// Undying (T473): a player whose hits on mobs are multiplied (GM `!power`). Like [`GodMode`]
+/// it lives on the player's entity: a logout or a move to another sim ends it.
+#[derive(Component, Debug, Clone, Copy)]
+pub(super) struct Power(f32);
+
+/// `!power on`: enough to kill any mob in one hit.
+pub(super) const POWER_ON: f32 = 1_000.0;
+/// The largest `!power` multiplier.
+pub(super) const POWER_MAX: f32 = 1_000_000.0;
+/// `!slay` reaches the mobs this near the GM, in metres.
+const SLAY_REACH_M: f32 = 6.0;
+
 impl SimWorld {
     /// Carries out `command` at `now_ms`. A target this sim does not own gives
     /// [`AdminReply::NotMine`]. `Kick` is the server's: here it is refused.
@@ -121,7 +133,9 @@ impl SimWorld {
                 coins,
                 items,
             } => self.take_goods(*character, *coins, items),
-            AdminAction::Kick { .. } | AdminAction::KickAccount { .. } => AdminReply::Failed {
+            AdminAction::Kick { .. }
+            | AdminAction::KickAccount { .. }
+            | AdminAction::TakeOverCharacter { .. } => AdminReply::Failed {
                 reason: "a kick is the server loop's".to_owned(),
             },
         }
@@ -152,6 +166,83 @@ impl SimWorld {
         self.world
             .get::<Player>(target)
             .map(|player| player.connection.clone())
+    }
+
+    /// Undying (T473): `!power` on the player with entity number `entity`.
+    pub(super) fn set_power(&mut self, entity: u64, multiplier: Option<f32>) -> Vec<String> {
+        let Some(target) = self.player_by_number(entity) else {
+            return vec!["That player is not on this server.".to_owned()];
+        };
+        let mut player = self.world.entity_mut(target);
+        match multiplier {
+            Some(multiplier) => {
+                player.insert(Power(multiplier));
+                tracing::info!(player = entity, multiplier, "GM power on");
+                vec![format!("Power x{multiplier} on (this server only; off at logout).")]
+            }
+            None => {
+                player.remove::<Power>();
+                vec!["Power off.".to_owned()]
+            }
+        }
+    }
+
+    /// Undying (T473): hit `amount` of attacker `attacker` on a mob, times its `!power`.
+    pub(super) fn powered_hit(&mut self, attacker: u64, amount: u32) -> u32 {
+        let Some(power) = self
+            .player_by_number(attacker)
+            .and_then(|entity| self.world.get::<Power>(entity).copied())
+        else {
+            return amount;
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to u32"
+        )]
+        let powered = (f64::from(amount) * f64::from(power.0)).min(f64::from(u32::MAX)) as u32;
+        powered.max(amount)
+    }
+
+    /// Undying (T473): `!slay`: GM `sender` (number `number`) hits the nearest live mob within
+    /// [`SLAY_REACH_M`] for its whole health. A boss rule or health floor may still hold it.
+    pub(super) fn slay_nearest(
+        &mut self,
+        sender: bevy_ecs::entity::Entity,
+        number: u64,
+        now_ms: u64,
+    ) -> Vec<String> {
+        let Some(at) = self
+            .world
+            .get::<super::Body>(sender)
+            .map(|body| body.motion.position())
+        else {
+            return Vec::new();
+        };
+        let nearest = self
+            .mobs
+            .live_entities()
+            .into_iter()
+            .filter_map(|mob| {
+                let (place, _) = self.mobs.places(mob)?;
+                let (dx, dy, dz) = (place.x - at.x, place.y - at.y, place.z - at.z);
+                let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                (distance <= SLAY_REACH_M && self.mobs.health(mob).is_some_and(|hp| hp > 0))
+                    .then_some((mob, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((mob, _)) = nearest else {
+            return vec![format!("No live mob within {SLAY_REACH_M} m.")];
+        };
+        let health = self.mobs.health(mob).unwrap_or_default();
+        tracing::info!(player = number, mob, "GM slay");
+        match self.apply_hit(mob, number, health, 0, now_ms) {
+            Some(crate::combat::AttackOutcome::Killed { .. }) => vec!["Slain.".to_owned()],
+            _ => vec![format!(
+                "Hit; {} left (a boss rule or health floor held it).",
+                self.mobs.health(mob).unwrap_or_default()
+            )],
+        }
     }
 
     /// True when the player with entity number `entity` takes no damage.
@@ -188,7 +279,7 @@ impl SimWorld {
     /// most [`TELEPORT_FLOOR_BELOW_M`] under it, else the asked height. A point taken from the data can sit just under its floor (live 2026-11-23: Horus's
     /// spawn point in `nw_dungeon_brimstonesands_00` is 0.3 m under the arena floor), and a drop
     /// from there fell through to the floor 61 m below.
-    fn teleport_drop_start(&self, to: Point) -> f32 {
+    pub(super) fn teleport_drop_start(&self, to: Point) -> f32 {
         self.ground
             .floor_at(to.x, to.y, to.z + TELEPORT_FLOOR_ABOVE_M)
             .filter(|floor| *floor > to.z && *floor <= to.z + TELEPORT_FLOOR_ABOVE_M)
@@ -714,6 +805,39 @@ mod tests {
         assert!(health(&mut world) < full);
     }
 
+    /// Undying (T473): `!power` multiplies a player's hits on mobs until it is off; `!slay`
+    /// kills the nearest mob within reach and nothing farther.
+    #[test]
+    fn power_multiplies_hits_on_mobs_and_slay_kills_the_nearest_mob() {
+        use crate::mobs::mob_entity;
+        use crate::world::tests::{join, table, test_spawn, tick};
+
+        const GM: u64 = 7;
+        let mut world = world_with_spawns(vec![test_spawn(5.0)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut world, GM, 3.0);
+        let _ = tick(&mut world, NOW);
+        let mob = mob_entity(0);
+        let full = world.mobs.health(mob).expect("mob");
+        assert!(full > 20, "test mob health {full}");
+        assert_eq!(world.set_power(GM, Some(5.0)).len(), 1);
+        assert!(world.apply_hit(mob, GM, 2, 0, NOW).is_some());
+        assert_eq!(world.mobs.health(mob), Some(full - 10));
+        assert_eq!(world.set_power(GM, None), vec!["Power off.".to_owned()]);
+        assert!(world.apply_hit(mob, GM, 2, 0, NOW).is_some());
+        assert_eq!(world.mobs.health(mob), Some(full - 12));
+        assert_eq!(world.set_power(GM + 1, Some(5.0)).len(), 1, "not here");
+        let gm = world.player_by_number(GM).expect("gm");
+        assert_eq!(world.slay_nearest(gm, GM, NOW), vec!["Slain.".to_owned()]);
+        assert!(world.mobs.health(mob).is_none_or(|health| health == 0));
+        let mut far = world_with_spawns(vec![test_spawn(100.0)]);
+        far.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut far, GM, 3.0);
+        let _ = tick(&mut far, NOW);
+        let gm = far.player_by_number(GM).expect("gm");
+        assert!(far.slay_nearest(gm, GM, NOW)[0].starts_with("No live mob"));
+    }
+
     #[test]
     fn an_unknown_quest_fails_and_another_player_is_not_mine() {
         let mut world = admitted();
@@ -780,12 +904,8 @@ mod tests {
         };
         let mut world = admitted();
         let gear_up = command(AdminAction::GearUp { entity: PLAYER });
-        assert_eq!(
-            world.admin(&gear_up, NOW),
-            AdminReply::Failed {
-                reason: NO_BAG.to_owned()
-            }
-        );
+        // Undying (T390): a player with no archetype pick has an empty bag: nothing to wear.
+        assert_eq!(world.admin(&gear_up, NOW), AdminReply::Done);
         let kits = kits_with(&[(LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee")]);
         world.content = Arc::new(PlayerContent {
             kits: kits.clone(),
@@ -826,9 +946,31 @@ mod tests {
         );
     }
 
+    /// Undying (T390): a character with no archetype pick saved and no saved items arrives
+    /// with an empty bag and nothing worn (the loadbot characters had no gear at all, so no GM
+    /// command could arm them: "the player has no bag", live 2026-12-03).
+    #[test]
+    fn a_character_without_an_archetype_pick_arrives_with_an_empty_bag() {
+        let mut world = admitted();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.backstory, None, "the test player has no pick");
+        let gear = player.gear.as_ref().expect("a bag");
+        assert_eq!(gear.worn_items().len(), 0, "nothing worn");
+        assert_ne!(
+            world.admin(&command(AdminAction::GearUp { entity: PLAYER }), NOW),
+            AdminReply::Failed {
+                reason: NO_BAG.to_owned()
+            }
+        );
+    }
+
     #[test]
     fn a_player_without_a_bag_is_told_apart_from_a_full_bag() {
         let mut world = admitted();
+        // Undying (T390): every arrival has a bag now; a player whose gear is gone has none.
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear = None;
         let reply = world.admin(
             &command(AdminAction::GiveItem {
                 entity: PLAYER,

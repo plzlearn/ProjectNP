@@ -117,6 +117,38 @@ impl Stamina {
         }
     }
 
+    /// Undying: what a sim border crossing carries of it at `now_ms` ([`nw_bus::CrossingState`]).
+    pub(super) fn carried(&self, now_ms: u64) -> nw_bus::CarriedStamina {
+        nw_bus::CarriedStamina {
+            current: self.cur,
+            delay_ms: self.delay_ms,
+            restart_in_ms: self.restart_at_ms.map(|at| at.saturating_sub(now_ms)),
+            regen_starting: self.regen_starting,
+            block_held: self.block_held,
+            regen_held_ms: self
+                .regen_held_until_ms
+                .map(|until| until.saturating_sub(now_ms)),
+        }
+    }
+
+    /// Undying: the stamina a crossing carried, going on at `now_ms`: its delay and holds run
+    /// on, and its client is told nothing (it has it). [`Stamina::restored`] started the regen at
+    /// once and sent `cur` again.
+    pub(super) fn continued(carried: &nw_bus::CarriedStamina, now_ms: u64) -> Self {
+        Self {
+            cur: carried.current.clamp(0.0, MAX_STAMINA),
+            delay_ms: carried.delay_ms,
+            restart_at_ms: carried.restart_in_ms.map(|left| now_ms.saturating_add(left)),
+            last_tick_ms: Some(now_ms),
+            regen_starting: carried.regen_starting,
+            block_held: carried.block_held,
+            regen_held_until_ms: carried
+                .regen_held_ms
+                .map(|left| now_ms.saturating_add(left)),
+            change: StaminaState::default(),
+        }
+    }
+
     /// The stamina now.
     pub(super) const fn current(&self) -> f32 {
         self.cur
@@ -419,5 +451,32 @@ mod tests {
             stamina.current() > 55.0,
             "regen after the release and its delay"
         );
+    }
+
+    /// Undying: a crossing carries the stamina, its delay and the second start of a dodge's
+    /// delay to another sim clock; nothing goes to the client, and the delay runs on.
+    #[test]
+    fn a_crossing_keeps_the_stamina_and_its_delays() {
+        const OTHER_CLOCK: u64 = 900_000;
+        let mut old = Stamina::default();
+        old.tick(NOW, PLAIN_REGEN);
+        assert!(old.dodge(Dodge::Roll, NOW));
+        old.take_change();
+        old.tick(NOW + TICK, PLAIN_REGEN);
+        old.take_change();
+        let mut new = Stamina::continued(&old.carried(NOW + TICK), OTHER_CLOCK);
+        assert_eq!(new.current(), 55.0);
+        assert_eq!(new.take_change(), None, "the client has it");
+        // The dodge's second start comes at the same time after the press on the new clock.
+        let restart = OTHER_CLOCK + DODGE_RESTART_MS - TICK;
+        let now = run(&mut new, OTHER_CLOCK, restart);
+        new.tick(now, PLAIN_REGEN);
+        assert_eq!(new.take_change(), change(None, Some(1.0)), "the second start");
+        assert_eq!(new.current(), 55.0, "no regen in the delay");
+        let mut held = Stamina::default();
+        held.hold_block(true);
+        held.hold_regen_until(NOW + 500);
+        let carried = held.carried(NOW);
+        assert!(carried.block_held && carried.regen_held_ms == Some(500));
     }
 }

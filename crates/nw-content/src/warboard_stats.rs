@@ -30,6 +30,9 @@ use crate::generated::WarboardStatDefinitions;
 
 /// The war board table of Outpost Rush (its game mode row's `WarBoardStatDefinitions`).
 pub const OUTPOST_RUSH_TABLE: &str = "ORWarboardStatDefinitions";
+/// Undying(T250): the war board table of the arena
+/// (`javelindata_pvparenawarboardaggregates.datasheet`).
+pub const PVP_ARENA_TABLE: &str = "PvPArenaWarboardStatDefinitions";
 /// The count of stat slots (`NumStats`).
 pub const STAT_SLOTS: u8 = 58;
 

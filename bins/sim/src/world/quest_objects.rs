@@ -130,6 +130,13 @@ pub(super) struct Strikes {
     input_counter: Option<u16>,
 }
 
+impl Strikes {
+    /// Undying: a sim border carries the newest record read: the taker reads none twice.
+    pub(super) const fn continue_from(&mut self, input_counter: Option<u16>) {
+        self.input_counter = input_counter;
+    }
+}
+
 /// The `POITag`s of the territories `territories`.
 pub(super) fn places<'a>(poi_tags: &'a PoiTags, territories: &[u16]) -> Vec<&'a str> {
     territories
@@ -173,8 +180,12 @@ pub(super) fn with_coins(coins: u64, gained: u64, cap: Option<u64>) -> u64 {
 /// ([`super::rested::RestedPool::take_bonus`]; Observed, retail `Playthrough_Part_02`: every gain
 /// doubled, kills and quests and `Chart_Location`, and the last one +588 = 314 + 274). Every
 /// gain here is a game event's, and no game event that gives experience has `UseRestedExp` 0.
+///
+/// Undying (T125): the share of its held effects (`XPIncreases` `General`: `BlessedXP` 1.0) adds
+/// to the territory share (Inferred: added, under the same one rounding).
 pub(super) fn gain_experience(player: &mut Player, points: u32, xp: &XpMultipliers) {
-    let mut gained = xp.character_gain(points, player.territory_experience_share);
+    let share = player.territory_experience_share + player.effect_experience_share;
+    let mut gained = xp.character_gain(points, share);
     if player.fort_experience_bonus {
         gained = u32::try_from(nw_db::with_bonus(
             u64::from(gained),
@@ -193,6 +204,22 @@ pub(super) fn gain_experience(player: &mut Player, points: u32, xp: &XpMultiplie
 }
 
 impl SimWorld {
+    /// Undying (T125): sets each player's share of its held effects for character experience
+    /// gains ([`gain_experience`]).
+    pub(super) fn tick_experience_boosts(&mut self) {
+        let content = std::sync::Arc::clone(&self.content);
+        let mut query = self.world.query::<&mut Player>();
+        for mut player in query.iter_mut(&mut self.world) {
+            let share = player.status_effects.experience_share(
+                &content.status_effects,
+                nw_content::status_effects::GENERAL_EXPERIENCE,
+            );
+            if player.effect_experience_share != share {
+                player.effect_experience_share = share;
+            }
+        }
+    }
+
     /// The client of player `entity` says it came into territory `territory` (2297), or left it
     /// (6416); the quests' go-to and exit tasks read it at the next tick, and the zone it lies in
     /// is the player's last known zone.
@@ -705,6 +732,29 @@ mod tests {
             before + base + base.min(left),
             "the rest of the pool"
         );
+    }
+
+    /// Undying (T125): a held `BlessedXP` (`General=1.0`) doubles a character experience gain.
+    #[test]
+    fn an_experience_effect_share_raises_the_character_gain() {
+        const POINTS: u32 = 150;
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let xp = world.content.gameplay.xp.clone();
+        let base = xp.character_gain(POINTS, 0.0);
+        let doubled = xp.character_gain(POINTS, 1.0);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.rested = crate::world::rested::RestedPool::default();
+        let before = player.experience;
+        gain_experience(&mut player, POINTS, &xp);
+        assert_eq!(player.experience, before + base);
+        player.effect_experience_share = 1.0;
+        let before = player.experience;
+        gain_experience(&mut player, POINTS, &xp);
+        assert_eq!(player.experience, before + doubled);
     }
 
     /// A journal lore note of build 25810808 and its game event (2 experience points).

@@ -471,6 +471,106 @@ impl TreeDecoder {
         Ok(index)
     }
 
+    /// Node `id`.
+    pub fn node_at(&self, id: NodeId) -> &Node {
+        &self.nodes[id as usize]
+    }
+
+    /// The ids of the child list `children`.
+    pub fn child_list(&self, children: Children) -> &[NodeId] {
+        let first = children.first as usize;
+        &self.child_ids[first..first + children.count as usize]
+    }
+
+    /// The nodes under `root` (itself included, sub-trees too) named `name`, in tree order.
+    pub fn nodes_named(&self, root: NodeId, name: &str) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let node = self.node_at(id);
+            if self.name(node.name) == name && !found.contains(&id) {
+                found.push(id);
+            }
+            let mut next: Vec<NodeId> = node
+                .kind
+                .children()
+                .map(|children| self.child_list(children).to_vec())
+                .unwrap_or_default();
+            next.extend(node.kind.child());
+            stack.extend(next.into_iter().rev());
+        }
+        found
+    }
+
+    /// Nodes under `root` with every shared copy counted.
+    pub fn expanded_count(&self, root: NodeId) -> u32 {
+        let node = self.node_at(root);
+        let below: u32 = node
+            .kind
+            .children()
+            .map(|children| self.child_list(children).to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(node.kind.child())
+            .map(|child| self.expanded_count(child))
+            .sum();
+        below + 1
+    }
+
+    /// Undying: the tree under `root` with each node `swap` names replaced by its new node; the
+    /// parents of a replaced node are copied, every other node is shared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::Full`] when the arena cannot hold the copies.
+    pub fn swap_nodes(
+        &mut self,
+        root: NodeId,
+        swap: &HashMap<NodeId, NodeId>,
+    ) -> Result<NodeId, DecodeError> {
+        let mut done = HashMap::new();
+        self.swapped(root, swap, &mut done)
+    }
+
+    fn swapped(
+        &mut self,
+        id: NodeId,
+        swap: &HashMap<NodeId, NodeId>,
+        done: &mut HashMap<NodeId, NodeId>,
+    ) -> Result<NodeId, DecodeError> {
+        if let Some(new) = swap.get(&id).or_else(|| done.get(&id)) {
+            return Ok(*new);
+        }
+        let mut node = self.node_at(id).clone();
+        let mut changed = false;
+        if let Some(children) = node.kind.children() {
+            let old = self.child_list(children).to_vec();
+            let mut new = Vec::with_capacity(old.len());
+            for child in &old {
+                new.push(self.swapped(*child, swap, done)?);
+            }
+            if new != old {
+                let list = self.intern_children(new)?;
+                if let Some(slot) = node.kind.children_mut() {
+                    *slot = list;
+                }
+                changed = true;
+            }
+        }
+        if let Some(child) = node.kind.child() {
+            let new = self.swapped(child, swap, done)?;
+            if new != child {
+                if let Some(slot) = node.kind.child_mut() {
+                    *slot = Some(new);
+                }
+                changed = true;
+            }
+        }
+        let out = if changed { self.intern_node(node)? } else { id };
+        done.insert(id, out);
+        Ok(out)
+    }
+
     /// The literal of an element outside a tree (a slice field): a primitive, or a
     /// `BehaviorParameter` or `AZStd::any` that holds one.
     ///

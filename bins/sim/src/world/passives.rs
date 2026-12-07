@@ -32,25 +32,37 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::{
-    Condition, CooldownScope, Effect, EffectMatch, PassiveAbilities, PassiveAbility, Side, Trigger,
-    Vital,
+    Condition, CooldownScope, Effect, EffectMatch, PassiveAbilities, PassiveAbility, Side,
+    TRACKED_ATTACK_MS, Trigger, Vital,
 };
 use nw_content::status_effects::{RowKey, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::EquipLoad;
 
-use super::abilities::held_abilities;
+use super::abilities::held_abilities_scaled;
 use super::attack::Vitals;
 use super::gear::Gear;
-use super::status_effects::StatusEffects;
+use super::status_effects::{Application, StatusEffects};
 use super::{Body, Player, SimWorld};
 use crate::mobs::spawn_index;
 use crate::player_content::PlayerContent;
 
 /// The vitals category of every player (`VitalsCategories` of `Player`), lowercase.
 const PLAYER_CATEGORY: &str = "player";
-/// The potency of an effect a passive applies.
-const PASSIVE_POTENCY: f64 = 1.0;
+/// Undying (perks1): the coefficient of a damage-based effect's hit when neither an override
+/// row nor the event's hit row names one (Inferred: the plain weapon hit).
+const PLAIN_COEFFICIENT: f64 = 1.0;
+/// Undying (perks1): what an up block runs (`InAction` `Block_UpperBody`; `InSequence`
+/// `Block_UpperBody_Raise,Block_UpperBody`).
+const BLOCK_ACTIVITY: [&str; 2] = ["block_upperbody", "block_upperbody_raise"];
+/// Undying (perks1): what a dodge roll runs (`InAction` `Dodge`; `InSequence`
+/// `Dodge_Roll,Dodge_Roll_Fast,Dodge_Roll_Slow`).
+const DODGE_ACTIVITY: [&str; 1] = ["dodge"];
+/// Undying (perks1): the effect category of grit.
+const GRIT_CATEGORY: &str = "Grit";
+/// Undying (perks1): the least multiple of a hit's threat (Read: the threat perks' texts, "Max 99%
+/// from all sources").
+const MIN_THREAT_SCALE: f64 = 0.01;
 /// The copies of a helper ability: one with its helped ability.
 const ONE_HELPER: u32 = 1;
 /// An `ExcludeFromGameModes` entry that names every mutated instance.
@@ -100,6 +112,16 @@ pub(super) struct PassiveEvent<'a> {
     pub(super) mutated: bool,
     /// What the event applied or used.
     pub(super) cause: EventCause,
+    /// Undying (perks1): the holder's running actions and fragments, lowercase
+    /// ([`Condition::Activity`]).
+    pub(super) activity: Vec<String>,
+    /// Undying (perks1): grit is on for the holder, and for the other side (`None`: unknown).
+    pub(super) grit: (bool, Option<bool>),
+    /// Undying (perks1): the holder's weapon is out ([`Condition::Unsheathed`]).
+    pub(super) unsheathed: bool,
+    /// Undying (perks1): the multiple of the numbers of each held ability whose multiple is not
+    /// 1, by lowercase id ([`Fired::scale`]).
+    pub(super) scales: HashMap<String, f64>,
 }
 
 /// What an event applied or used, for the rows that name it.
@@ -118,9 +140,32 @@ pub(super) struct EventCause {
 pub(super) struct PassiveReady {
     /// Server time from which each ability (lowercase id) fires again.
     ready_ms: HashMap<String, u64>,
+    /// Undying (perks1): the attack each tracking ability (lowercase id) counts hits of: its
+    /// first counted hit's time and the hits counted ([`PassiveAbility::tracked_hits`]). A
+    /// crossing does not carry it.
+    tracked: HashMap<String, (u64, u32)>,
 }
 
 impl PassiveReady {
+    /// Undying: the waits a sim border carries (server ms).
+    pub(super) fn carried(&self) -> Vec<(String, u64)> {
+        let mut ready: Vec<(String, u64)> = self
+            .ready_ms
+            .iter()
+            .map(|(id, at)| (id.clone(), *at))
+            .collect();
+        ready.sort_unstable();
+        ready
+    }
+
+    /// Undying: the taker's waits from `carried`.
+    pub(super) fn continued(carried: &[(String, u64)]) -> Self {
+        Self {
+            ready_ms: carried.iter().cloned().collect(),
+            tracked: HashMap::new(),
+        }
+    }
+
     fn ready(&self, id: &str, now_ms: u64) -> bool {
         self.ready_ms
             .get(&id.to_lowercase())
@@ -132,6 +177,34 @@ impl PassiveReady {
             self.ready_ms
                 .insert(ability.id.to_lowercase(), now_ms + ability.cooldown_ms);
         }
+        if ability.tracked_hits.is_some() {
+            let next = self.hit_count(ability, now_ms);
+            let started = self
+                .tracked
+                .get(&ability.id.to_lowercase())
+                .filter(|_| next > 1)
+                .map_or(now_ms, |(started, _)| *started);
+            self.tracked
+                .insert(ability.id.to_lowercase(), (started, next));
+        }
+    }
+
+    /// Undying (perks1): the count a hit of `ability` at `now_ms` has in its attack: 1 for the
+    /// first, or for one after [`TRACKED_ATTACK_MS`].
+    fn hit_count(&self, ability: &PassiveAbility, now_ms: u64) -> u32 {
+        self.tracked
+            .get(&ability.id.to_lowercase())
+            .filter(|(started, _)| now_ms.saturating_sub(*started) < TRACKED_ATTACK_MS)
+            .map_or(1, |(_, counted)| counted + 1)
+    }
+
+    /// Undying (perks1): whether a hit at `now_ms` is within `ability`'s tracked hits.
+    fn within_tracked(&self, ability: &PassiveAbility, now_ms: u64) -> bool {
+        ability
+            .tracked_hits
+            .is_none_or(|(compare, hits)| {
+                compare.holds(f64::from(self.hit_count(ability, now_ms)), f64::from(hits))
+            })
     }
 }
 
@@ -140,6 +213,15 @@ impl PassiveReady {
 pub(super) struct Fired<'a> {
     pub(super) ability: &'a PassiveAbility,
     pub(super) copies: u32,
+    /// Undying (perks1): the multiple of its numbers (a perk's gear score potency).
+    pub(super) scale: f64,
+}
+
+impl Fired<'_> {
+    /// Undying (perks1): what its numbers are multiplied by: its copies times its scale.
+    pub(super) fn weight(&self) -> f64 {
+        f64::from(self.copies) * self.scale
+    }
 }
 
 /// Where a hit met its target: on the head (a ranged head shot), from behind.
@@ -176,14 +258,21 @@ pub(super) struct HitMods {
     pub(super) headshot_share: f64,
     /// A share added to the holder's hit from behind.
     pub(super) behind_share: f64,
+    /// Undying (perks1): a share added to the holder's heal ([`Effect::HealShare`]).
+    pub(super) heal_share: f64,
+    /// Undying (perks1): the share of the target's armor the holder's hit ignores
+    /// ([`Effect::ArmorPenetration`]).
+    pub(super) armor_penetration: f64,
+    /// Undying (perks1): a share added to the threat of the holder's hit ([`Effect::Threat`]).
+    pub(super) threat_share: f64,
 }
 
 impl HitMods {
     /// The changes of the hit-changing effects of `fired`.
     pub(super) fn of(fired: &[Fired<'_>]) -> Self {
         let mut mods = Self::default();
-        for Fired { ability, copies } in fired {
-            let copies = f64::from(*copies);
+        for fired in fired {
+            let (ability, copies) = (fired.ability, fired.weight());
             for effect in &ability.effects {
                 match effect {
                     Effect::DamageShare(share) => mods.damage_share += share * copies,
@@ -192,6 +281,9 @@ impl HitMods {
                     Effect::CritDamage(damage) => mods.crit_damage += damage * copies,
                     Effect::HeadshotShare(share) => mods.headshot_share += share * copies,
                     Effect::BehindShare(share) => mods.behind_share += share * copies,
+                    Effect::HealShare(share) => mods.heal_share += share * copies,
+                    Effect::ArmorPenetration(share) => mods.armor_penetration += share * copies,
+                    Effect::Threat(share) => mods.threat_share += share * copies,
                     _ => {}
                 }
             }
@@ -211,6 +303,19 @@ impl HitMods {
         };
         let behind = if aim.behind { self.behind_share } else { 0.0 };
         self.damage_share + headshot + behind
+    }
+
+    /// Undying (perks1): the multiple of the target's armor against the holder's hit with these
+    /// and `crit` (its crit's mods): one less their armor penetration, at least 0.
+    pub(super) fn armor_scale_with(self, crit: Self) -> f64 {
+        (1.0 - self.armor_penetration - crit.armor_penetration).max(0.0)
+    }
+
+    /// Undying (perks1): the multiple of the threat of the holder's hit with these and `crit`
+    /// (its crit's mods): one plus their threat shares, at least [`MIN_THREAT_SCALE`] ("Max 99%
+    /// from all sources").
+    pub(super) fn threat_scale_with(self, crit: Self) -> f64 {
+        (1.0 + self.threat_share + crit.threat_share).max(MIN_THREAT_SCALE)
     }
 
     /// The multiple of a hit on the holder.
@@ -257,6 +362,7 @@ pub(super) fn fired<'a>(
                     .iter()
                     .any(|trigger| ability.fired_by(*trigger))
                 && ready.ready(&ability.id, now_ms)
+                && ready.within_tracked(ability, now_ms)
                 && ability
                     .requires
                     .iter()
@@ -268,6 +374,7 @@ pub(super) fn fired<'a>(
             fires.then(|| Fired {
                 ability,
                 copies: copies[id].min(ability.stack_max),
+                scale: event.scales.get(id.as_str()).copied().unwrap_or(1.0),
             })
         })
         .collect()
@@ -372,6 +479,15 @@ fn holds(
             .cause
             .performed
             .is_some_and(|ability| abilities.contains(&ability)),
+        // Either list may name what runs (Inferred: the rows name an action and its
+        // fragment; the times are not checked).
+        Condition::Activity { actions, sequences } => event
+            .activity
+            .iter()
+            .any(|name| actions.contains(name) || sequences.contains(name)),
+        Condition::Grit(Side::Holder) => event.grit.0,
+        Condition::Grit(Side::Other) => event.grit.1.unwrap_or(false),
+        Condition::Unsheathed => event.unsheathed,
     }
 }
 
@@ -383,6 +499,33 @@ const fn equip_load_name(load: EquipLoad) -> &'static str {
         EquipLoad::Slow => "Slow",
         EquipLoad::Overburdened => "Overburdened",
     }
+}
+
+/// Undying (perks1): whether `effects` hold an effect of the `Grit` category.
+fn has_grit_effect(effects: &StatusEffects, rules: &StatusEffectRules) -> bool {
+    effects.stacks_of(rules, &EffectMatch::Categories(vec![GRIT_CATEGORY.to_owned()]), None) > 0
+}
+
+/// Undying (perks1): the hit whose share the damage-based effects (`HealthModifierDamageBased`)
+/// that `ability` applies take each tick: the holder's weapon damage `weapon_base` times the
+/// `DmgCoef` of the ability's `StatusEffectDamageTableRowOverride` row, else of the event's
+/// own hit row (`event_coefficient`), else 1. Before, a passive applied them with no hit, and
+/// its bleeds, burns and heals over time changed no health. Inferred from the data: 105 rows
+/// name an override, 86 of them `Common_DamageOverTime_Override*` (`DmgCoef` 1); retail's
+/// attribute scaling of the base is not in it.
+fn effect_hit_amount(
+    book: &PassiveAbilities,
+    ability: &PassiveAbility,
+    weapon_base: f64,
+    event_coefficient: Option<f64>,
+) -> f64 {
+    let coefficient = ability
+        .effect_row
+        .and_then(|row| book.hit_by_name(row))
+        .and_then(|hit| hit.coefficient)
+        .or(event_coefficient)
+        .unwrap_or(PLAIN_COEFFICIENT);
+    weapon_base * coefficient
 }
 
 /// The CRC-32s of the lowercase ability ids of the cooldowns of the ability lists of weapon item
@@ -400,6 +543,8 @@ fn weapon_cooldowns(data: &CombatData, item: &str) -> HashSet<u32> {
 struct PlayerFacts<'a> {
     view: SideView,
     abilities: Vec<&'a str>,
+    /// Undying (perks1): [`PassiveEvent::scales`].
+    scales: HashMap<String, f64>,
     weapon_tags: Vec<String>,
     equip_load: Option<EquipLoad>,
 }
@@ -427,7 +572,7 @@ impl SimWorld {
             )),
             categories: vec![PLAYER_CATEGORY.to_owned()],
         };
-        let abilities = held_abilities(
+        let scaled = held_abilities_scaled(
             (
                 &player.masteries,
                 player.gear.as_ref(),
@@ -436,6 +581,14 @@ impl SimWorld {
             ),
             content,
         );
+        let mut scales: HashMap<String, f64> = HashMap::new();
+        for (ability, scale) in &scaled {
+            if (*scale - 1.0).abs() > f64::EPSILON {
+                let entry = scales.entry(ability.to_lowercase()).or_insert(*scale);
+                *entry = entry.max(*scale);
+            }
+        }
+        let abilities = scaled.into_iter().map(|(ability, _)| ability).collect();
         let weapon_tags = player
             .gear
             .as_ref()
@@ -445,6 +598,7 @@ impl SimWorld {
         Some(PlayerFacts {
             view,
             abilities,
+            scales,
             weapon_tags,
             equip_load: player.status_effects.equip_load(),
         })
@@ -508,6 +662,70 @@ impl SimWorld {
 
     /// The distance in the ground plane between player `entity` and the other side `other` of
     /// an event (Inferred: the data's distances are a few metres, as reaches are).
+    /// Undying (perks1): what player `entity` runs, lowercase: the running actions and
+    /// fragments of its weapon's and heart rune's lists, `block_upperbody` while its block is
+    /// up, and `dodge` for a hit its dodge's invulnerable time took (`triggers`; Inferred: the
+    /// 18 rows with `InAction` `Dodge` fire on `OnHitTakenWhileInvulnerable`).
+    fn player_activity(&self, entity: Entity, triggers: &[Trigger]) -> Vec<String> {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return Vec::new();
+        };
+        let data = &self.combat.data;
+        let lists: Vec<_> = player
+            .gear
+            .as_ref()
+            .into_iter()
+            .flat_map(|gear| {
+                gear.main_weapon()
+                    .map(|(item, _)| item)
+                    .into_iter()
+                    .chain(gear.worn_item(nw_messages::paperdoll::slot::HEART_GEM))
+            })
+            .flat_map(|item| data.ability_lists_of_item(item))
+            .collect();
+        let mut activity = player.abilities.activity(&lists);
+        if self
+            .world
+            .get::<Vitals>(entity)
+            .is_some_and(Vitals::blocking)
+        {
+            activity.extend(BLOCK_ACTIVITY.iter().map(|name| (*name).to_owned()));
+        }
+        if triggers.contains(&Trigger::HitTakenWhileInvulnerable) {
+            activity.extend(DODGE_ACTIVITY.iter().map(|name| (*name).to_owned()));
+        }
+        activity
+    }
+
+    /// Undying (perks1): whether player `entity` has grit on at `now_ms`: its playing attack's
+    /// grit window, or an effect of the `Grit` category (`PotionGritT5`,
+    /// `Hatchet_Berserk_Uninterruptible`: every effect of the category is `Uninterruptible`
+    /// too).
+    fn player_grit(&self, entity: Entity, now_ms: u64) -> bool {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return false;
+        };
+        player
+            .attack_playing
+            .as_ref()
+            .is_some_and(|playing| playing.grit_on(now_ms))
+            || has_grit_effect(&player.status_effects, &self.content.status_effects)
+    }
+
+    /// Undying (perks1): whether the other side `other` has grit on: a player as
+    /// [`Self::player_grit`], a mob of this sim by its `Grit` effects (a mob's attack grit is not
+    /// read); `None` for a side this sim does not hold.
+    fn other_grit(&self, other: u64, now_ms: u64) -> Option<bool> {
+        if spawn_index(other).is_some() {
+            self.mobs.get(other)?;
+            return Some(self.mob_effects.get(&other).is_some_and(|effects| {
+                has_grit_effect(effects, &self.content.status_effects)
+            }));
+        }
+        let entity = self.player_entity(other)?;
+        Some(self.player_grit(entity, now_ms))
+    }
+
     fn distance_to_other(&self, entity: Entity, other: u64) -> f32 {
         let place = |entity: Entity| {
             self.world
@@ -557,6 +775,16 @@ impl SimWorld {
             game_mode: self.instance_run.as_ref().map(|run| run.game_mode()),
             mutated: self.instance_mutation().is_some(),
             cause,
+            activity: self.player_activity(entity, triggers),
+            grit: (
+                self.player_grit(entity, now_ms),
+                self.other_grit(mob, now_ms),
+            ),
+            unsheathed: player
+                .gear
+                .as_ref()
+                .is_some_and(|gear| gear.drawn().is_some()),
+            scales: facts.scales,
         };
         fired(
             &content.passive_abilities,
@@ -646,9 +874,21 @@ impl SimWorld {
             return;
         };
         let by_holder = triggers.iter().any(|trigger| trigger.by_holder());
+        // Undying (perks1): the base of the damage-based effects the passives apply.
+        let weapon_base = self.spell_heal_base(entity);
+        let event_coefficient = row
+            .filter(|_| by_holder)
+            .and_then(|row| content.passive_abilities.hit(row))
+            .and_then(|hit| hit.coefficient);
         let mut knockback_m = 0.0;
-        for Fired { ability, copies } in &fired {
-            let copies_f = f64::from(*copies);
+        for fired_one in &fired {
+            let (ability, copies_f) = (fired_one.ability, fired_one.weight());
+            let effect_amount = effect_hit_amount(
+                &content.passive_abilities,
+                ability,
+                weapon_base,
+                event_coefficient,
+            );
             for effect in &ability.effects {
                 match effect {
                     Effect::Knockback(metres) => {
@@ -662,11 +902,11 @@ impl SimWorld {
                     } => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                             for id in ids {
-                                player.status_effects.add_by_id(
+                                player.status_effects.add_spell_effect(
                                     rules,
                                     id,
-                                    PASSIVE_POTENCY,
                                     number,
+                                    effect_amount,
                                     server_ms,
                                 );
                             }
@@ -676,6 +916,17 @@ impl SimWorld {
                         side: Side::Other,
                         ids,
                     } => {
+                        // Undying (perks1): the holder's abilities change what it puts on.
+                        let scales: Vec<f64> = ids
+                            .iter()
+                            .map(|id| {
+                                rules.by_id(id).map_or(1.0, |rule| {
+                                    self.world.get::<Player>(entity).map_or(1.0, |player| {
+                                        player.status_effects.outgoing_duration_scale(rule)
+                                    })
+                                })
+                            })
+                            .collect();
                         let effects = if spawn_index(mob).is_some() {
                             self.mobs
                                 .get(mob)
@@ -689,14 +940,59 @@ impl SimWorld {
                         let Some(effects) = effects else {
                             continue;
                         };
-                        for id in ids {
-                            effects.add_by_id(rules, id, PASSIVE_POTENCY, number, server_ms);
+                        for (id, duration_scale) in ids.iter().zip(scales) {
+                            let application = Application {
+                                hit_amount: effect_amount,
+                                duration_scale,
+                                ..Application::plain(number)
+                            };
+                            effects.add_named(rules, id, application, server_ms);
                         }
                     }
-                    Effect::RemoveOwn(ids) => {
+                    Effect::OwnDurations {
+                        categories,
+                        share,
+                        seconds,
+                    } => {
+                        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                            player.status_effects.change_time_left(
+                                rules,
+                                categories,
+                                (share * copies_f, seconds * copies_f),
+                                None,
+                                server_ms,
+                            );
+                        }
+                    }
+                    Effect::OtherDurations {
+                        names,
+                        share,
+                        seconds,
+                        owned,
+                    } => {
+                        let effects = if spawn_index(mob).is_some() {
+                            self.mob_effects.get_mut(&mob)
+                        } else {
+                            self.player_entity(mob)
+                                .and_then(|other| self.world.get_mut::<Player>(other))
+                                .map(|player| &mut player.into_inner().status_effects)
+                        };
+                        if let Some(effects) = effects {
+                            effects.change_time_left(
+                                rules,
+                                names,
+                                (share * copies_f, seconds * copies_f),
+                                owned.then_some(number),
+                                server_ms,
+                            );
+                        }
+                    }
+                    Effect::RemoveOwn { ids, stacks } => {
                         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                             for id in ids {
-                                player.status_effects.remove(lowercase_crc32(id));
+                                player
+                                    .status_effects
+                                    .remove_stacks(lowercase_crc32(id), *stacks);
                             }
                         }
                     }
@@ -740,6 +1036,9 @@ impl SimWorld {
                         }
                     }
                     Effect::DamageShare(_)
+                    | Effect::HealShare(_)
+                    | Effect::ArmorPenetration(_)
+                    | Effect::Threat(_)
                     | Effect::TakenShare(_)
                     | Effect::CritChance(_)
                     | Effect::CritDamage(_)
@@ -792,6 +1091,28 @@ impl SimWorld {
         self.run_own_passives(entity, (trigger, cause), now_ms);
     }
 
+    /// Undying (perks1): the multiple of the heal player number `healer` gives player number
+    /// `target` at `now_ms` that its `OnHealed` passives add (`HealScalingValueMultiplier`:
+    /// Blessed, Savior); 1 for a heal of itself, as no `OnHealed` fires for one
+    /// ([`SimWorld::healed_passives`]).
+    pub(super) fn passive_heal_scale(&self, healer: u64, target: u64, now_ms: u64) -> f64 {
+        if healer == target {
+            return 1.0;
+        }
+        let Some(entity) = self.player_entity(healer) else {
+            return 1.0;
+        };
+        let content = Arc::clone(&self.content);
+        let mods = HitMods::of(&self.fired_on_player(
+            &content,
+            (entity, target),
+            (&[Trigger::Healed], EventCause::default()),
+            (None, true),
+            now_ms,
+        ));
+        (1.0 + mods.heal_share).max(0.0)
+    }
+
     /// The heal of `healed` points that player `healer` gave player `target` at `now_ms` fires
     /// the healer's `OnHealed` passives, the target being the other side. Observed
     /// (`general-other-01`, findings 2026-10-31 ability use wire): retail sent the healer a
@@ -836,6 +1157,55 @@ impl SimWorld {
                 };
                 self.run_own_passives(entity, (Trigger::StatusEffectApplied, cause), now_ms);
             }
+        }
+    }
+
+    /// Undying (perks1): the multiple the abilities of player number `source` give the
+    /// duration of effect `crc` it puts on another; 1 for a mob or a player not here.
+    pub(super) fn outgoing_duration_scale(&self, source: u64, crc: u32) -> f64 {
+        let Some(rule) = self.content.status_effects.get(crc) else {
+            return 1.0;
+        };
+        if spawn_index(source).is_some() {
+            return 1.0;
+        }
+        self.player_entity(source)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map_or(1.0, |player| {
+                player.status_effects.outgoing_duration_scale(rule)
+            })
+    }
+
+    /// Undying (perks1): reads again the lasting mods of each player's held abilities whose
+    /// read is due ([`StatusEffects::ability_mods_due`]): their duration shares
+    /// ([`nw_content::attribute_bonuses::DurationMods`]) and max health share. Run before the max
+    /// health.
+    pub(super) fn refresh_ability_mods(&mut self) {
+        let content = Arc::clone(&self.content);
+        let now_ms = self.server_ms;
+        let mut query = self.world.query::<&mut Player>();
+        for mut player in query.iter_mut(&mut self.world) {
+            if !player.status_effects.ability_mods_due(now_ms) {
+                continue;
+            }
+            let player = &mut *player;
+            let mods = {
+                let scaled = held_abilities_scaled(
+                    (
+                        &player.masteries,
+                        player.gear.as_ref(),
+                        &player.attributes,
+                        &player.status_effects,
+                    ),
+                    &content,
+                );
+                let bonuses = &content.attribute_bonuses;
+                (
+                    bonuses.durations_of_scaled(scaled.iter().copied()),
+                    bonuses.stats_of_scaled(scaled.iter().copied()).max_health,
+                )
+            };
+            player.status_effects.set_ability_mods(mods, now_ms);
         }
     }
 
@@ -935,7 +1305,56 @@ mod tests {
             game_mode: None,
             mutated: false,
             cause: EventCause::default(),
+            activity: Vec::new(),
+            grit: (false, None),
+            unsheathed: true,
+            scales: HashMap::new(),
         }
+    }
+
+    /// Undying (perks1): an action window holds while the action or its fragment runs, and
+    /// a grit condition while that side's grit is on.
+    #[test]
+    fn an_action_window_and_grit_hold_by_the_event() {
+        let rows = [
+            row(serde_json::json!({
+                "ability_id": "Gavel",
+                "on_hit": true,
+                "in_action": "Ability_WarHammer_MightyGavel",
+                "in_sequence": "Ability_WarHammer_MightyGavel",
+                "base_damage": 0.1
+            })),
+            row(serde_json::json!({
+                "ability_id": "Grit",
+                "on_hit": true,
+                "has_grit_active": true,
+                "base_damage": 0.1
+            })),
+            row(serde_json::json!({
+                "ability_id": "VsGrit",
+                "on_hit": true,
+                "target_has_grit_active": true,
+                "base_damage": 0.1
+            })),
+        ];
+        let book = PassiveAbilities::build(&rows, []);
+        let ready = PassiveReady::default();
+        let held = ["Gavel", "Grit", "VsGrit"];
+        let mut hit = event(&[Trigger::Hit], 1.0);
+        assert!(fired_ids(&book, &held, &ready, &hit).is_empty());
+        hit.activity = vec!["ability_warhammer_mightygavel".to_owned()];
+        hit.grit = (true, None);
+        assert_eq!(
+            fired_ids(&book, &held, &ready, &hit),
+            [("Gavel".to_owned(), 1), ("Grit".to_owned(), 1)],
+            "an unknown other side has no grit"
+        );
+        hit.activity.clear();
+        hit.grit = (false, Some(true));
+        assert_eq!(
+            fired_ids(&book, &held, &ready, &hit),
+            [("VsGrit".to_owned(), 1)]
+        );
     }
 
     fn fired_ids(
@@ -955,6 +1374,41 @@ mod tests {
         .into_iter()
         .map(|fired| (fired.ability.id.clone(), fired.copies))
         .collect()
+    }
+
+    /// Undying (perks1): an `EquipWhenUnsheathed` row fires only with the weapon out.
+    #[test]
+    fn an_unsheathed_row_needs_the_weapon_out() {
+        let rows = [row(serde_json::json!({
+            "ability_id": "Passive_Sword_Defender_DmgOnFinal_Helper",
+            "equip_when_unsheathed": true,
+            "on_hit": true,
+            "base_damage": 0.1
+        }))];
+        let book = PassiveAbilities::build(&rows, []);
+        let held = ["Passive_Sword_Defender_DmgOnFinal_Helper"];
+        let mut hit = event(&[Trigger::Hit], 1.0);
+        assert_eq!(fired_ids(&book, &held, &PassiveReady::default(), &hit).len(), 1);
+        hit.unsheathed = false;
+        assert!(fired_ids(&book, &held, &PassiveReady::default(), &hit).is_empty());
+    }
+
+    /// Undying (perks1): a perk's ability counts its numbers times its gear score potency.
+    #[test]
+    fn a_scaled_ability_weighs_its_copies_times_its_scale() {
+        let book = book();
+        let mut hit = event(&[Trigger::Hit], 0.2);
+        hit.scales.insert(EXECUTE.to_lowercase(), 1.5);
+        let fired = fired(
+            &book,
+            &[EXECUTE, EXECUTE],
+            &PassiveReady::default(),
+            &hit,
+            (&StatusEffectRules::default(), (None, None)),
+            NOW,
+        );
+        assert!((fired[0].weight() - 3.0).abs() < 1e-9);
+        assert!((HitMods::of(&fired).damage_share - 0.3).abs() < 1e-9);
     }
 
     #[test]
@@ -1029,9 +1483,26 @@ mod tests {
         let mods = HitMods::of(&[Fired {
             ability: execute,
             copies: 2,
+            scale: 1.0,
         }]);
         assert!((mods.damage_share - 0.2).abs() < 1e-9);
         assert!((mods.dealt_share_for(HitAim::default()) - 0.2).abs() < 1e-9);
+        let pierce = HitMods {
+            armor_penetration: 0.3,
+            ..HitMods::default()
+        };
+        assert!((pierce.armor_scale_with(pierce) - 0.4).abs() < 1e-9, "Undying (perks1)");
+        assert!((pierce.armor_scale_with(HitMods::default()) - 0.7).abs() < 1e-9);
+        let threat = HitMods {
+            threat_share: 1.5,
+            ..HitMods::default()
+        };
+        assert!((threat.threat_scale_with(HitMods::default()) - 2.5).abs() < 1e-9);
+        let calm = HitMods {
+            threat_share: -0.7,
+            ..HitMods::default()
+        };
+        assert!((calm.threat_scale_with(calm) - MIN_THREAT_SCALE).abs() < 1e-9, "max 99%");
         let aimed = HitMods {
             headshot_share: 0.1,
             behind_share: 0.3,
@@ -1060,5 +1531,82 @@ mod tests {
         let mut remote = event(&[Trigger::Hit], 0.2);
         remote.other = None;
         assert!(fired_ids(&book, &[EXECUTE], &PassiveReady::default(), &remote).is_empty());
+    }
+
+    /// Undying: a sim border carries the passives' waits.
+    /// Undying (perks1): an applied DoT takes its override row's share of the weapon damage,
+    /// else the event hit row's, else the plain weapon damage.
+    #[test]
+    fn an_applied_effect_takes_its_hit_from_the_override_row_else_the_event() {
+        use nw_content::passive_abilities::HitTraits;
+        let rows = [
+            row(serde_json::json!({
+                "ability_id": "Override",
+                "on_hit": true,
+                "status_effect_damage_table_row_override": "Common_DamageOverTime_Override",
+                "other_apply_status_effect": "Bleed"
+            })),
+            row(serde_json::json!({
+                "ability_id": "Plain",
+                "on_hit": true,
+                "other_apply_status_effect": "Bleed"
+            })),
+        ];
+        let hit = |coefficient| HitTraits {
+            coefficient: Some(coefficient),
+            ..HitTraits::default()
+        };
+        let book = PassiveAbilities::build(
+            &rows,
+            [("DamageTable", "Common_DamageOverTime_Override", hit(0.5))],
+        );
+        let ability = |id| book.get(id).expect("ability");
+        assert!((effect_hit_amount(&book, ability("Override"), 200.0, Some(1.5)) - 100.0).abs() < 1e-9);
+        assert!((effect_hit_amount(&book, ability("Plain"), 200.0, Some(1.5)) - 300.0).abs() < 1e-9);
+        assert!((effect_hit_amount(&book, ability("Plain"), 200.0, None) - 200.0).abs() < 1e-9);
+    }
+
+    /// Undying (perks1): `PassiveRapier02` cuts cooldowns on the first five hits of an attack
+    /// only; a hit after the attack's window counts from one again.
+    #[test]
+    fn tracked_hits_fire_up_to_their_count_per_attack() {
+        let rows = [row(serde_json::json!({
+            "ability_id": "PassiveRapier02",
+            "on_hit": true,
+            "track_hit_count": true,
+            "number_of_tracked_hits": 2,
+            "number_of_hits_comparison_type": "LessthanOrEqual&#160;",
+            "stamina": 5
+        }))];
+        let book = PassiveAbilities::build(&rows, []);
+        let ability = book.get("PassiveRapier02").expect("ability");
+        assert!(ability.unread_conditions.is_empty());
+        let mut ready = PassiveReady::default();
+        let hit = event(&[Trigger::Hit], 1.0);
+        let fires_at = |ready: &PassiveReady, now: u64| {
+            !fired(
+                &book,
+                &["PassiveRapier02"],
+                ready,
+                &hit,
+                (&StatusEffectRules::default(), (None, None)),
+                now,
+            )
+            .is_empty()
+        };
+        assert!(fires_at(&ready, NOW));
+        ready.fired(ability, NOW);
+        assert!(fires_at(&ready, NOW + 10), "the second hit");
+        ready.fired(ability, NOW + 10);
+        assert!(!fires_at(&ready, NOW + 20), "the third hit of the attack");
+        assert!(fires_at(&ready, NOW + TRACKED_ATTACK_MS), "a new attack");
+    }
+
+    #[test]
+    fn a_crossing_keeps_the_passive_waits() {
+        let mut old = PassiveReady::default();
+        old.ready_ms.insert("a".to_owned(), 9_000);
+        old.ready_ms.insert("b".to_owned(), 12_000);
+        assert_eq!(PassiveReady::continued(&old.carried()), old);
     }
 }

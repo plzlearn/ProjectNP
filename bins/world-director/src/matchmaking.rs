@@ -133,7 +133,7 @@ impl MatchSettings {
     /// Outpost Rush's rules with `match_size` players and the accept window `accept_timeout`:
     /// one healer per group of a team.
     pub fn outpost_rush(match_size: u32, accept_timeout: Duration) -> Self {
-        let team_size = usize::try_from(match_size / TEAMS).unwrap_or(usize::MAX);
+        let team_size = usize::try_from(match_size.div_ceil(TEAMS)).unwrap_or(usize::MAX);
         Self {
             match_size,
             teams: TEAMS,
@@ -184,6 +184,14 @@ impl MatchSettings {
             max_healers_per_team: RANDOM_DUNGEON_MAX_HEALERS,
         }
     }
+
+    /// These rules with the fill wait `fill_wait` (Undying `small_group_entry`: an expedition
+    /// queue forms with the players found).
+    #[must_use]
+    pub const fn with_fill_wait(mut self, fill_wait: Option<Duration>) -> Self {
+        self.fill_wait = fill_wait;
+        self
+    }
 }
 
 /// The rules of every game mode of the queue.
@@ -209,6 +217,8 @@ impl QueueRules {
             CAPTURE_THE_FLAG_GAME_MODE => &self.capture_the_flag,
             CATACOMBS_GAME_MODE => &self.catacombs,
             RANDOM_DUNGEON_GAME_MODE => &self.random_dungeon,
+            // A chosen expedition (its own game mode id) forms as the random one does.
+            id if id.starts_with(RANDOM_DUNGEON_GAME_MODE) => &self.random_dungeon,
             _ => &self.arena,
         }
     }
@@ -328,7 +338,14 @@ pub struct Matchmaker {
     proposals: Vec<Proposal>,
     /// Unix ms of the first step that saw each queued player.
     waiting_since: HashMap<Uuid, u64>,
+    /// Undying: the game modes whose last match could not open, with the Unix ms they may form
+    /// again (T347: with no free instance sim the same players formed a match once a second).
+    held: HashMap<String, u64>,
 }
+
+/// Undying: how long a game mode forms no match after one of its matches could not open (an
+/// instance sim takes about 10 s to start; live 2026-12-02 09:12:18-27Z).
+pub const OPEN_RETRY_MS: u64 = 5_000;
 
 impl Matchmaker {
     /// Player `join.character` queues; a player already queued queues again (its newest call
@@ -463,6 +480,18 @@ impl Matchmaker {
             .collect()
     }
 
+    /// Undying: match `match_id` could not open at Unix ms `now_ms`: as [`Self::opened`] with
+    /// `None`, and its game mode forms no match for [`OPEN_RETRY_MS`].
+    pub fn open_failed(&mut self, match_id: Uuid, now_ms: u64) -> Vec<Outcome> {
+        if let Some(proposal) = self.proposals.iter().find(|proposal| proposal.id == match_id) {
+            self.held.insert(
+                proposal.game_mode.clone(),
+                now_ms.saturating_add(OPEN_RETRY_MS),
+            );
+        }
+        self.opened(match_id, None)
+    }
+
     /// One step at Unix millisecond `now_ms`: the matches whose accept window ended are
     /// cancelled (an open Outpost Rush match only drops the players that did not accept), then
     /// the queue forms the matches it can (`new_id` names each) with the rules of their game
@@ -551,14 +580,24 @@ impl Matchmaker {
     fn form(&self, rules: &QueueRules, now_ms: u64) -> Option<(MatchSettings, Vec<Seat>, bool)> {
         let mut modes: Vec<&str> = Vec::new();
         for queued in &self.queue {
-            if !modes.contains(&queued.game_mode.as_str()) {
+            // Undying: a held game mode waits for its retry.
+            let held = self
+                .held
+                .get(&queued.game_mode)
+                .is_some_and(|until| now_ms < *until);
+            if !held && !modes.contains(&queued.game_mode.as_str()) {
                 modes.push(&queued.game_mode);
             }
         }
         modes.into_iter().find_map(|game_mode| {
             let settings = *rules.of(game_mode);
             match settings.fill_wait {
-                Some(wait) => self.form_filled(game_mode, settings, wait, now_ms),
+                // A match every player accepts needs the pop, even a unit's own.
+                Some(wait) => self
+                    .form_filled(game_mode, settings, wait, now_ms)
+                    .map(|(settings, seats, popped)| {
+                        (settings, seats, popped || settings.flow == MatchFlow::AllAccept)
+                    }),
                 None => self
                     .form_teams(game_mode, settings)
                     .map(|seats| (settings, seats, true)),
@@ -649,21 +688,19 @@ impl Matchmaker {
         let team_count = usize::try_from(settings.teams)
             .ok()
             .filter(|count| *count > 0)?;
-        let team_size = usize::try_from(settings.match_size / settings.teams)
-            .ok()
-            .filter(|size| *size > 0)?;
+        let sizes = team_sizes(settings.match_size, team_count)?;
         let mut teams: Vec<Vec<QueueJoin>> = vec![Vec::new(); team_count];
         for unit in self.units(game_mode) {
             let healers = unit.iter().filter(|join| join.role == HEALER_ROLE).count();
-            let fits = |team: &Vec<QueueJoin>| {
-                team.len() + unit.len() <= team_size
+            let fits = |(team, size): &(&mut Vec<QueueJoin>, &usize)| {
+                team.len() + unit.len() <= **size
                     && team.iter().filter(|join| join.role == HEALER_ROLE).count() + healers
                         <= settings.max_healers_per_team
             };
-            if let Some(team) = teams.iter_mut().find(|team| fits(team)) {
+            if let Some((team, _)) = teams.iter_mut().zip(&sizes).find(|pair| fits(pair)) {
                 team.extend(unit.into_iter().cloned());
             }
-            if teams.iter().all(|team| team.len() == team_size) {
+            if teams.iter().zip(&sizes).all(|(team, size)| team.len() == *size) {
                 return Some(
                     teams
                         .into_iter()
@@ -715,6 +752,18 @@ impl Matchmaker {
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
+}
+
+/// The size of each of `teams` teams of a match of `match_size`: the same size each, one more
+/// for the first teams when it does not divide (Undying: a solo test match is one team of one
+/// and an empty team). `None` for no team or no player.
+fn team_sizes(match_size: u32, teams: usize) -> Option<Vec<usize>> {
+    let size = usize::try_from(match_size).ok().filter(|size| *size > 0)?;
+    (teams > 0).then(|| {
+        (0..teams)
+            .map(|index| size / teams + usize::from(index < size % teams))
+            .collect()
+    })
 }
 
 /// The news `kind` for every player of `proposal`.
@@ -933,6 +982,37 @@ mod tests {
         assert_eq!(queue.queued(), 2);
     }
 
+    /// Undying (T347): a match that could not open (no free instance sim) does not form again
+    /// at the next step; its game mode waits [`OPEN_RETRY_MS`].
+    #[test]
+    fn a_match_that_could_not_open_waits_before_it_forms_again() {
+        let mut queue = Matchmaker::default();
+        queue.join(join(1, None, DPS_ROLE));
+        queue.join(join(2, None, DPS_ROLE));
+        let popped = news(&queue.tick(&ONE_VS_ONE, NOW_MS, ids()));
+        let QueueNewsKind::Popped { match_id, .. } = popped[0].1 else {
+            panic!("a pop");
+        };
+        queue.accept(Uuid::from_u128(1), match_id);
+        queue.accept(Uuid::from_u128(2), match_id);
+        assert_eq!(news(&queue.open_failed(match_id, NOW_MS)).len(), 2);
+        assert_eq!(queue.queued(), 2);
+        assert!(
+            queue.tick(&ONE_VS_ONE, NOW_MS + 1_000, ids()).is_empty(),
+            "no match a second later"
+        );
+        assert!(
+            queue
+                .tick(&ONE_VS_ONE, NOW_MS + OPEN_RETRY_MS - 1, ids())
+                .is_empty()
+        );
+        assert_eq!(
+            news(&queue.tick(&ONE_VS_ONE, NOW_MS + OPEN_RETRY_MS, ids())).len(),
+            2,
+            "the pop after the wait"
+        );
+    }
+
     fn rush_join(number: u128) -> QueueJoin {
         QueueJoin {
             game_mode: OUTPOST_RUSH_GAME_MODE.to_owned(),
@@ -991,6 +1071,39 @@ mod tests {
             "the players that did not accept leave the queue, the others stay in the match"
         );
         assert_eq!(queue.queued(), 0);
+    }
+
+    #[test]
+    fn a_solo_test_match_seats_one_player_in_team_zero() {
+        let mut rules = THREE_VS_THREE;
+        rules.outpost_rush = MatchSettings::outpost_rush(1, WINDOW);
+        assert_eq!(rules.outpost_rush.max_healers_per_team, 1);
+        let mut queue = Matchmaker::default();
+        queue.join(QueueJoin {
+            role: HEALER_ROLE,
+            ..rush_join(1)
+        });
+        let popped = queue.tick(&rules, NOW_MS, ids());
+        let Some(Outcome::Open(opening)) = popped.last() else {
+            panic!("one player opens a solo match: {popped:?}");
+        };
+        assert_eq!(opening.members, [Uuid::from_u128(1)]);
+        let opened = OpenedMatch {
+            instance: Uuid::from_u128(50),
+            sim: SimSlot {
+                id: sim(),
+                generation: 1,
+            },
+            phase: 9,
+        };
+        let _ = queue.opened(opening.match_id, Some(opened));
+        let moved = news(&queue.accept(Uuid::from_u128(1), opening.match_id));
+        assert!(
+            matches!(&moved[..], [(_, QueueNewsKind::Ready(place))] if place.team == 0 && place.place == 0)
+        );
+        assert_eq!(team_sizes(40, 2), Some(vec![20, 20]), "retail sizes stay");
+        assert_eq!(team_sizes(1, 2), Some(vec![1, 0]));
+        assert_eq!(team_sizes(0, 2), None);
     }
 
     #[test]
@@ -1177,6 +1290,74 @@ mod tests {
             "the first healer's team takes the DPS player, the second healer plays alone: {late:?}"
         );
         assert_eq!(queue.queued(), 0);
+    }
+
+    #[test]
+    fn a_chosen_expedition_takes_the_random_expedition_rules() {
+        let rules = THREE_VS_THREE;
+        assert!(std::ptr::eq(rules.of("DungeonAmrine"), &rules.random_dungeon));
+        assert!(std::ptr::eq(rules.of("Arena3v3"), &rules.arena));
+    }
+
+    #[test]
+    fn a_lone_expedition_queuer_pops_alone_and_opens_after_its_accept() {
+        let mut rules = THREE_VS_THREE;
+        rules.random_dungeon = rules.random_dungeon.with_fill_wait(Some(Duration::ZERO));
+        let mut queue = Matchmaker::default();
+        queue.join(QueueJoin {
+            character: Uuid::from_u128(1),
+            sim: sim(),
+            group: None,
+            role: DPS_ROLE,
+            game_mode: "DungeonAmrine".to_owned(),
+            level: "nw_dungeon_windsward_00".to_owned(),
+            fill: true,
+            instance_game_mode: Some("DungeonAmrine".to_owned()),
+        });
+        let popped = queue.tick(&rules, NOW_MS, ids());
+        let match_id = popped
+            .iter()
+            .find_map(|outcome| match outcome {
+                Outcome::News {
+                    news:
+                        QueueNews {
+                            kind: QueueNewsKind::Popped { match_id, size },
+                            ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(*size, 1);
+                    Some(*match_id)
+                }
+                _ => None,
+            })
+            .expect("a lone queuer gets the pop");
+        let opening = queue
+            .accept(Uuid::from_u128(1), match_id)
+            .into_iter()
+            .find_map(|outcome| match outcome {
+                Outcome::Open(opening) => Some(opening),
+                Outcome::News { .. } => None,
+            })
+            .expect("opens at its accept");
+        assert_eq!(opening.game_mode, "DungeonAmrine");
+        assert_eq!(opening.members, [Uuid::from_u128(1)]);
+    }
+
+    #[test]
+    fn a_retail_expedition_queue_waits_for_five() {
+        let mut queue = Matchmaker::default();
+        queue.join(QueueJoin {
+            character: Uuid::from_u128(1),
+            sim: sim(),
+            group: None,
+            role: DPS_ROLE,
+            game_mode: "DungeonAmrine".to_owned(),
+            level: "nw_dungeon_windsward_00".to_owned(),
+            fill: true,
+            instance_game_mode: Some("DungeonAmrine".to_owned()),
+        });
+        assert!(queue.tick(&THREE_VS_THREE, NOW_MS + 600_000, ids()).is_empty());
     }
 
     #[test]

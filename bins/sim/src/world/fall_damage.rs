@@ -38,6 +38,16 @@ pub(super) struct FallTrack {
 }
 
 impl FallTrack {
+    /// Undying: the top of the fall that runs, for a sim border.
+    pub(super) const fn apex(self) -> Option<f32> {
+        self.apex_z
+    }
+
+    /// Undying: the taker goes on with the giver's fall.
+    pub(super) const fn continued(apex_z: Option<f32>) -> Self {
+        Self { apex_z }
+    }
+
     /// The body is at height `z`, `grounded` or not, `swimming` or not: the drop of a landing,
     /// from the top of its fall. Water ends a fall without a landing.
     pub(super) fn step(&mut self, z: f32, grounded: bool, swimming: bool) -> Option<f32> {
@@ -191,5 +201,14 @@ mod tests {
         let share = fall_share(30.0);
         assert!((share - (30.0 - 9.97) * FALL_SHARE_PER_M).abs() < 1e-6);
         assert_eq!(fall_share(80.0), FALL_MAX_SHARE, "at most half");
+    }
+
+    /// Undying: a fall over a sim border lands with its whole drop.
+    #[test]
+    fn a_crossing_keeps_the_fall() {
+        let mut old = FallTrack::default();
+        assert_eq!(old.step(30.0, false, false), None);
+        let mut new = FallTrack::continued(old.apex());
+        assert_eq!(new.step(20.0, true, false), Some(10.0));
     }
 }

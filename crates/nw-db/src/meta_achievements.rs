@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -108,50 +109,68 @@ pub(crate) async fn save_character_meta(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for (mastery, slot, ability) in &meta.ability_slots {
-        sqlx::query(
-            "INSERT INTO character_ability_slot (character_id, mastery, slot, ability) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(character_id)
-        .bind(mastery)
-        .bind(i16::from(*slot))
-        .bind(ability)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    insert_rows(
+        transaction,
+        "INSERT INTO character_ability_slot (character_id, mastery, slot, ability) ",
+        &meta.ability_slots,
+        |row, (mastery, slot, ability)| {
+            row.push_bind(character_id)
+                .push_bind(mastery)
+                .push_bind(i16::from(*slot))
+                .push_bind(ability);
+        },
+    )
+    .await?;
     sqlx::query("DELETE FROM character_meta_counter WHERE character_id = $1")
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for (counter, value) in &meta.counters {
-        sqlx::query(
-            "INSERT INTO character_meta_counter (character_id, counter, value) \
-             VALUES ($1, $2, $3)",
-        )
-        .bind(character_id)
-        .bind(counter)
-        .bind(to_column(*value, "meta counter")?)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let counters = meta
+        .counters
+        .iter()
+        .map(|(counter, value)| Ok((counter, to_column(*value, "meta counter")?)))
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_meta_counter (character_id, counter, value) ",
+        &counters,
+        |row, (counter, value)| {
+            row.push_bind(character_id)
+                .push_bind(*counter)
+                .push_bind(*value);
+        },
+    )
+    .await?;
     sqlx::query("DELETE FROM character_meta_achievement WHERE character_id = $1")
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    for (position, (meta_achievement, pending)) in meta.completed.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO character_meta_achievement \
-             (character_id, meta_achievement, position, pending) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(character_id)
-        .bind(meta_achievement)
-        .bind(i32::try_from(position).map_err(|_| DbError::OutOfRange {
-            field: "meta achievement position",
-        })?)
-        .bind(*pending)
-        .execute(&mut **transaction)
-        .await?;
-    }
+    let completed = meta
+        .completed
+        .iter()
+        .enumerate()
+        .map(|(position, (meta_achievement, pending))| {
+            Ok((
+                meta_achievement,
+                i32::try_from(position).map_err(|_| DbError::OutOfRange {
+                    field: "meta achievement position",
+                })?,
+                *pending,
+            ))
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    insert_rows(
+        transaction,
+        "INSERT INTO character_meta_achievement \
+         (character_id, meta_achievement, position, pending) ",
+        &completed,
+        |row, (meta_achievement, position, pending)| {
+            row.push_bind(character_id)
+                .push_bind(*meta_achievement)
+                .push_bind(*position)
+                .push_bind(*pending);
+        },
+    )
+    .await?;
     Ok(())
 }

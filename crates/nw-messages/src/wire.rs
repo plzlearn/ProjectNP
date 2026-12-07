@@ -3,7 +3,10 @@
 //! Integers and floats are big-endian. A raw id is 16 bytes, not swapped. A prefix-coded integer
 //! uses the type-index prefix code of the envelope (not LEB128).
 
-use nw_reflect::{TypeIndexError, decode_type_index_prefix, encode_type_index_prefix};
+use nw_reflect::{
+    TypeId, TypeIndexError, decode_type_index_prefix, encode_type_id_into,
+    encode_type_index_prefix_into,
+};
 use thiserror::Error;
 
 pub use crate::entity_ids::{RAW_ID_LEN, entity_of_raw_id, raw_id_of_entity};
@@ -372,8 +375,22 @@ impl Writer {
     ///
     /// Returns [`MessageError::Prefix`] when `value` does not fit the prefix code.
     pub fn prefixed(&mut self, value: u64) -> Result<&mut Self, MessageError> {
-        let prefix = encode_type_index_prefix(value)?;
-        Ok(self.bytes(&prefix))
+        // Undying (T389): written straight into the body (a list for each prefix was the
+        // largest single source of the bundle step's allocations, profile of 150 players
+        // 2026-12-03).
+        encode_type_index_prefix_into(value, &mut self.body)?;
+        Ok(self)
+    }
+
+    /// Undying (T389): adds a type id ([`nw_reflect::encode_type_id`]), written straight into
+    /// the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError::Prefix`] when the id does not fit the prefix code.
+    pub fn type_id(&mut self, type_id: &TypeId) -> Result<&mut Self, MessageError> {
+        encode_type_id_into(type_id, &mut self.body)?;
+        Ok(self)
     }
 
     /// Adds a wide prefix-coded integer in its shortest form (see [`Reader::wide_prefixed`]).
@@ -402,6 +419,8 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
+    use nw_reflect::encode_type_index_prefix;
+
     use super::*;
 
     const PREFIXED_VALUES: [u64; 4] = [0, 127, 128, 12_702];

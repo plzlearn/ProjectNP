@@ -1652,7 +1652,7 @@ impl SimWorld {
 
     /// The health of a hit of player `shooter` with a row of `coefficient`: the base damage of
     /// its level times the coefficient (module doc).
-    fn level_hit_amount(&mut self, shooter: u64, coefficient: f64) -> u32 {
+    pub(super) fn level_hit_amount(&mut self, shooter: u64, coefficient: f64) -> u32 {
         let level = self
             .player_by_number(shooter)
             .and_then(|entity| self.world.get::<Player>(entity))

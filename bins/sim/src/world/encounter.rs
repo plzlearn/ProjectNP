@@ -78,6 +78,16 @@ pub(super) const WATER_FACING: f32 = 1.434;
 /// Thorpe's intro cutscene (6703 and 6706 `c723c42d`): the client asks for it as it comes
 /// into his arena.
 const THORPE_INTRO_CUTSCENE: u32 = 0xc723_c42d;
+/// Undying: how long after Thorpe's end his kill counts when the box cutscene did not end.
+const OTB_FAILSAFE_MS: u64 = 12_000;
+/// Undying: the last video did not start this long after its unlock: the quest goes on.
+const REZ_FAILSAFE_MS: u64 = 20_000;
+const REZ_TASK: &str = "01_SoleSurvivor2_FTUE_Rez_cinematicComplete";
+/// Undying: the client did not ask to leave this long after the quest ended: it leaves.
+const LEAVE_FAILSAFE_MS: u64 = 15_000;
+/// Undying: a cutscene or video that started gets this long before a fallback.
+const PLAYING_GRACE_MS: u64 = 150_000;
+const OTB_CUTSCENE_TASK: &str = "01_SoleSurvivor2_FTUE_OTB_cutsceneComplete";
 /// Time from the client's start of that cutscene (6706) to the server's move of the player into
 /// the arena (retail: 1,730 ms in newchar-linux 2026-09-12, 1,810 ms in newchar-retail
 /// 2026-09-18; their middle). The client does not move its player in the cutscene: without the
@@ -135,7 +145,7 @@ pub(super) const CHEST_AT: Position = point(663.0765, 414.5738, 26.66415);
 pub(super) const CHEST_LOCKOUT_MS: u64 = 3_600_000;
 /// The lore the player learns when the quest ends (retail achievement bits 21-25, 27-31 and
 /// 54-60 at 653960; xp-potion-exit note, section 3.2).
-const LEAVING_LORE: [&str; 17] = [
+pub(super) const LEAVING_LORE: [&str; 17] = [
     "Lore_Unlock_DeathandRebirthLore1a",
     "Lore_Unlock_DeathandRebirthLore1b",
     "Lore_Unlock_DeathandRebirthLore1c",
@@ -155,8 +165,8 @@ const LEAVING_LORE: [&str; 17] = [
     "Lore_Unlock_Combat_All",
 ];
 /// What the chest gives (retail: two health potions).
-const CHEST_ITEM: &str = "PotionHealthT1";
-const CHEST_QUANTITY: u32 = 2;
+pub(super) const CHEST_ITEM: &str = "PotionHealthT1";
+pub(super) const CHEST_QUANTITY: u32 = 2;
 
 /// What a tutorial mob is to the script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +658,157 @@ const FIGHTS_AFTER: [Fight; 4] = [
     },
 ];
 
+/// A place of the tutorial that a game master's `!ftue` puts a player before
+/// ([`Tutorial::skip_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FtueStage {
+    /// The ruin door is open: `FTUE_EnterRuins_00_Trigger` waits and the legionnaire comes.
+    Door,
+    /// At the climb trigger: the corruption fight comes.
+    Climb,
+    /// At the cave's midpoint, before the fountain trigger.
+    Fountain,
+    /// In Thorpe's arena, his second health bar at [`SKIP_THORPE_PERCENT`].
+    Thorpe,
+    /// In Thorpe's arena, his end due at the next tick.
+    Beaten,
+    /// After the box cutscene: the `ftue_rez` trigger and video wait.
+    Rez,
+}
+
+impl FtueStage {
+    /// The stages by their `!ftue` words.
+    const WORDS: [(&'static str, Self); 6] = [
+        ("door", Self::Door),
+        ("climb", Self::Climb),
+        ("fountain", Self::Fountain),
+        ("thorpe", Self::Thorpe),
+        ("beaten", Self::Beaten),
+        ("rez", Self::Rez),
+    ];
+
+    /// The stage of `!ftue` word `word` (any letter case).
+    pub(super) fn named(word: &str) -> Option<Self> {
+        Self::WORDS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(word))
+            .map(|(_, stage)| *stage)
+    }
+
+    /// The route mark its replay stops at: Thorpe's end starts as his fight does.
+    const fn mark(self) -> Self {
+        match self {
+            Self::Beaten => Self::Thorpe,
+            other => other,
+        }
+    }
+
+    /// The fight of [`FIGHTS_AFTER`] that comes with the stage.
+    const fn fight(self) -> Option<usize> {
+        match self {
+            Self::Door => Some(0),
+            Self::Thorpe | Self::Beaten => Some(3),
+            Self::Climb | Self::Fountain | Self::Rez => None,
+        }
+    }
+
+    /// Where the player stands and its facing: the retail place of the stage's next step.
+    fn place(self) -> (Position, f32) {
+        let facing = |from: Position, to: Position| (from.x - to.x).atan2(to.y - from.y);
+        let (at, ahead) = match self {
+            Self::Thorpe | Self::Beaten => return (ARENA_AT, ARENA_FACING),
+            // `Tutorial_Loot`'s location, facing the ruin door.
+            Self::Door => (point(720.68, 356.98, 19.97), point(717.65, 371.04, 23.06)),
+            // Where the climb fight started (its respawn).
+            Self::Climb => (point(606.66, 412.75, 20.03), point(591.2, 392.56, 22.36)),
+            Self::Fountain => (point(465.93, 269.1, 36.56), point(477.72, 232.44, 22.36)),
+            Self::Rez => (point(489.23, 220.87, 22.0), point(490.25, 209.89, 22.21)),
+        };
+        (at, facing(at, ahead))
+    }
+}
+
+/// Thorpe's health at [`FtueStage::Thorpe`] and [`FtueStage::Beaten`], in percent of his
+/// maximum: his end comes at 50 % of his second health bar.
+const SKIP_THORPE_PERCENT: u32 = 52;
+const SKIP_BEATEN_PERCENT: u32 = 40;
+
+/// One retail event of the tutorial's route that [`Tutorial::skip_to`] replays (the
+/// live-tutorial note's step table; `objectives` test `retail_tutorial_events`).
+#[derive(Debug, Clone, Copy)]
+enum Replay {
+    CinematicStart(&'static str),
+    Cinematic(&'static str),
+    Cutscene(&'static str),
+    Kill(&'static str),
+    /// Thorpe's scripted end: a mob gone, no kill of the quest.
+    CaptainEnd,
+    Move(Position),
+    /// The take of the player's archetype bag.
+    Loot,
+    /// The equip of each item of the bag.
+    EquipBag,
+    Gain(&'static str),
+    Equip(&'static str),
+    Wait(u64),
+    /// Where the replay for this stage stops.
+    Stage(FtueStage),
+}
+
+/// The retail route, with the stage marks.
+const ROUTE: &[Replay] = &[
+    Replay::CinematicStart("ftue_intro2"),
+    Replay::Wait(2_000),
+    Replay::Cinematic("ftue_intro2"),
+    Replay::Cutscene("FTUE_01_SoleSurvivor_ConfrontingCrewmember_IGC"),
+    Replay::Kill(SAILOR_VITALS),
+    Replay::Kill(SAILOR_VITALS),
+    Replay::Kill(SAILOR_VITALS),
+    Replay::Wait(2_000),
+    Replay::Cinematic("ftue_intro3"),
+    Replay::Cutscene("FTUE_01_SoleSurvivor_WaterIntro_IGC"),
+    Replay::Move(point(755.87, 342.49, 20.9)),
+    Replay::Move(point(725.41, 358.08, 20.0)),
+    Replay::Loot,
+    Replay::EquipBag,
+    Replay::Stage(FtueStage::Door),
+    Replay::Move(point(717.65, 371.04, 23.06)),
+    Replay::Move(point(714.25, 379.70, 24.05)),
+    Replay::Move(point(692.46, 381.35, 26.47)),
+    Replay::Kill(LEGION_VITALS),
+    Replay::Move(point(661.06, 394.73, 26.07)),
+    Replay::Move(point(663.24, 407.64, 26.47)),
+    Replay::Gain(CHEST_ITEM),
+    Replay::Equip(CHEST_ITEM),
+    Replay::Move(point(637.04, 420.13, 23.50)),
+    Replay::Move(point(629.98, 423.27, 22.13)),
+    Replay::Kill(LEGION_VITALS),
+    Replay::Stage(FtueStage::Climb),
+    Replay::Move(point(599.54, 401.25, 21.76)),
+    Replay::Move(point(591.2, 392.56, 22.36)),
+    Replay::Kill(SWARMER_VITALS),
+    Replay::Kill(SWARMER_VITALS),
+    Replay::Kill(SWARMER_VITALS),
+    Replay::Kill("Corruption_Entity"),
+    Replay::Move(point(569.30, 373.32, 26.30)),
+    Replay::Move(point(564.84, 371.00, 26.86)),
+    Replay::Move(point(542.47, 367.10, 31.98)),
+    Replay::Move(point(522.70, 368.83, 40.20)),
+    Replay::Move(point(516.0, 371.0, 43.0)),
+    Replay::Wait(15_000),
+    Replay::Move(point(487.82, 350.29, 36.58)),
+    Replay::Move(point(484.18, 321.15, 32.52)),
+    Replay::Move(point(479.59, 294.95, 36.52)),
+    Replay::Move(point(465.93, 269.1, 36.56)),
+    Replay::Stage(FtueStage::Fountain),
+    Replay::Move(point(477.72, 232.44, 22.36)),
+    Replay::Cutscene("FTUE_01_SoleSurvivor2_TheFountain_IGC"),
+    Replay::Stage(FtueStage::Thorpe),
+    Replay::CaptainEnd,
+    Replay::Cutscene("FTUE_01_SoleSurvivor2_OpeningTheBox_IGC"),
+    Replay::Stage(FtueStage::Rez),
+];
+
 /// The spawn of `point`.
 fn spawn_of(point: &SpawnPoint) -> VitalsSpawn {
     VitalsSpawn {
@@ -844,6 +1005,14 @@ pub(super) struct Tutorial {
     captain_ticked_ms: u64,
     /// The player is dead: Thorpe neither charges nor grabs it.
     player_dead: bool,
+    /// A skip replays the route: its fights do not come ([`Self::skip_to`]).
+    skipping: bool,
+    /// Undying: when Thorpe's kill counts for the quest, with his vitals id.
+    captain_kill_at_ms: Option<(u64, u32)>,
+    /// Undying: when the last video counts as seen.
+    rez_fallback_at_ms: Option<u64>,
+    /// Undying: when the quest ended.
+    rewarded_at_ms: Option<u64>,
     /// Where the player comes back after a death: the ship's deck, the water after the ship
     /// sank, then the start of the newest fight (the death screen: "You will gain access to a
     /// choice of respawn locations later in the game").
@@ -894,6 +1063,10 @@ impl Tutorial {
             charge: None,
             captain_ticked_ms: now_ms,
             player_dead: false,
+            skipping: false,
+            captain_kill_at_ms: None,
+            rez_fallback_at_ms: None,
+            rewarded_at_ms: None,
             respawn_at: TUTORIAL_START,
         };
         tutorial.assets.on(Trigger::Start, now_ms);
@@ -1082,6 +1255,20 @@ impl Tutorial {
     /// The client sent `message` at `now_ms`: the level's asset entities that wait for it, and
     /// the move into Thorpe's arena after his intro cutscene started.
     pub(super) fn client_message(&mut self, message: &ClientFacetMsg, now_ms: u64) {
+        // Undying: a cutscene or video that plays holds the fallbacks back.
+        match *message {
+            ClientFacetMsg::RequestCutscene { .. } | ClientFacetMsg::CutsceneStarted { .. } => {
+                if let Some((at_ms, _)) = self.captain_kill_at_ms.as_mut() {
+                    *at_ms = now_ms.saturating_add(PLAYING_GRACE_MS);
+                }
+            }
+            ClientFacetMsg::CinematicStarted { .. } => {
+                if let Some(at_ms) = self.rez_fallback_at_ms.as_mut() {
+                    *at_ms = now_ms.saturating_add(PLAYING_GRACE_MS);
+                }
+            }
+            _ => {}
+        }
         if let ClientFacetMsg::CutsceneStarted {
             cutscene: THORPE_INTRO_CUTSCENE,
             ..
@@ -1219,6 +1406,156 @@ impl Tutorial {
         }
     }
 
+    /// Puts this fresh tutorial before `stage` at `now_ms` for a game master (`!ftue`): the
+    /// quest replays the retail route up to the stage with the archetype bag `bag`, without
+    /// the route's fights; the level's entities get the route's events, the stage's fight
+    /// comes, and the player moves to the stage's place. Its orders.
+    pub(super) fn skip_to(
+        &mut self,
+        stage: FtueStage,
+        bag: &[&str],
+        mobs: &mut Mobs,
+        kill_types: &KillTypes,
+        now_ms: u64,
+    ) -> Vec<Order> {
+        use nw_messages::facet::{
+            CINEMATIC_ENDED_TYPE_INDEX, CINEMATIC_STARTED_TYPE_INDEX, CUTSCENE_ENDED_TYPE_INDEX,
+            CUTSCENE_STARTED_TYPE_INDEX, EQUIP_ITEM_TYPE_INDEX, REQUEST_CUTSCENE_TYPE_INDEX,
+            TAKE_ALL_ITEMS_TYPE_INDEX,
+        };
+        let call = |message_type, id| Trigger::Client { message_type, id };
+        self.now_ms = now_ms;
+        self.first_sailor_at_ms = None;
+        self.wave = ShipWave::Later;
+        self.moved_to_water = true;
+        self.water_at_ms = None;
+        self.bag_taken = true;
+        self.respawn_at = WATER_AT;
+        self.assets.on(Trigger::WaterMove, now_ms);
+        // The island shows without the taken bag.
+        let mut orders = vec![Order::ShowIsland, Order::HideStatic(BAG_PREFIX)];
+        // The route's own clock, for its timers.
+        let mut route_ms = now_ms;
+        let mut gone = 0;
+        self.skipping = true;
+        for step in ROUTE {
+            let effects = match *step {
+                Replay::Stage(mark) if mark == stage.mark() => break,
+                Replay::Stage(_) => continue,
+                Replay::CinematicStart(video) => {
+                    let id = lowercase_crc32(video);
+                    self.assets
+                        .on(call(CINEMATIC_STARTED_TYPE_INDEX, Some(id)), now_ms);
+                    self.run.event(Event::CinematicStarted(id), route_ms)
+                }
+                Replay::Cinematic(video) => {
+                    let id = lowercase_crc32(video);
+                    for message_type in [CINEMATIC_STARTED_TYPE_INDEX, CINEMATIC_ENDED_TYPE_INDEX] {
+                        self.assets.on(call(message_type, Some(id)), now_ms);
+                    }
+                    self.run.event(Event::CinematicEnded(id), route_ms)
+                }
+                Replay::Cutscene(cutscene) => {
+                    let id = lowercase_crc32(cutscene);
+                    for message_type in [REQUEST_CUTSCENE_TYPE_INDEX, CUTSCENE_STARTED_TYPE_INDEX] {
+                        self.assets.on(call(message_type, Some(id)), now_ms);
+                    }
+                    self.assets.on(call(CUTSCENE_ENDED_TYPE_INDEX, None), now_ms);
+                    self.run.event(Event::CutsceneEnded(id), route_ms)
+                }
+                Replay::Kill(vitals) => {
+                    gone += 1;
+                    kill_types
+                        .of(lowercase_crc32(vitals))
+                        .map(|(vitals_id, categories)| {
+                            self.run.event(
+                                Event::Killed {
+                                    vitals_id,
+                                    categories,
+                                    spawn_categories: &[],
+                                },
+                                route_ms,
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+                Replay::CaptainEnd => {
+                    gone += 1;
+                    Vec::new()
+                }
+                Replay::Move(at) => self.run.event(Event::Moved(at), route_ms),
+                Replay::Loot => {
+                    self.assets.on(call(TAKE_ALL_ITEMS_TYPE_INDEX, None), now_ms);
+                    self.run
+                        .event(Event::ContainerLooted { items: bag }, route_ms)
+                }
+                Replay::EquipBag => {
+                    self.assets.on(call(EQUIP_ITEM_TYPE_INDEX, None), now_ms);
+                    let mut effects = Vec::new();
+                    for item in bag {
+                        effects.extend(self.run.event(Event::Equipped(item), route_ms));
+                    }
+                    effects
+                }
+                Replay::Gain(item) => {
+                    self.chest_looted = true;
+                    orders.push(Order::GiveItem(item.to_owned(), CHEST_QUANTITY));
+                    self.run.event(
+                        Event::ItemGained {
+                            item,
+                            quantity: CHEST_QUANTITY,
+                        },
+                        route_ms,
+                    )
+                }
+                Replay::Equip(item) => self.run.event(Event::Equipped(item), route_ms),
+                Replay::Wait(ms) => {
+                    route_ms += ms;
+                    self.run.tick(route_ms)
+                }
+            };
+            self.apply(effects, mobs, &mut orders);
+        }
+        self.skipping = false;
+        // The route's mobs spawned and died, in the retail spawn order.
+        for order in 0..gone {
+            self.assets.on(Trigger::MobSpawned(order), now_ms);
+            self.assets.on(Trigger::BatchDead(order), now_ms);
+        }
+        self.spawned = gone;
+        if let Some(fight) = stage.fight().and_then(|fight| FIGHTS_AFTER.get(fight)) {
+            self.respawn_at = fight.respawn;
+            self.spawn_batch(fight.spawns, mobs, false);
+        }
+        let percent = match stage {
+            FtueStage::Thorpe => Some(SKIP_THORPE_PERCENT),
+            FtueStage::Beaten => Some(SKIP_BEATEN_PERCENT),
+            _ => None,
+        };
+        let captain = self
+            .fighters
+            .iter()
+            .find(|fighter| fighter.role == Role::Captain)
+            .map(|fighter| fighter.entity);
+        if let (Some(percent), Some(captain)) = (percent, captain) {
+            mobs.enter_phase_two(captain);
+            self.captain = CaptainPhase::Second;
+            orders.push(Order::BossPhase {
+                mob: captain,
+                phase: CAPTAIN_INTERMISSION_PHASE,
+            });
+            if let Some(mob) = mobs.get_mut(captain) {
+                let max = mob.health.max();
+                mob.health
+                    .take(max.saturating_sub(max.saturating_mul(percent) / 100));
+            }
+        }
+        let (at, facing) = stage.place();
+        orders.push(Order::MoveTo(at, facing));
+        tracing::info!(player = self.owner, ?stage, "tutorial: skipped to a stage");
+        orders
+    }
+
     /// Where the player comes back after a death in the tutorial.
     pub(super) const fn respawn_at(&self) -> Position {
         self.respawn_at
@@ -1279,6 +1616,9 @@ impl Tutorial {
             }
             // Thorpe's end is scripted, not a kill.
             if fighter.role == Role::Captain {
+                // Undying: the quest tree's own alternate (KillCaptain) as a fallback.
+                self.captain_kill_at_ms =
+                    Some((now_ms.saturating_add(OTB_FAILSAFE_MS), fighter.vitals_id));
                 continue;
             }
             // Retail gives experience for the island's foes only, not for the sailors.
@@ -1312,6 +1652,43 @@ impl Tutorial {
         });
         if self.water_at_ms.is_some_and(|at| now_ms >= at) {
             self.move_to_water(&mut orders);
+        }
+        if let Some((at_ms, vitals)) = self.captain_kill_at_ms {
+            if now_ms >= at_ms {
+                self.captain_kill_at_ms = None;
+                if self.run.is_active(OTB_CUTSCENE_TASK) {
+                    if let Some((vitals_id, categories)) = kill_types.of(vitals) {
+                        tracing::info!(
+                            player = self.owner,
+                            "tutorial: no box cutscene, Thorpe's kill counts"
+                        );
+                        let effects = self.run.event(
+                            Event::Killed {
+                                vitals_id,
+                                categories,
+                                spawn_categories: &[],
+                            },
+                            now_ms,
+                        );
+                        self.apply(effects, mobs, &mut orders);
+                    } else {
+                        tracing::warn!(player = self.owner, "tutorial: Thorpe has no kill type");
+                    }
+                }
+            }
+        }
+        if self.run.is_active(REZ_TASK) {
+            let at_ms = *self
+                .rez_fallback_at_ms
+                .get_or_insert(now_ms.saturating_add(REZ_FAILSAFE_MS));
+            if now_ms >= at_ms {
+                self.rez_fallback_at_ms = None;
+                tracing::info!(player = self.owner, "tutorial: no last video, the quest goes on");
+                let effects = self
+                    .run
+                    .event(Event::CinematicEnded(lowercase_crc32("FTUE_Rez")), now_ms);
+                self.apply(effects, mobs, &mut orders);
+            }
         }
         let effects = self.run.tick(now_ms);
         self.apply(effects, mobs, &mut orders);
@@ -1538,7 +1915,9 @@ impl Tutorial {
                         .filter(|fight| fight.after.eq_ignore_ascii_case(&task));
                     for fight in fights {
                         self.respawn_at = fight.respawn;
-                        self.spawn_batch(fight.spawns, mobs, false);
+                        if !self.skipping {
+                            self.spawn_batch(fight.spawns, mobs, false);
+                        }
                     }
                     tracing::debug!(player = self.owner, %task, "tutorial task done");
                 }
@@ -1552,6 +1931,18 @@ impl Tutorial {
             );
             orders.push(Order::RefillPotions(CHEST_ITEM.to_owned(), CHEST_QUANTITY));
             tracing::info!(player = self.owner, "tutorial: the quest is done");
+            self.rewarded_at_ms = Some(self.now_ms);
+        }
+    }
+
+    /// Undying: whether the player leaves now without the client asking (once).
+    pub(super) fn leave_due(&mut self, now_ms: u64) -> bool {
+        match self.rewarded_at_ms {
+            Some(at_ms) if now_ms >= at_ms.saturating_add(LEAVE_FAILSAFE_MS) => {
+                self.rewarded_at_ms = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2361,5 +2752,239 @@ pub(crate) mod tests {
             moved.x > spawn.x,
             "it runs at the player it sees: {moved:?}"
         );
+    }
+
+
+    /// The Musketeer bag's weapons (live run 4).
+    const MUSKETEER_BAG: [&str; 2] = ["MusketeerArchetype_1hRapier", "MusketeerArchetype_2hMusket"];
+
+    /// The content's tutorial tree and kill types.
+    fn real_quest() -> (Arc<ObjectiveTree>, KillTypes) {
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let rows = crate::objectives::task_rows(&bundle.tables);
+        let tree = ObjectiveTree::build(&rows, TUTORIAL_QUEST_ROOT).expect("tutorial quest");
+        (Arc::new(tree), KillTypes::from_tables(&bundle.tables))
+    }
+
+    /// A fresh tutorial of the content's quest in `level`, skipped to `stage`, and its orders.
+    fn skipped(
+        stage: FtueStage,
+        level: &FtueLevel,
+        mobs: &mut Mobs,
+        kill_types: &KillTypes,
+        tree: Arc<ObjectiveTree>,
+    ) -> (Tutorial, Vec<Order>) {
+        let (mut tutorial, _) = Tutorial::start(OWNER, tree, level, mobs, NOW);
+        let orders = tutorial.skip_to(stage, &MUSKETEER_BAG, mobs, kill_types, NOW);
+        (tutorial, orders)
+    }
+
+    #[test]
+    fn ftue_stages_read_by_their_words() {
+        assert_eq!(FtueStage::named("Door"), Some(FtueStage::Door));
+        assert_eq!(FtueStage::named("beaten"), Some(FtueStage::Beaten));
+        assert_eq!(FtueStage::named("boat"), None);
+        assert_eq!(FtueStage::Thorpe.place(), (ARENA_AT, ARENA_FACING));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn a_skip_to_the_door_waits_at_the_ruins_trigger() {
+        const ENTER: &str = "01_SoleSurvivor2_FTUE_EnterRuins_00_Trigger";
+        let (tree, kill_types) = real_quest();
+        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
+        let (mut tutorial, orders) = skipped(
+            FtueStage::Door,
+            &FtueLevel::default(),
+            &mut mobs,
+            &kill_types,
+            tree,
+        );
+        assert!(tutorial.run.is_done("01_SoleSurvivor2_EquipWeapon_Musket"));
+        assert!(tutorial.run.is_active(ENTER));
+        assert!(orders.contains(&Order::Achievement("FTUE_AncientRuins_Door".to_owned())));
+        assert!(tutorial.fighters.is_empty(), "no route fight and no sailor");
+        let (at, _) = FtueStage::Door.place();
+        tutorial.tick(&mut mobs, &kill_types, at, NOW + 4_200);
+        assert_eq!(tutorial.fighters.len(), 1, "the legionnaire comes");
+        assert_eq!(tutorial.batches.last(), Some(&vec![3]), "as the fourth retail mob");
+        assert!(tutorial.run.is_active(ENTER), "not at the door yet");
+        tutorial.tick(&mut mobs, &kill_types, point(715.78, 373.07, 23.12), NOW + 4_300);
+        assert!(tutorial.run.is_done(ENTER));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn a_skip_to_thorpes_end_beats_him_and_plays_the_box_stage() {
+        use nw_content::ftue_entities::{
+            AssetEntity, AssetGroup, EntityGroup, FtueEntities, GroupCause, LevelEvent,
+        };
+        // The encounter's `Wave_03` change: 2000 ms after the death of retail mob 9 (Thorpe).
+        let group = |time_ms, cause| AssetGroup {
+            group: EntityGroup {
+                time_ms,
+                interest: 1,
+                members: Vec::new(),
+            },
+            refs: Vec::new(),
+            cause,
+        };
+        let death = GroupCause {
+            event: LevelEvent::Mob {
+                message_type: 3916,
+                mob: 9,
+            },
+            event_ms: 558_000,
+            delay_ms: 2_000,
+        };
+        let level = FtueLevel {
+            statics: FtueEntities::default(),
+            static_causes: Vec::new(),
+            assets: vec![AssetEntity {
+                asset: [0; 16],
+                asset_sub_id: 2,
+                retail_gde_ref: [0; 16],
+                position: Some([0.0; 3]),
+                spawns: vec![group(292_857, None)],
+                changes: vec![group(560_000, Some(death))],
+                despawns: Vec::new(),
+            }],
+            mobs: Vec::new(),
+        };
+        let (tree, kill_types) = real_quest();
+        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
+        let (mut tutorial, orders) =
+            skipped(FtueStage::Beaten, &level, &mut mobs, &kill_types, tree);
+        assert!(tutorial.run.is_done("01_SoleSurvivor2_FTUE_TF_Watched"));
+        assert!(tutorial.run.is_active("01_SoleSurvivor2_FTUE_OTB_cutsceneComplete"));
+        assert!(orders.contains(&Order::MoveTo(ARENA_AT, ARENA_FACING)));
+        assert_eq!(tutorial.batches.last(), Some(&vec![9]), "Thorpe is retail mob 9");
+        let orders = tutorial.tick(&mut mobs, &kill_types, ARENA_AT, NOW + 1);
+        assert!(orders.iter().any(|order| matches!(
+            order,
+            Order::BossPhase {
+                phase: CAPTAIN_END_PHASE,
+                ..
+            }
+        )));
+        assert!(!tutorial.run.is_done("01_SoleSurvivor2_KillCaptain"), "no kill");
+        let orders = tutorial.tick(&mut mobs, &kill_types, ARENA_AT, NOW + 2_001);
+        assert!(orders.contains(&Order::Asset(0, Step::Change(0))), "{orders:?}");
+        let _ = tutorial.tick(&mut mobs, &kill_types, ARENA_AT, NOW + 12_002);
+        assert!(tutorial.run.is_done("01_SoleSurvivor2_KillCaptain"), "the kill counts");
+        assert!(!tutorial.run.is_active(OTB_CUTSCENE_TASK));
+        assert!(tutorial.run.is_done("01_SoleSurvivor2_FTUE_OTB_Watched"));
+        assert!(!tutorial.leave_due(NOW + 12_003));
+        let _ = tutorial.tick(&mut mobs, &kill_types, ARENA_AT, NOW + 13_000);
+        assert!(tutorial.run.is_active(REZ_TASK), "the video task waits");
+        let _ = tutorial.tick(&mut mobs, &kill_types, ARENA_AT, NOW + 33_001);
+        assert!(tutorial.run.finished(), "the last video counts as seen");
+        assert!(!tutorial.leave_due(NOW + 33_002));
+        assert!(tutorial.leave_due(NOW + 48_002));
+        assert!(!tutorial.leave_due(NOW + 48_003), "once");
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn a_skip_past_the_box_ends_the_quest_with_the_rez_video() {
+        let (tree, kill_types) = real_quest();
+        let mut mobs = Mobs::new(Vec::new().into(), &sailor_combat());
+        let (mut tutorial, _) = skipped(
+            FtueStage::Rez,
+            &FtueLevel::default(),
+            &mut mobs,
+            &kill_types,
+            tree,
+        );
+        assert!(tutorial.run.is_active("01_SoleSurvivor2_FTUE_Rez_Start_Trigger"));
+        assert!(tutorial.fighters.is_empty());
+        let (at, _) = FtueStage::Rez.place();
+        let orders = tutorial.tick(&mut mobs, &kill_types, at, NOW + 1);
+        assert!(orders.contains(&Order::Achievement("FTUE_Rez_Cinematic_Unlock".to_owned())));
+        tutorial.event(
+            Event::CinematicEnded(lowercase_crc32("FTUE_Rez")),
+            &mut mobs,
+            NOW + 2,
+        );
+        assert!(tutorial.finished());
+    }
+
+    /// Undying (T170): each archetype pick of the content (`ArchetypeData`: its `BackstoryId`)
+    /// logs in wearing the items of quantity 1 of its `InventoryItem` cell in their first slots,
+    /// with no tool, gets the items of quantity 0 in the beach bag, and gets its
+    /// `ConsumableItemList` from the tutorial chest; no kit item is left out.
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn every_archetype_pick_wears_its_kit_and_gets_its_bag_and_potions() {
+        /// The tool slots (logging, harvesting, skinning, mining).
+        const TOOL_SLOTS: [u32; 4] = [33, 34, 35, 36];
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let kits = nw_content::starter::StarterKits::from_tables(&bundle.tables);
+        let picks: Vec<_> = bundle
+            .tables
+            .archetype_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .collect();
+        assert_eq!(picks.len(), 7, "the seven archetype picks");
+        let pairs = |cell: &str| -> Vec<(String, u32)> {
+            cell.split(',')
+                .filter_map(|pair| {
+                    let (item, quantity) = pair.trim().split_once(':')?;
+                    Some((item.trim().to_lowercase(), quantity.trim().parse().ok()?))
+                })
+                .collect()
+        };
+        for pick in picks {
+            let backstory = pick.backstory_id.as_str();
+            let inventory = bundle
+                .tables
+                .backstory_definition
+                .iter()
+                .flat_map(|table| &table.rows)
+                .find(|row| row.backstory_id == backstory)
+                .and_then(|row| row.inventory_item.clone())
+                .unwrap_or_else(|| panic!("{backstory}: no backstory row"));
+            let wanted = pairs(&inventory);
+            let ids = |items: &[nw_content::starter::KitItem]| -> Vec<String> {
+                items.iter().map(|item| item.item_id.to_lowercase()).collect()
+            };
+            let login: Vec<String> = wanted
+                .iter()
+                .filter(|(_, quantity)| *quantity >= 1)
+                .map(|(item, _)| item.clone())
+                .collect();
+            let bag: Vec<String> = wanted
+                .iter()
+                .filter(|(_, quantity)| *quantity == 0)
+                .map(|(item, _)| item.clone())
+                .collect();
+            assert_eq!(login.len() + bag.len(), wanted.len(), "{backstory}");
+            assert_eq!(ids(kits.kit(backstory).expect("kit")), login, "{backstory}: login kit");
+            assert_eq!(ids(kits.bag(backstory)), bag, "{backstory}: beach bag");
+            let gear = super::super::gear::Gear::starter(
+                &kits,
+                super::super::gear::tests::CHARACTER,
+                Some(backstory),
+            )
+            .expect("gear");
+            let worn = gear.worn_items();
+            let mut worn_ids: Vec<String> = worn.iter().map(|(_, id)| id.to_lowercase()).collect();
+            let mut sorted_login = login.clone();
+            worn_ids.sort();
+            sorted_login.sort();
+            assert_eq!(worn_ids, sorted_login, "{backstory}: every login item is worn");
+            assert!(
+                worn.iter().all(|(slot, _)| !TOOL_SLOTS.contains(slot)),
+                "{backstory}: no tool at login: {worn:?}"
+            );
+            assert_eq!(
+                pairs(&pick.consumable_item_list),
+                [(CHEST_ITEM.to_lowercase(), CHEST_QUANTITY)],
+                "{backstory}: the tutorial chest gives its consumables"
+            );
+        }
     }
 }

@@ -76,6 +76,9 @@ pub struct Secrets {
     pub database_passwords: DatabasePasswords,
     /// Discord client secret, in Discord mode.
     pub discord_client_secret: Option<String>,
+    /// Undying: key of the personal data at rest (`NW_SECRET_PII_KEY`); without it sign-up is
+    /// refused and login addresses are not recorded.
+    pub pii_key: Option<crate::pii::PiiKey>,
 }
 
 /// Error from [`load_secrets`].
@@ -96,6 +99,9 @@ pub enum SecretError {
     /// The signing key is a placeholder.
     #[error("{SIGNING_KEY_ENV} is a placeholder; use `openssl rand -hex 32`")]
     SigningKeyPlaceholder,
+    /// Undying: the personal data key is set but not valid.
+    #[error(transparent)]
+    PiiKey(#[from] crate::pii::PiiError),
 }
 
 /// Database passwords: the global one, then one per `[[world]]` in config order.
@@ -140,10 +146,12 @@ pub fn load_secrets(
         AuthMode::Discord => Some(required(&lookup, DISCORD_CLIENT_SECRET_ENV)?),
         AuthMode::Password => None,
     };
+    let pii_key = crate::pii::PiiKey::from_env(&lookup)?;
     Ok(Secrets {
         signing_key,
         database_passwords: passwords,
         discord_client_secret,
+        pii_key,
     })
 }
 

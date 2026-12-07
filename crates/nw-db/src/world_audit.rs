@@ -6,6 +6,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::to_column;
 
@@ -67,26 +68,34 @@ pub async fn insert_world_audit(
     sim: &str,
     entries: &[WorldAuditEntry],
 ) -> Result<(), DbError> {
+    let rows = entries
+        .iter()
+        .map(|entry| Ok((entry, to_column(entry.at_unix_ms, "world audit time")?)))
+        .collect::<Result<Vec<_>, DbError>>()?;
     let mut transaction = world.begin().await?;
-    for entry in entries {
-        sqlx::query(
-            "INSERT INTO world_audit \
-             (at, kind, sim, account_id, character_id, command, target, detail, result) \
-             VALUES (to_timestamp($1::double precision / $2), $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(to_column(entry.at_unix_ms, "world audit time")?)
-        .bind(MS_PER_SECOND)
-        .bind(entry.kind.name())
-        .bind(sim)
-        .bind(entry.account)
-        .bind(entry.character)
-        .bind(&entry.command)
-        .bind(&entry.target)
-        .bind(&entry.detail)
-        .bind(&entry.result)
-        .execute(&mut *transaction)
-        .await?;
-    }
+    // Undying (t-10): one statement for the rows, in order (the ids follow it).
+    insert_rows(
+        &mut transaction,
+        "INSERT INTO world_audit \
+         (at, kind, sim, account_id, character_id, command, target, detail, result) ",
+        &rows,
+        |row, (entry, at)| {
+            row.push("to_timestamp(")
+                .push_bind_unseparated(*at)
+                .push_unseparated("::double precision / ")
+                .push_bind_unseparated(MS_PER_SECOND)
+                .push_unseparated(")")
+                .push_bind(entry.kind.name())
+                .push_bind(sim)
+                .push_bind(entry.account)
+                .push_bind(entry.character)
+                .push_bind(&entry.command)
+                .push_bind(&entry.target)
+                .push_bind(&entry.detail)
+                .push_bind(&entry.result);
+        },
+    )
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -167,6 +176,73 @@ mod infra_tests {
         assert_eq!(*at, i64::try_from(AT_UNIX_MS).expect("time"));
         assert_eq!(rows[1].0, "suspect");
         assert_eq!(rows[1].7, "flagged");
+    }
+
+    /// t-10: 50 rows in one statement store what one INSERT per row stores, in order, also
+    /// across statement boundaries; economy changes too.
+    #[tokio::test]
+    async fn batched_rows_are_the_rows_of_one_insert_per_row() {
+        use crate::batch::compare::table_rows;
+        use crate::batch::with_rows_per_statement;
+        use crate::{ChangeKind, EconomyChange, insert_economy_changes};
+        let entries: Vec<WorldAuditEntry> = (0..50_u64)
+            .map(|n| WorldAuditEntry {
+                at_unix_ms: AT_UNIX_MS + n * 37,
+                detail: serde_json::json!({ "n": n, "s": "a'b" }),
+                ..entry(
+                    [WorldAuditKind::GmCommand, WorldAuditKind::Suspect][(n % 2) as usize],
+                    &format!("cmd{n}"),
+                    "accepted",
+                )
+            })
+            .collect();
+        let changes: Vec<EconomyChange> = (0..50_u64)
+            .map(|n| EconomyChange {
+                at_unix_ms: AT_UNIX_MS + n,
+                character: Uuid::from_u128(u128::from(n)),
+                kind: if n % 2 == 0 {
+                    ChangeKind::Coins
+                } else {
+                    ChangeKind::Items
+                },
+                reason: format!("reason{}", n % 5),
+                item_id: (n % 2 == 1).then(|| format!("Item{n}")),
+                gained: n * 100,
+                lost: n,
+            })
+            .collect();
+        let tables = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let mut tables = Vec::new();
+            for size in [1, crate::batch::ROWS_PER_STATEMENT, 7] {
+                with_rows_per_statement(size, async || {
+                    insert_world_audit(pool, SIM, &entries).await.expect("audit");
+                    insert_economy_changes(pool, SIM, &changes)
+                        .await
+                        .expect("changes");
+                })
+                .await;
+                tables.push((
+                    table_rows(pool, "world_audit", &["id"], "id").await,
+                    table_rows(pool, "economy_change", &["change_id"], "change_id").await,
+                ));
+                sqlx::query("DELETE FROM world_audit")
+                    .execute(pool)
+                    .await
+                    .expect("clear");
+                sqlx::query("DELETE FROM economy_change")
+                    .execute(pool)
+                    .await
+                    .expect("clear");
+            }
+            tables
+        })
+        .await;
+        assert_eq!(tables[0].0.len(), 50);
+        assert_eq!(tables[0].1.len(), 50);
+        assert!(tables[0].0[3].contains("cmd3"), "rows in order");
+        assert_eq!(tables[1], tables[0]);
+        assert_eq!(tables[2], tables[0]);
     }
 
     #[tokio::test]

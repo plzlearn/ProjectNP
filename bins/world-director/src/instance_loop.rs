@@ -529,7 +529,8 @@ impl InstanceLoop {
             Err(reason) => {
                 tracing::warn!(match_id = %opening.match_id, level = %opening.level, ?reason, "match not opened");
                 metrics::counter!(METRIC_MATCHES, RESULT_LABEL => NOT_OPENED).increment(1);
-                let outcomes = self.matchmaker.opened(opening.match_id, None);
+                // Undying: the mode waits before it forms again (T347).
+                let outcomes = self.matchmaker.open_failed(opening.match_id, unix_ms());
                 self.carry_out(outcomes, sims);
                 return;
             }

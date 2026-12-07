@@ -21,12 +21,14 @@ pub mod test_support;
 pub mod tick;
 pub mod tracking;
 pub mod walk_map;
+pub mod walk_map_file;
 
 pub use among::{AmongCharacters, CharacterBody};
 pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, walk_within};
 pub use camera_check::{CameraBody, CameraCheck, CameraView};
 pub use cells::{
-    CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, level_bounds,
+    CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, assign_columns_at,
+    level_bounds,
 };
 pub use character::{Character, CharacterInput, Intent, MountPace, MountPaces, Posture};
 pub use combat::{
@@ -37,7 +39,7 @@ pub use equip_load::{EquipLoad, EquipLoadLimits};
 pub use footing::{Footing, WaterDepth};
 pub use grid::SpatialGrid;
 pub use interest::{Interest, InterestChanges};
-pub use level_ground::{LevelGround, player_level_ground};
+pub use level_ground::{LevelGround, mob_level_ground, player_level_ground};
 pub use movement::{
     CellBounds, Ground, GroundCheck, Jump, Motion, MotionState, MoveLimits, MoveLimitsError,
     MoveRefusal, NoGround, Position,

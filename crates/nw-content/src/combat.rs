@@ -113,6 +113,9 @@ pub struct MobType {
     /// retail: a thrust hit on a row with `WKNThrust` 0.2 has 1.2 times the scale of a slash hit
     /// of the same weapon on the same mob (own captures of 2026-09-18 and 2026-11-30).
     pub taken_by_type: Vec<(u8, f64)>,
+    /// A named mob or a boss (T479): a `VitalsCategories` entry whose `VitalsCategoryData` row
+    /// sets `IsNamed`, or a `CreatureType` of `Named*` or `*Boss`.
+    pub named: bool,
 }
 
 impl MobType {
@@ -127,6 +130,7 @@ impl MobType {
         scale: PLAIN_SCALE,
         difficulty_tier: None,
         taken_by_type: Vec::new(),
+        named: false,
     };
 
     /// The share of a hit of damage type `tag` (`DamageTypeData` `IntID`) the type takes: one
@@ -634,6 +638,13 @@ pub struct AttackRow {
     /// table; the same attacker sequence (own ALC child 15) gave the same length in every
     /// ledger.
     pub creature_hit_stun: u32,
+    /// Undying (mob behaviour 3): the power level of its hit on a creature: `PowerLevel_AI`,
+    /// else (an empty cell) `PowerLevel`, else 0, the pair rule of [`creature_hit_stun`].
+    /// Observed (own melee hits joined to the one creature that reacted within 150 ms, 1,217
+    /// open world ledgers): the reaction is its table's row of this level, e.g.
+    /// `GreatSword_HeavyAttack1` (`_AI` 2) `r_R2_F` 316 of 316, `HeavyAttack2` (3) `r_R3_F` 217
+    /// of 217, `Hatchet_Damage_PrimaryAttack` (empty, base 0) `r_R1_F` 169 of 169.
+    pub creature_power_level: u32,
     /// `StaggerDmgModifier`: multiplies the attacker weapon's `BaseStaggerDamage` when it hits a
     /// target whose grit is on; 0 without a number (Observed cells: `0` to `40`, one bad
     /// `0.0.5`).
@@ -643,6 +654,168 @@ pub struct AttackRow {
     /// 0.25, 0.5 and 1); 0 for an empty cell. A creature's hit takes the base column, as the
     /// power level.
     pub stun_breakout: f64,
+    /// Undying (skillc): how its hit moves the target ([`RowImpacts`]).
+    pub impacts: RowImpacts,
+}
+
+/// How a hit moves its target: the `ImpactDistance` columns of one kind of hit (plain, blocked
+/// or crit). Observed (own full-body reactions, 13=04, of the movement study traces, e.g.
+/// `Gorgon` 322761 and 393922 ms, `Reekwater_Invasion` 618856 ms): from the reaction state on,
+/// the own place moved along one heading by `away_m x (1 - decay) x decay^k` in its k-th state
+/// of 33 ms (steps 2.00, 1.60, 1.28, 1.02, 0.82 m for a 10 m push of decay 0.8), and no root
+/// motion of the reaction's animation showed besides.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Impact {
+    /// `ImpactDistanceX`: metres to the right of the line from the hit's source to the target.
+    pub side_m: f32,
+    /// `ImpactDistanceY`: metres away from the source (below 0: toward it, a pull).
+    pub away_m: f32,
+    /// `ImpactDecayRate`: the share of the rest of the push kept each 33 ms (0: all at once).
+    pub decay: f32,
+}
+
+impl Impact {
+    /// A hit that moves nothing.
+    pub const NONE: Self = Self {
+        side_m: 0.0,
+        away_m: 0.0,
+        decay: 0.0,
+    };
+
+    /// Whether it moves its target at all.
+    pub fn moves(self) -> bool {
+        self.side_m.abs() > f32::EPSILON || self.away_m.abs() > f32::EPSILON
+    }
+
+    // A push of a few metres.
+    #[allow(clippy::cast_possible_truncation, reason = "a push of a few metres")]
+    fn of_cells(side: Option<f64>, away: Option<f64>, decay: Option<f64>) -> Self {
+        Self {
+            side_m: side.unwrap_or(0.0) as f32,
+            away_m: away.unwrap_or(0.0) as f32,
+            decay: decay.unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+        }
+    }
+
+    /// The creature twin of `base`: each `_AI` cell, else (an empty cell) the base one, the pair
+    /// rule of [`AttackRow::creature_power_level`].
+    fn of_ai_cells(base: Self, side: Option<f64>, away: Option<f64>, decay: Option<f64>) -> Self {
+        Self::of_cells(
+            side.or(Some(f64::from(base.side_m))),
+            away.or(Some(f64::from(base.away_m))),
+            decay.or(Some(f64::from(base.decay))),
+        )
+    }
+}
+
+/// The impacts of one `DamageData` row: on a player (the plain columns) and on a creature (the
+/// `_AI` columns, else the plain ones), for a plain, a blocked and a crit hit.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RowImpacts {
+    /// `ImpactDistance*` on a player.
+    pub hit: Impact,
+    /// `BlockImpactDistance*` on a player whose block met the hit.
+    pub blocked: Impact,
+    /// `CritImpactDistance*` on a player.
+    pub crit: Impact,
+    /// `ImpactDistance*_AI` on a creature.
+    pub creature: Impact,
+    /// `BlockImpactDistance*_AI` on a creature.
+    pub creature_blocked: Impact,
+    /// `CritImpactDistance*_AI` on a creature.
+    pub creature_crit: Impact,
+    /// `UseAttackerPosForReaction`: the push goes from the attacker, not from the hit's source
+    /// (an area's centre).
+    pub from_attacker: bool,
+    /// `NoReaction`: the hit starts no reaction; a player is only pushed (`Pushable`).
+    pub no_reaction: bool,
+}
+
+impl RowImpacts {
+    /// A row that moves nobody.
+    pub const NONE: Self = Self {
+        hit: Impact::NONE,
+        blocked: Impact::NONE,
+        crit: Impact::NONE,
+        creature: Impact::NONE,
+        creature_blocked: Impact::NONE,
+        creature_crit: Impact::NONE,
+        from_attacker: false,
+        no_reaction: false,
+    };
+
+    /// The impacts of `row`.
+    pub fn of_row(row: &crate::generated::DamageData) -> Self {
+        let cell = |text: Option<&String>| text.and_then(|text| text.trim().parse::<f64>().ok());
+        let hit = Impact::of_cells(
+            row.impact_distance_x,
+            row.impact_distance_y,
+            row.impact_decay_rate,
+        );
+        let blocked = Impact::of_cells(
+            row.block_impact_distance_x,
+            row.block_impact_distance_y,
+            row.block_impact_decay_rate,
+        );
+        let crit = Impact::of_cells(
+            row.crit_impact_distance_x,
+            row.crit_impact_distance_y,
+            row.crit_impact_decay_rate,
+        );
+        // A column of whole metres.
+        #[allow(clippy::cast_precision_loss, reason = "a few metres")]
+        let crit_side_ai = row.crit_impact_distance_x_ai.map(|metres| metres as f64);
+        Self {
+            hit,
+            blocked,
+            crit,
+            creature: Impact::of_ai_cells(
+                hit,
+                cell(row.impact_distance_x_ai.as_ref()),
+                row.impact_distance_y_ai,
+                cell(row.impact_decay_rate_ai.as_ref()),
+            ),
+            creature_blocked: Impact::of_ai_cells(
+                blocked,
+                cell(row.block_impact_distance_x_ai.as_ref()),
+                row.block_impact_distance_y_ai,
+                cell(row.block_impact_decay_rate_ai.as_ref()),
+            ),
+            creature_crit: Impact::of_ai_cells(
+                crit,
+                crit_side_ai,
+                row.crit_impact_distance_y_ai,
+                cell(row.crit_impact_decay_rate_ai.as_ref()),
+            ),
+            from_attacker: row.use_attacker_pos_for_reaction == Some(true)
+                || row
+                    .use_attacker_pos_for_reaction_2
+                    .is_some_and(|flag| flag > 0.0),
+            no_reaction: row.no_reaction == Some(true),
+        }
+    }
+
+    /// The impact on a player: of its block when `blocked`, of a crit when `crit`.
+    pub const fn on_player(&self, blocked: bool, crit: bool) -> Impact {
+        if blocked {
+            self.blocked
+        } else if crit {
+            self.crit
+        } else {
+            self.hit
+        }
+    }
+
+    /// The impact on a creature: of its block when `blocked`, of a crit when `crit`.
+    pub const fn on_creature(&self, blocked: bool, crit: bool) -> Impact {
+        if blocked {
+            self.creature_blocked
+        } else if crit {
+            self.creature_crit
+        } else {
+            self.creature
+        }
+    }
 }
 
 /// The stun in frames that a hit of a damage row of `HitStun_AI` cell `ai_cell` and `HitStun`
@@ -743,6 +916,20 @@ pub fn mob_row_ids(damage_id: &str) -> impl Iterator<Item = &str> {
     std::iter::once(damage_id).chain(slash_base)
 }
 
+/// Whether a vitals row is a named mob or a boss ([`MobType::named`]): creature type
+/// `creature_type`, categories `categories` (comma list), `named_categories` lower case.
+fn is_named(
+    creature_type: Option<&str>,
+    categories: Option<&str>,
+    named_categories: &std::collections::HashSet<String>,
+) -> bool {
+    creature_type.is_some_and(|kind| kind.starts_with("Named") || kind.ends_with("Boss"))
+        || categories.is_some_and(|list| {
+            list.split(',')
+                .any(|category| named_categories.contains(&category.trim().to_ascii_lowercase()))
+        })
+}
+
 /// The plain content of the combat datasheets.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CombatSource {
@@ -792,6 +979,13 @@ impl CombatSource {
     /// The combat content of `tables`.
     pub fn from_tables(tables: &Tables) -> Self {
         let base_rows = || tables.vitals_base_data.iter().flat_map(|table| &table.rows);
+        let named_categories: std::collections::HashSet<String> = tables
+            .vitals_category_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .filter(|row| row.is_named == Some(true))
+            .map(|row| row.vitals_category_id.to_ascii_lowercase())
+            .collect();
         let damage_types: HashMap<&str, u8> = tables
             .damage_type_data
             .iter()
@@ -849,6 +1043,11 @@ impl CombatSource {
                                 .difficulty_tier_override
                                 .and_then(|tier| u32::try_from(tier).ok()),
                             taken_by_type: taken_by_type(row, &damage_types),
+                            named: is_named(
+                                row.creature_type.as_deref(),
+                                row.vitals_categories.as_deref(),
+                                &named_categories,
+                            ),
                         },
                     )
                 })
@@ -1057,7 +1256,9 @@ impl CombatSource {
                         .and_then(|frames| u32::try_from(frames).ok())
                         .unwrap_or(0),
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
+                    creature_power_level: creature_hit_stun(row.power_level_ai, row.power_level),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
+                    impacts: RowImpacts::of_row(row),
                     stagger_mod: row
                         .stagger_dmg_modifier
                         .as_deref()
@@ -1542,6 +1743,28 @@ impl CombatData {
         mob_row_ids(damage_id).find_map(|row| self.table_attack(table, row))
     }
 
+    /// The attack row of a mob's strike ([`CombatData::mob_attack`]), else the one row of its
+    /// table whose id ends with `_<damage_id>` (any case); `None` when two rows end so.
+    ///
+    /// Build 25810808: the reindeer bull plays the elk clips (`npc_elk_anims.adb`, its `ElkBuck`
+    /// tag), which name `Attack_Charge` and `Attack_Panic`; `ReindeerBullDamageTable` holds
+    /// only `Reindeer_Attack_Charge` and `Reindeer_Attack_Panic` (both 1, Strike), so each hit
+    /// landed with no row: coefficient 1, physical. Inferred: the table's prefixed row is the
+    /// attack's row (no retail hit of it is read).
+    pub fn mob_strike(&self, table: &str, damage_id: &str) -> Option<&AttackRow> {
+        self.mob_attack(table, damage_id).or_else(|| {
+            let table = table.to_lowercase();
+            let suffix = format!("_{}", damage_id.to_lowercase());
+            let mut found = self
+                .table_attacks
+                .iter()
+                .filter(|((known, id), _)| *known == table && id.ends_with(&suffix))
+                .map(|(_, row)| row);
+            let row = found.next()?;
+            found.next().is_none().then_some(row)
+        })
+    }
+
     /// The damage table a creature's spell `spell` hits with: the creature's own table
     /// `creature_table` when it holds the spell's row ([`CombatData::mob_attack`]), else the
     /// spell's own `DamageTable`.
@@ -1569,6 +1792,36 @@ impl CombatData {
     /// The heart rune charge of the attack row of key `row` (all 0 for a row it does not know).
     pub fn rune_charge(&self, row: RowKey) -> RuneChargeRow {
         self.rune_charges.get(&row).copied().unwrap_or_default()
+    }
+
+    /// Undying: this data with our own creature attack rows. Each entry `(table, damage_id,
+    /// from_table, from_id)` is a copy of the retail row `from_table`/`from_id` under the name
+    /// `table`/`damage_id`; a row the tables already hold stays, and an entry without its source
+    /// row is left out. Returns the data and the count of rows added.
+    #[must_use]
+    pub fn with_copied_mob_rows(
+        mut self,
+        copies: &[(String, String, String, String)],
+    ) -> (Self, usize) {
+        let mut added = 0;
+        for (table, damage_id, from_table, from_id) in copies {
+            let key = (table.to_lowercase(), damage_id.to_lowercase());
+            if self.table_attacks.contains_key(&key) {
+                continue;
+            }
+            let Some(mut row) = self
+                .table_attacks
+                .get(&(from_table.to_lowercase(), from_id.to_lowercase()))
+                .cloned()
+            else {
+                continue;
+            };
+            row.table.clone_from(table);
+            row.damage_id.clone_from(damage_id);
+            self.table_attacks.insert(key, row);
+            added += 1;
+        }
+        (self, added)
     }
 
     /// This data with the basic attacks of the weapon stances, `attacks`.
@@ -1726,6 +1979,26 @@ impl CombatData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Undying (skillc): an empty `_AI` cell takes the base cell, a filled one its own; the
+    /// decay stays within 0 to 1.
+    #[test]
+    fn creature_impacts_fall_back_to_the_base_cells() {
+        let base = Impact::of_cells(Some(1.0), Some(-7.0), Some(1.5));
+        assert!((base.decay - 1.0).abs() < f32::EPSILON);
+        let creature = Impact::of_ai_cells(base, None, Some(3.0), None);
+        assert!((creature.side_m - 1.0).abs() < f32::EPSILON);
+        assert!((creature.away_m - 3.0).abs() < f32::EPSILON);
+        assert!((creature.decay - 1.0).abs() < f32::EPSILON);
+        assert!(!Impact::NONE.moves() && creature.moves());
+        let row = RowImpacts {
+            blocked: Impact::of_cells(None, Some(1.5), None),
+            crit: Impact::of_cells(None, Some(2.5), None),
+            ..RowImpacts::NONE
+        };
+        assert!((row.on_player(true, true).away_m - 1.5).abs() < f32::EPSILON, "block first");
+        assert!((row.on_player(false, true).away_m - 2.5).abs() < f32::EPSILON);
+    }
     use crate::table::Table;
     use nw_formats::datasheet::{Column, ColumnKind, Datasheet};
 
@@ -1877,6 +2150,7 @@ mod tests {
         let row = AttackRow {
             stagger_mod: 0.5,
             stun_breakout: 0.0,
+            impacts: RowImpacts::NONE,
             ..source().attacks[0].clone()
         };
         let weapon = WeaponRow {
@@ -1944,6 +2218,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn t479_named_comes_from_the_category_flag_or_the_creature_type() {
+        let named: std::collections::HashSet<String> =
+            ["alligator_black_named_00".to_owned()].into();
+        // `Alligator_Black_Named_00` (build 25810808): `CreatureType` Solo, a named category.
+        assert!(is_named(
+            Some("Solo"),
+            Some("Alligator_Black_Named_00, Hostile,Beast"),
+            &named
+        ));
+        assert!(is_named(Some("Named_Solo+"), None, &named));
+        assert!(is_named(Some("DungeonBoss"), Some("Hostile"), &named));
+        assert!(is_named(Some("EliteMiniBoss"), None, &named));
+        assert!(!is_named(Some("Solo"), Some("Alligator_Black_27,Hostile"), &named));
+        assert!(!is_named(Some("Elite+"), None, &named));
+        assert!(!is_named(None, None, &named));
+    }
+
     fn boar() -> MobType {
         MobType {
             health_mod: BOAR_HEALTH_MOD,
@@ -1955,6 +2247,7 @@ mod tests {
             scale: PLAIN_SCALE,
             difficulty_tier: None,
             taken_by_type: Vec::new(),
+            named: false,
         }
     }
 
@@ -2408,8 +2701,10 @@ mod tests {
                     power_level: 0,
                     hit_stun: 0,
                     creature_hit_stun: 0,
+                    creature_power_level: 0,
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
+                    impacts: RowImpacts::NONE,
                 })
                 .to_vec(),
             vision_offsets: vec![("Beast".to_owned(), VISION_OFFSET)],
@@ -2494,6 +2789,37 @@ mod tests {
         assert_eq!(coefficient(DAMNED, HEAVY_SLASH), Some(0.75), "its own row");
         assert_eq!(coefficient(DRYAD, "Beam"), None, "no row of another table");
         assert_eq!(coefficient(DRYAD, "_Slash"), None);
+    }
+
+    /// Build 25810808: `ReindeerBullDamageTable` holds `Reindeer_Attack_Charge` (1) and no
+    /// `Attack_Charge`; the elk clips the bull plays name `Attack_Charge`.
+    #[test]
+    fn a_mob_strike_its_table_lacks_takes_the_one_row_that_ends_with_it() {
+        const BULL: &str = "ReindeerBullDamageTable";
+        const TWO: &str = "TwoDamageTable";
+        let mut source = source();
+        let row = |table: &str, damage_id: &str, coefficient: f64| AttackRow {
+            coefficient,
+            table: table.to_owned(),
+            damage_id: damage_id.to_owned(),
+            ..source.attacks[0].clone()
+        };
+        let rows_of_tables = [
+            row(BULL, "Reindeer_Attack_Charge", 1.0),
+            row(BULL, "Attack_Kick", 0.5),
+            row(TWO, "A_Shot", 0.2),
+            row(TWO, "B_Shot", 0.3),
+        ];
+        source.attacks.extend(rows_of_tables);
+        let data = CombatData::build(source, &rows()).expect("data");
+        let coefficient =
+            |table, damage_id| data.mob_strike(table, damage_id).map(|row| row.coefficient);
+        assert_eq!(coefficient(BULL, "attack_charge"), Some(1.0), "the prefixed row");
+        assert_eq!(coefficient(BULL, "Attack_Kick"), Some(0.5), "its own row first");
+        assert_eq!(coefficient(BULL, "Charge"), Some(1.0), "a shorter end");
+        assert_eq!(coefficient(BULL, "Attack_Panic"), None, "no row ends so");
+        assert_eq!(coefficient(TWO, "Shot"), None, "two rows end so");
+        assert_eq!(coefficient(BULL, ""), None);
     }
 
     #[test]

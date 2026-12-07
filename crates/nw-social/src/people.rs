@@ -166,6 +166,9 @@ impl SocialWorld {
             presence: NO_PLATFORM_PRESENCE,
             platform: NO_PLATFORM,
             platform_user: Vec::new(),
+            faction_tail: nw_messages::player_data::FACTION_TAIL,
+            tail_flag: nw_messages::player_data::ENTRY_TAIL_FLAG,
+            tail_value: nw_messages::player_data::ENTRY_TAIL_VALUE,
         })
     }
 
@@ -189,7 +192,13 @@ impl SocialWorld {
         let players: Vec<PlayerDataView> = found
             .into_iter()
             .take(most)
-            .filter_map(|(_, character)| self.player_view(character))
+            .filter_map(|(_, character)| {
+                let mut view = self.player_view(character)?;
+                if self.is_online(character) && self.sees_online(character, caller) {
+                    view.presence = ONLINE_STATE_ONLINE;
+                }
+                Some(view)
+            })
             .collect();
         let push = if players.is_empty() {
             PlayerPush::RequestFailed(RequestFailedMsg {
@@ -217,7 +226,8 @@ impl SocialWorld {
                 self.befriend(character, other);
             }
             FriendRequest::Invite
-                if !self.lets_in(other, self.privacy_of(other).friend_requests, character) =>
+                if !self.lets_in(other, self.privacy_of(other).friend_requests, character)
+                    || self.blocked_by(other, character) =>
             {
                 // Its privacy settings refuse the request; retail's answer to the sender is
                 // Unknown, so it gets none (Inferred).
@@ -242,26 +252,36 @@ impl SocialWorld {
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             }
             FriendRequest::Reject => self.drop_friend_invite(other, character),
-            FriendRequest::Remove => {
-                self.drop_friend_invite(character, other);
-                let removed = self
-                    .people
-                    .get_mut(&character)
-                    .is_some_and(|person| person.friends.remove(&other));
-                if removed {
-                    if let Some(friend) = self.people.get_mut(&other) {
-                        friend.friends.remove(&character);
-                    }
-                    for (from, to) in [(character, other), (other, character)] {
-                        self.store(StoreOp::RemoveLink {
-                            character: from,
-                            other: to,
-                            kind: LinkKind::Friend,
-                        });
-                    }
-                }
+            FriendRequest::Remove => self.unfriend(character, other),
+        }
+    }
+
+    /// Ends the friendship of `character` and `other` both ways, and its invite from `character`.
+    pub(crate) fn unfriend(&mut self, character: Uuid, other: Uuid) {
+        self.drop_friend_invite(character, other);
+        let removed = self
+            .people
+            .get_mut(&character)
+            .is_some_and(|person| person.friends.remove(&other));
+        if removed {
+            if let Some(friend) = self.people.get_mut(&other) {
+                friend.friends.remove(&character);
+            }
+            for (from, to) in [(character, other), (other, character)] {
+                self.store(StoreOp::RemoveLink {
+                    character: from,
+                    other: to,
+                    kind: LinkKind::Friend,
+                });
             }
         }
+    }
+
+    /// Whether `character` blocked `other` (Undying: a blocked player's friend invite is dropped).
+    fn blocked_by(&self, character: Uuid, other: Uuid) -> bool {
+        self.people
+            .get(&character)
+            .is_some_and(|person| person.blocks.contains(&other))
     }
 
     /// Ends the friend invite of `inviter` to `invitee`.
@@ -586,6 +606,34 @@ mod tests {
             NOW_MS,
         );
         assert!(world.people[&character(2)].friends.is_empty());
+    }
+
+    #[test]
+    fn a_block_ends_the_friendship_and_mutes_chat_as_retail() {
+        use nw_messages::social::players::{
+            CLEAR_SOCIAL_BLOCK_TYPE_INDEX, SET_SOCIAL_BLOCK_TYPE_INDEX,
+        };
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        let bob = character(2).hyphenated().to_string();
+        let friend = |request: u32, other: u128| {
+            let mut args = request.to_be_bytes().to_vec();
+            args.extend(text(&character(other).hyphenated().to_string()));
+            args
+        };
+        call(&mut world, 1, "sim-a", FRIEND_STATUS_CHANGE_TYPE_INDEX, &friend(1, 2), NOW_MS);
+        call(&mut world, 2, "sim-a", FRIEND_STATUS_CHANGE_TYPE_INDEX, &friend(2, 1), NOW_MS);
+        assert!(world.people[&character(1)].friends.contains(&character(2)));
+        call(&mut world, 1, "sim-a", SET_SOCIAL_BLOCK_TYPE_INDEX, &text(&bob), NOW_MS);
+        assert!(world.people[&character(1)].friends.is_empty());
+        assert!(world.people[&character(2)].friends.is_empty());
+        assert_eq!(world.chat_view(character(1)), vec![bob.clone()]);
+        // A blocked player's invite is dropped.
+        call(&mut world, 2, "sim-a", FRIEND_STATUS_CHANGE_TYPE_INDEX, &friend(1, 1), NOW_MS);
+        assert!(world.people[&character(1)].invites_in.is_empty());
+        call(&mut world, 1, "sim-a", CLEAR_SOCIAL_BLOCK_TYPE_INDEX, &text(&bob), NOW_MS);
+        assert!(world.chat_view(character(1)).is_empty());
     }
 
     #[test]

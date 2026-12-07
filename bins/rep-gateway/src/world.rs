@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use nw_bus::{
-    Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, Heartbeat, InputBatch, Join,
-    JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput, Subscription,
-    split_batches, subject,
+    Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, GatewayStatus, Heartbeat,
+    InputBatch, Join, JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
+    Subscription, split_batches, subject,
 };
 use nw_common::time::unix_ms;
 use nw_login::queue::EntryRecord;
@@ -124,6 +124,12 @@ pub struct WorldLinkSettings {
     pub heartbeat_interval: Duration,
     /// Most resumes that wait for the director at one time.
     pub max_resumes_in_flight: usize,
+    /// Undying (gateway per box): the public address in the status (`public_address`).
+    pub public_address: Option<String>,
+    /// Undying (gateway per box): the layers of this machine (`layers`).
+    pub layers: Vec<u16>,
+    /// Undying (gateway per box): `limits.max_connections`, for the status.
+    pub max_players: u32,
 }
 
 /// The inputs of each sim that wait for the next batch, and their bytes.
@@ -205,9 +211,11 @@ impl BusWorld {
         tokio::spawn(world.clone().follow_tables(tables));
         tokio::spawn(world.clone().flush_inputs());
         tokio::spawn(heartbeats(
+            Publisher::start(bus.clone(), HEARTBEAT_QUEUE),
             Publisher::start(bus, HEARTBEAT_QUEUE),
             settings,
             Arc::clone(&world.events),
+            Arc::clone(&world.routes),
         ));
         Ok((world, receivers))
     }
@@ -592,13 +600,17 @@ impl World for BusWorld {
     }
 }
 
-/// Queues this gateway's heartbeat every interval. Ends when every worker is gone.
+/// Queues this gateway's heartbeat, and (Undying, gateway per box) its status with the players
+/// routed through it, every interval. Ends when every worker is gone.
 async fn heartbeats(
     beats: Publisher<Heartbeat>,
+    statuses: Publisher<GatewayStatus>,
     settings: Arc<WorldLinkSettings>,
     events: Arc<Vec<EventSender>>,
+    routes: Arc<Mutex<Routes>>,
 ) {
     let subject = subject::gateway_heartbeat(settings.world_id, &settings.gateway_id);
+    let status_subject = subject::gateway_status(settings.world_id, &settings.gateway_id);
     let own = Heartbeat {
         id: settings.gateway_id.clone(),
         started_at_ms: unix_ms(),
@@ -612,6 +624,20 @@ async fn heartbeats(
         if !beats.send(subject.clone(), own.clone()) {
             tracing::warn!("heartbeat dropped; NATS is behind");
         }
+        // A panic while the lock was held cannot leave the count wrong.
+        let players = routes.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let _ = statuses.send(status_subject.clone(), status_of(&settings, players));
+    }
+}
+
+/// Undying (gateway per box): the status of this gateway with `players` routed.
+fn status_of(settings: &WorldLinkSettings, players: usize) -> GatewayStatus {
+    GatewayStatus {
+        id: settings.gateway_id.clone(),
+        players: u32::try_from(players).unwrap_or(u32::MAX),
+        max_players: settings.max_players,
+        public_address: settings.public_address.clone(),
+        layers: settings.layers.clone(),
     }
 }
 
@@ -728,6 +754,38 @@ pub(crate) mod tests {
             inputs.iter().map(SimInput::size_bytes).sum::<usize>()
         );
     }
+
+    /// Undying (gateway per box): the status carries the link settings and the routed count.
+    #[test]
+    fn the_status_names_the_players_address_and_layers() {
+        let settings = WorldLinkSettings {
+            world_id: Uuid::nil(),
+            gateway_id: BusId::try_from("gw-w2".to_owned()).expect("id"),
+            join_timeout: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(1),
+            max_resumes_in_flight: 64,
+            public_address: Some("203.0.113.2:33435".to_owned()),
+            layers: vec![2],
+            max_players: 2000,
+        };
+        let status = status_of(&settings, 17);
+        assert_eq!(
+            status,
+            GatewayStatus {
+                id: settings.gateway_id.clone(),
+                players: 17,
+                max_players: 2000,
+                public_address: Some("203.0.113.2:33435".to_owned()),
+                layers: vec![2],
+            }
+        );
+        let one_box = WorldLinkSettings {
+            public_address: None,
+            layers: Vec::new(),
+            ..settings
+        };
+        assert_eq!(status_of(&one_box, 0).public_address, None);
+    }
 }
 
 #[cfg(all(test, feature = "infra"))]
@@ -760,6 +818,9 @@ mod bus_tests {
             join_timeout: JOIN_TIMEOUT,
             heartbeat_interval: HEARTBEAT,
             max_resumes_in_flight: RESUMES_IN_FLIGHT,
+            public_address: Some("203.0.113.2:33435".to_owned()),
+            layers: vec![2],
+            max_players: 2000,
         }
     }
 
@@ -972,6 +1033,7 @@ mod bus_tests {
                 })
                 .collect(),
             owners: Vec::new(),
+            layer: 1,
         }
     }
 
@@ -1213,5 +1275,41 @@ mod bus_tests {
             beat.expect("open").expect("decode").message.id,
             settings.gateway_id
         );
+    }
+
+    /// Undying (gateway per box): the status names the routed players, the public address and
+    /// the layers of the machine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gateway_reports_its_status() {
+        let bus = test_bus().await;
+        let settings = settings();
+        let sim = id("sim");
+        director(&bus, settings.world_id, joined(&sim), joined(&sim)).await;
+        let mut statuses = bus
+            .subscribe::<GatewayStatus>(subject::gateway_status(
+                settings.world_id,
+                &settings.gateway_id,
+            ))
+            .await
+            .expect("subscribe");
+        bus.flush().await.expect("flush");
+        let (world, _events) = start_one(&bus, settings.clone()).await;
+        world.join(CONNECTION, &record()).await.expect("join");
+        let routed = async {
+            loop {
+                let status = statuses
+                    .next()
+                    .await
+                    .expect("open")
+                    .expect("decode")
+                    .message;
+                if status.players == 1 {
+                    return status;
+                }
+            }
+        };
+        let status = tokio::time::timeout(WAIT, routed).await.expect("in time");
+        assert_eq!(status.public_address, settings.public_address);
+        assert_eq!(status.layers, vec![2]);
     }
 }

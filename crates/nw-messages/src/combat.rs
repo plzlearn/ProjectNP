@@ -52,13 +52,16 @@ const CAMERA_SHAKE_SMALL: u32 = 0x7545_ea13;
 const HIT_FLAG_CAN_CRIT: u16 = 0x0020;
 /// Hit flags: the hit killed the target.
 const HIT_FLAG_KILLED: u16 = 0x0008;
-/// Hit flags: the target absorbed the hit (retail Thorpe intermission: `0x0420`).
+/// Hit flags: the hit put the target down at death's door (`DamageCausedDeathsDoor`, the fifth
+/// name of `eDamageDealtInfo_NetworkData_Flags`; hits study 2026-12-04: 1,569 retail direct hits, never
+/// with the kill flag; in 131 scanned ledgers 172 of 189 targets got exactly one).
+const HIT_FLAG_DEATHS_DOOR: u16 = 0x0010;
+/// Hit flags: the target absorbed the hit (`IsFullyAbsorbed`, the eleventh name of
+/// `eDamageDealtInfo_NetworkData_Flags`; retail Thorpe intermission: `0x0420`).
 const HIT_FLAG_ABSORBED: u16 = 0x0400;
-/// The camera shake of an absorbed hit and of a melee crit (retail Thorpe intermission, and all
-/// 10 melee crits of the newchar retail capture of 2026-09-18; name Unknown).
+/// The camera shake of a melee crit (newchar retail capture of 2026-09-18: all 10 melee crits;
+/// hits study 2026-12-04: 5,684 of 6,213 flags `0x60` in 42 ledgers; name Unknown).
 const CAMERA_SHAKE_STRONG: u32 = 0x664b_2673;
-/// The item tag of an absorbed hit (retail Thorpe intermission; meaning Unknown).
-const ABSORBED_TAG: u8 = 6;
 /// Hit flags: a ranged hit, a pellet of a spread shot among them (ranged note: `0x21` on every
 /// pellet 2071; the client names the bit `Ranged`, `eDamageDealtInfo_NetworkData_Flags` in
 /// `FUN_1468e36f0`).
@@ -76,6 +79,13 @@ const NO_CAMERA_SHAKE: u32 = 0;
 /// Flags (little-endian `u16`) of every retail 3601 of a creature's melee hit (swing note:
 /// `02 00` on all tutorial hits; the packet catalog names it a direct hit).
 const MELEE_HIT_FLAGS: u16 = 0x0002;
+/// 3601 flags: a projectile's or a spell's hit (hits study 2026-12-04: 983 of 1,089 creature
+/// hits in a shot-named fragment, `Fire_Bow`, `Fire_Rifle`, `Attack_Throw`, carry `0x22`).
+const ON_DAMAGE_RANGED: u16 = 0x0020;
+/// 3601 flags: the hit went through the player's block (hits study 2026-12-04: `0x42` and
+/// `0x62`, 38 of 45 with the block key down; 25 of 31 `0x42` started the full reaction, a guard
+/// break; median damage 0.54 of the same creature's unblocked hit).
+const ON_DAMAGE_THROUGH_BLOCK: u16 = 0x0040;
 
 /// The `DamageTypeData` `IntID` of `Falling` (run-15 fall study: the item tag of all 385
 /// retail fall hits).
@@ -333,19 +343,33 @@ impl DamageDealtMsg {
 }
 
 impl DamageDealtMsg {
-    /// A hit by player `attacker` that target `target` absorbed: no damage (retail Thorpe in his
-    /// intermission, 494210 to 499506 ms).
-    pub fn absorbed(attacker: u64, target: u64) -> Self {
-        Self {
-            u32_e: CAMERA_SHAKE_STRONG,
-            raw_2: (HIT_FLAG_CAN_CRIT | HIT_FLAG_ABSORBED).to_le_bytes(),
-            items: vec![DamageItem {
-                tag: ABSORBED_TAG,
-                amount: 0.0,
-                scale: 0.0,
-            }],
-            ..Self::hit(attacker, target, 0.0, false)
+    /// The same hit, fully absorbed by its target: flag `IsFullyAbsorbed`, every item at amount
+    /// and scale 0 with its own damage type; flags, crit and shake as the hit's (hits study
+    /// 2026-12-04, 224 retail absorbed hits in 31 ledgers: `0x0420` small shake 23 of 28, the
+    /// crit `0x0460` strong 16 of 17, ranged `0x0421` no shake 19 of 19; tags 4, 6, 8, 5 as the
+    /// weapon's; amount and scale 0 in all 224).
+    #[must_use]
+    pub fn fully_absorbed(mut self) -> Self {
+        let flags = u16::from_le_bytes(self.raw_2) | HIT_FLAG_ABSORBED;
+        self.raw_2 = flags.to_le_bytes();
+        for item in &mut self.items {
+            item.amount = 0.0;
+            item.scale = 0.0;
         }
+        self
+    }
+
+    /// The same hit, marked `DamageCausedDeathsDoor` (retail `0x0030`, crit `0x0070`).
+    #[must_use]
+    pub fn deaths_door(mut self) -> Self {
+        let flags = u16::from_le_bytes(self.raw_2) | HIT_FLAG_DEATHS_DOOR;
+        self.raw_2 = flags.to_le_bytes();
+        self
+    }
+
+    /// Whether the hit is marked `IsFullyAbsorbed`.
+    pub fn is_absorbed(&self) -> bool {
+        u16::from_le_bytes(self.raw_2) & HIT_FLAG_ABSORBED != 0
     }
 }
 
@@ -501,6 +525,28 @@ impl OnDamageMsg {
             triple: damage.attacker_at.map(f32::to_bits),
             items,
         }
+    }
+
+    /// The same hit from a projectile ([`ON_DAMAGE_RANGED`]).
+    #[must_use]
+    pub fn ranged(self) -> Self {
+        self.with_flag(ON_DAMAGE_RANGED)
+    }
+
+    /// The same hit, through the player's block ([`ON_DAMAGE_THROUGH_BLOCK`]).
+    #[must_use]
+    pub fn through_block(self) -> Self {
+        self.with_flag(ON_DAMAGE_THROUGH_BLOCK)
+    }
+
+    /// The flags (little-endian `u16`).
+    pub fn flags(&self) -> u16 {
+        u16::from_le_bytes(self.raw_2)
+    }
+
+    fn with_flag(mut self, flag: u16) -> Self {
+        self.raw_2 = (self.flags() | flag).to_le_bytes();
+        self
     }
 }
 
@@ -957,16 +1003,64 @@ mod tests {
 
     #[test]
     fn an_absorbed_hit_is_the_retail_body() {
-        // Retail Thorpe intermission (494210 of the tutorial capture): torso, camera shake
-        // `664b2673`, flags `2004`, one item `06 00000000 00000000`.
+        // Hits study 2026-12-04: retail `0x0420` torso, small shake, the weapon's tag (slash 4
+        // in 94 of 133), amount and scale 0 (23 of 28 with the small shake).
         const RETAIL_TAIL: [u8; 20] = [
-            0x27, 0x5f, 0xbc, 0x85, 0x66, 0x4b, 0x26, 0x73, 0x20, 0x04, 0x01, 0x06, 0, 0, 0, 0, 0,
+            0x27, 0x5f, 0xbc, 0x85, 0x75, 0x45, 0xea, 0x13, 0x20, 0x04, 0x01, 0x04, 0, 0, 0, 0, 0,
             0, 0, 0,
         ];
-        let body = DamageDealtMsg::absorbed(7, (1 << 34) + 3)
-            .encode()
-            .expect("encode");
+        let slash = DamageItem {
+            tag: 4,
+            amount: 812.5,
+            scale: 0.6,
+        };
+        let hit = DamageDealtMsg::melee(7, (1 << 34) + 3, slash, false, false).fully_absorbed();
+        assert!(hit.is_absorbed());
+        let body = hit.encode().expect("encode");
         assert!(body.ends_with(&RETAIL_TAIL), "{body:02x?}");
+        // A crit: `0x0460` with the strong shake (16 of 17).
+        let crit = DamageDealtMsg::melee(7, (1 << 34) + 3, slash, true, false).fully_absorbed();
+        assert_eq!(crit.raw_2, [0x60, 0x04]);
+        assert_eq!(crit.u32_e, CAMERA_SHAKE_STRONG);
+        // A pellet: `0x0421`, no shake (19 of 19).
+        let shot = DamageDealtMsg::pellet(7, (1 << 34) + 3, 40.0, 0.5, false, false).fully_absorbed();
+        assert_eq!(shot.raw_2, [0x21, 0x04]);
+        assert_eq!(shot.u32_e, NO_CAMERA_SHAKE);
+        assert_eq!((shot.items[0].amount, shot.items[0].scale), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_hit_that_downs_a_player_carries_the_deaths_door_flag() {
+        // Hits study 2026-12-04: retail `0x0030` (739), its crit `0x0070` (302).
+        let item = DamageItem {
+            tag: 4,
+            amount: 500.0,
+            scale: 0.7,
+        };
+        let plain = DamageDealtMsg::melee(7, 9, item, false, false).deaths_door();
+        assert_eq!(plain.raw_2, [0x30, 0x00]);
+        let crit = DamageDealtMsg::melee(7, 9, item, true, false).deaths_door();
+        assert_eq!(crit.raw_2, [0x70, 0x00]);
+    }
+
+    #[test]
+    fn a_creature_shot_and_a_hit_through_the_block_carry_the_retail_3601_flags() {
+        // Hits study 2026-12-04: `0x02` melee, `0x22` shot (983 of 1,089), `0x42` through the
+        // block (31), `0x62` a shot through the block (14).
+        let damage = MeleeDamage {
+            attacker: (1 << 34) + 3,
+            amount: 300.0,
+            max_health: 1_000.0,
+            attacker_at: [0.0; 3],
+            tag: 5,
+            scale: 0.56,
+            fire: None,
+        };
+        let melee = OnDamageMsg::melee(7, &damage);
+        assert_eq!(melee.flags(), 0x0002);
+        assert_eq!(melee.clone().ranged().flags(), 0x0022);
+        assert_eq!(melee.clone().through_block().flags(), 0x0042);
+        assert_eq!(melee.ranged().through_block().flags(), 0x0062);
     }
 
     const TARGET: u64 = (1 << 34) + 5;

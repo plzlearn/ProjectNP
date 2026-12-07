@@ -236,6 +236,9 @@ pub struct OpenContainer {
     /// player stands at (28.4 s, the slot a take emptied), 47 for a storage seen from afar
     /// (88.3 s, the two empty slots of an empty storage).
     pub empty_reason: u8,
+    /// Its `bonusMaxEncumbrance` (retail storages 0, 250, 750, 1500 or 2000); Undying (T071):
+    /// a shared storage shows a large one.
+    pub bonus_max_encumbrance: u32,
 }
 
 /// What the gear states show besides the worn items, the bag and the hands.
@@ -259,6 +262,10 @@ pub struct GearExtras {
     /// (slot, hidden). Retail `Hive_Transmog`: a hide of slot 2 sent the entry `2, 1`, the
     /// show again `2, 0`.
     pub hidden_skins: Vec<(u32, bool)>,
+    /// The public `loadoutSwapIncrement`: the loadout switches of this session, `None` before
+    /// the first (retail `gearsets`, `gearsets2`, `Hiveloadouts`: 1 at the first 5442 after the
+    /// login, one more at each switch, 8 of 8).
+    pub loadout_swaps: Option<u8>,
 }
 
 /// The weapon a player holds and the ammo of its first two main-hand options (client-gates
@@ -467,11 +474,14 @@ impl PlayerGear {
                 hide_skins: (!extras.hidden_skins.is_empty())
                     .then(|| list(version, extras.hidden_skins.clone())),
             }),
-            public: Some(PaperdollPublic::of(
-                &equipped.iter().map(ShownItem::of).collect::<Vec<_>>(),
-                version,
-                hands,
-            )),
+            public: Some(PaperdollPublic {
+                loadout_swaps: extras.loadout_swaps,
+                ..PaperdollPublic::of(
+                    &equipped.iter().map(ShownItem::of).collect::<Vec<_>>(),
+                    version,
+                    hands,
+                )
+            }),
         };
         let owned = equipped
             .iter()
@@ -485,7 +495,7 @@ impl PlayerGear {
         let second_container = match &extras.open_container {
             Some(open) => ContainerState {
                 items: Some(list(version, container_records(open))),
-                bonus_max_encumbrance: Some(0),
+                bonus_max_encumbrance: Some(open.bonus_max_encumbrance),
                 can_transfer: Some(open.can_transfer),
                 was_emptied: Some(open.was_emptied),
                 ..ContainerState::default()
@@ -836,6 +846,7 @@ pub(crate) mod tests {
                 was_emptied: false,
                 slots_listed,
                 empty_reason: sync_reason,
+                bonus_max_encumbrance: 0,
             }),
             ..GearExtras::default()
         };

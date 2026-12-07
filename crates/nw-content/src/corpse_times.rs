@@ -2,11 +2,18 @@
 //! (Observed: the median from a creature's death entry to its slot's last group, over the deaths
 //! of 150 retail open-world and side-quest ledgers of `captures-index.txt` and the retail
 //! new-character run `newchar-retail-2026-09-18`; every creature with at least 2 deaths). A creature whose corpse can be skinned is not here: it stays until it
-//! is skinned ([`SKINNED_CORPSE_MS`]).
+//! is skinned ([`SKINNED_CORPSE_MS`]), at most [`UNSKINNED_CORPSE_MS`].
 
 /// How long a skinned corpse stays after its gatherable controller went Depleted (Observed: 5,503
 /// to 5,567 ms over the 7 skinned boars of the same ledgers, median 5,530).
 pub const SKINNED_CORPSE_MS: u64 = 5_530;
+
+/// The longest a skinnable corpse that nobody skins waits before it goes as a skinned one
+/// ([`SKINNED_CORPSE_MS`] later). Observed (AI traces of 951 retail ledgers, recorder within
+/// 40 m, ledger running 5 s past): 528 of 528 such corpses went within 306.2 s of the death;
+/// the longest 6 at 305.66 to 306.22 s (turkey, scarab, scorpion), 10 more at 185.61 to
+/// 185.94 s (a 180 s step); the other 512 sooner, by a rule the recordings do not show.
+pub const UNSKINNED_CORPSE_MS: u64 = 300_000;
 
 /// How long the body of a creature not in [`CORPSE_MS`] stays (Observed: the median of the
 /// table's creatures; most humanoids stay 6 s).

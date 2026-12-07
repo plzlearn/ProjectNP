@@ -8,7 +8,10 @@ use nw_db::{
     Account, AccountConsumable, AccountEntitlement, AnalyticsRecord, BoardEntry, BoardOrder,
     BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting, StatValues, Wallet,
 };
+use nw_db::{BanKind, PendingLogin, PendingPurpose, SecondFactorRow};
 use nw_protocol::launcher_api::LauncherSession;
+
+use crate::pii::Sealed;
 use uuid::Uuid;
 
 /// A store could not answer.
@@ -17,6 +20,9 @@ pub enum StoreError {
     /// That username is already registered.
     #[error("username is already registered")]
     DuplicateUsername,
+    /// Undying: that email is already registered.
+    #[error("email is already registered")]
+    DuplicateEmail,
     /// That character name is used in some world.
     #[error("character name is taken")]
     DuplicateCharacterName,
@@ -43,6 +49,133 @@ pub trait AccountStore: Clone + Send + Sync + 'static {
         username: &str,
         password_hash: &str,
     ) -> impl Future<Output = Result<Account, StoreError>> + Send;
+
+    /// Undying: creates an account with a password login and a sealed email.
+    fn create_password_account_with_email(
+        &self,
+        username: &str,
+        password_hash: &str,
+        email: &Sealed,
+    ) -> impl Future<Output = Result<Account, StoreError>> + Send;
+
+    /// Undying: records that the account used the sealed address now; sets its last login.
+    fn record_ip(
+        &self,
+        account_id: Uuid,
+        ip: &Sealed,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Undying: the reason of an active ban on the value with lookup hash `hash`.
+    fn value_ban(
+        &self,
+        kind: BanKind,
+        hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
+
+    /// Undying: one account by id.
+    fn account(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<Option<Account>, StoreError>> + Send;
+
+    /// Undying: whether the account has an email.
+    fn account_has_email(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: gives an account without an email its sealed email; `false` when it has one.
+    /// Error: [`StoreError::DuplicateEmail`].
+    fn add_account_email(
+        &self,
+        account_id: Uuid,
+        email: &Sealed,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: the second factor of an account.
+    fn second_factor(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<Option<SecondFactorRow>, StoreError>> + Send;
+
+    /// Undying: stores a sealed authenticator secret that waits for its first code.
+    fn set_enrol_secret(
+        &self,
+        account_id: Uuid,
+        enc: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Undying: confirms the waiting secret at `step` and stores the recovery code hashes.
+    fn confirm_totp(
+        &self,
+        account_id: Uuid,
+        step: i64,
+        recovery_hashes: &[[u8; 32]],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: accepts `step` when it is newer than the last accepted one.
+    fn accept_totp_step(
+        &self,
+        account_id: Uuid,
+        step: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: burns an unused recovery code.
+    fn use_recovery_code(
+        &self,
+        account_id: Uuid,
+        hash: [u8; 32],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: counts a wrong code; returns the lock end when this one locked the account.
+    fn second_factor_failure(
+        &self,
+        account_id: Uuid,
+        max_failures: u32,
+        lock_seconds: u64,
+    ) -> impl Future<Output = Result<Option<i64>, StoreError>> + Send;
+
+    /// Undying: stores a pending login.
+    fn create_pending_login(
+        &self,
+        token_hash: [u8; 32],
+        account_id: Uuid,
+        ip_hash: [u8; 32],
+        purpose: PendingPurpose,
+        expires_at: i64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Undying: a live pending login.
+    fn pending_login(
+        &self,
+        token_hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<PendingLogin>, StoreError>> + Send;
+
+    /// Undying: uses up a pending login; false when it was gone.
+    fn take_pending_login(
+        &self,
+        token_hash: [u8; 32],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: marks a launcher session as made after the second step.
+    fn mark_session_verified(
+        &self,
+        token_hash: [u8; 32],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Undying: whether a launcher session was made after the second step.
+    fn session_verified(
+        &self,
+        token_hash: [u8; 32],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Undying: a security event of an account with its sealed address.
+    fn security_event(
+        &self,
+        account_id: Uuid,
+        event: &str,
+        ip: Option<&Sealed>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// The account and stored hash of a lower-case username.
     fn password_login(

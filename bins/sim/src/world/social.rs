@@ -8,7 +8,10 @@ use std::collections::HashMap;
 
 use nw_bus::ConnectionRef;
 use nw_content::titles::{TitleProgress, TitleScope};
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::{ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, PlayerDataView};
+use nw_protocol::cosmetics::{CosmeticKind, rewards_of};
+use nw_messages::social::players::ONLINE_STATE_ONLINE;
 use uuid::Uuid;
 
 use super::{Player, SimWorld};
@@ -50,8 +53,12 @@ impl SimWorld {
                 tracing::debug!(player = player.number, percent, visible, "cull limit");
             }
             ClientOptionMsg::PhasingAck { sequence, .. } => player.flow.ack_phasing(*sequence),
-            ClientOptionMsg::Settings { .. }
-            | ClientOptionMsg::AutoTraversal { .. }
+            ClientOptionMsg::Settings { bits, .. } => {
+                // Undying (T370): 97c9 strafes, 96c9 faces the move (ledger 1524410496550436874).
+                player.strafe_camera = bits & super::facing::STRAFE_CAMERA_BIT != 0;
+                tracing::debug!(player = player.number, bits, "client settings");
+            }
+            ClientOptionMsg::AutoTraversal { .. }
             | ClientOptionMsg::SpectatePublic { .. }
             | ClientOptionMsg::BandwidthMode { .. }
             | ClientOptionMsg::TelemetryOptions { .. } => {
@@ -64,6 +71,15 @@ impl SimWorld {
     pub fn character_of(&self, connection: &ConnectionRef) -> Option<Uuid> {
         let entity = self.by_connection.get(connection)?;
         Some(self.world.get::<Player>(*entity)?.character)
+    }
+
+    /// The online states the player of `connection` was told of others (4128 relayed to it).
+    pub fn online_states_seen(&self, connection: &ConnectionRef) -> HashMap<Uuid, u8> {
+        self.by_connection
+            .get(connection)
+            .and_then(|entity| self.world.get::<Player>(*entity))
+            .map(|player| player.social.online_seen().clone())
+            .unwrap_or_default()
     }
 
     /// The data of the players of `characters` that are in this sim, in world `world`.
@@ -79,13 +95,14 @@ impl SimWorld {
             .filter(|player| characters.contains(&player.character))
             .map(|player| {
                 let level = progression.level_of(player.experience);
-                let view = player_view(
+                let mut view = player_view(
                     player.character,
                     &player.name,
                     player.look.as_ref(),
                     level,
                     world,
                 );
+                view.presence = ONLINE_STATE_ONLINE;
                 (player.character, view)
             })
             .collect()
@@ -134,6 +151,23 @@ impl SimWorld {
             match title.scope {
                 TitleScope::Account => earned.account.push(title.id),
                 TitleScope::Character => earned.character_titles.push(title.id),
+            }
+        }
+        // T075: the entitlement titles every account owns (a title id is the CRC-32 of its
+        // lowercase `TitleID`).
+        // Undying earn store: and the sold titles the account bought.
+        let bought = content
+            .store
+            .locked
+            .iter()
+            .filter(|cosmetic| {
+                cosmetic.kind == CosmeticKind::PlayerTitle && player.holds(&cosmetic.entitlement)
+            })
+            .flat_map(|cosmetic| cosmetic.rewards.iter().map(String::as_str));
+        for title in rewards_of(&content.store.cosmetics, CosmeticKind::PlayerTitle).chain(bought) {
+            let id = lowercase_crc32(title);
+            if !earned.account.contains(&id) {
+                earned.account.push(id);
             }
         }
         Some(earned)
@@ -194,6 +228,25 @@ mod tests {
     }
 
     #[test]
+    fn the_granted_entitlement_titles_are_every_account_s() {
+        use nw_protocol::cosmetics::Cosmetic;
+        const STOIC: &str = "PlayerTitle_Stoic";
+        let mut world = world();
+        Arc::make_mut(&mut world.content).store.cosmetics = vec![Cosmetic {
+            entitlement: "EntitlementTitle_Stoic".to_owned(),
+            name: "Stoic".to_owned(),
+            kind: CosmeticKind::PlayerTitle,
+            rewards: vec![STOIC.to_owned(), LEVEL_TITLE.to_owned()],
+        }];
+        let earned = world.earned_titles(&connection(PLAYER)).expect("here");
+        assert_eq!(
+            earned.account,
+            [lowercase_crc32(LEVEL_TITLE), lowercase_crc32(STOIC)],
+            "each title once"
+        );
+    }
+
+    #[test]
     fn players_of_this_sim_answer_from_their_live_state() {
         let world = world();
         let character = world.character_of(&connection(PLAYER)).expect("here");
@@ -204,6 +257,37 @@ mod tests {
         assert_eq!(view.name, format!("Player{PLAYER}").as_bytes());
         assert_eq!(view.world, world_id.hyphenated().to_string().as_bytes());
         assert_eq!(world.character_of(&connection(OTHER + 1)), None);
+        assert_eq!(view.presence, ONLINE_STATE_ONLINE, "online (eOnlineState)");
+    }
+
+    #[test]
+    fn a_relayed_online_state_is_the_presence_of_a_player_elsewhere() {
+        use nw_messages::social::SocialPush;
+        use nw_messages::social::players::{ONLINE_STATE_CHANGE_TYPE_INDEX, PlayerPush};
+        let mut world = world();
+        let character = world.character_of(&connection(PLAYER)).expect("here");
+        let friend = Uuid::from_u128(77);
+        let push = SocialPush::Player(PlayerPush::OnlineState {
+            character: friend.hyphenated().to_string(),
+            state: ONLINE_STATE_ONLINE,
+        });
+        let delivery = nw_bus::SocialDelivery {
+            recipients: vec![character],
+            header: nw_bus::SocialHeader::Echo {
+                target: 0,
+                entity: 0,
+            },
+            type_index: ONLINE_STATE_CHANGE_TYPE_INDEX,
+            args: push.encode_args().expect("encodes"),
+        };
+        world.apply_social_states(&nw_bus::SocialDeliveries {
+            deliveries: vec![delivery],
+            ..nw_bus::SocialDeliveries::default()
+        });
+        assert_eq!(
+            world.online_states_seen(&connection(PLAYER)).get(&friend),
+            Some(&ONLINE_STATE_ONLINE)
+        );
     }
 
     #[test]

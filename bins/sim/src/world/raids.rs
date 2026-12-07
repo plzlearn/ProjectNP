@@ -107,6 +107,9 @@ pub(super) struct SimRaids {
     /// The open instances of the wars without a result, by war: the instance, its sim and its
     /// phase (the director's news), for the invites of players that get a roster place later.
     open_war_instances: HashMap<Uuid, (Uuid, SimSlot, u64)>,
+    /// Undying: the open instances of wars this sim had not read yet when the news came; their
+    /// invites go out at the next read that has the war.
+    unread_war_instances: HashMap<Uuid, (Uuid, SimSlot, u64)>,
     /// The raid groups of the players of this sim's expedition or catacombs run.
     run_groups: HashMap<Uuid, u8>,
 }
@@ -195,7 +198,10 @@ impl SimWorld {
             .open_war_instances
             .retain(|open, _| wars.war(*open).is_some_and(|war| war.result.is_none()));
         let Some(known) = self.wars.war(war).cloned() else {
-            tracing::warn!(%war, "war instance of a war this sim has not read");
+            tracing::warn!(%war, "war instance of a war this sim has not read; invites wait");
+            if self.raids.unread_war_instances.len() < 64 {
+                self.raids.unread_war_instances.insert(war, target);
+            }
             return;
         };
         if known.result.is_some() {
@@ -224,6 +230,44 @@ impl SimWorld {
                 continue;
             };
             self.invite_to_war_raid(entity, war, target.clone(), Position { x, y, z });
+        }
+    }
+
+    /// Undying: the wars read now that opened their instance before this sim knew them get
+    /// their roster invites.
+    pub(super) fn invite_unread_war_instances(&mut self) {
+        if self.raids.unread_war_instances.is_empty() {
+            return;
+        }
+        let wars = &self.wars;
+        let known: Vec<Uuid> = self
+            .raids
+            .unread_war_instances
+            .keys()
+            .copied()
+            .filter(|war| wars.war(*war).is_some())
+            .collect();
+        for war in known {
+            if let Some(target) = self.raids.unread_war_instances.remove(&war) {
+                self.invite_war_roster(war, target, None);
+            }
+        }
+    }
+
+    /// Undying: the player of `character` came over a sim border, or (T478) logged in and is in
+    /// game: when it has a roster place in a war whose instance is open, it gets its raid invite
+    /// from this sim. The answer to
+    /// an invite goes to the sim that asked, and the sim it left can move it nowhere; the
+    /// social service keeps one invite per activity, so the new one takes the old one's place.
+    pub(super) fn invite_arrived_roster_player(&mut self, character: Uuid) {
+        let open: Vec<(Uuid, (Uuid, SimSlot, u64))> = self
+            .raids
+            .open_war_instances
+            .iter()
+            .map(|(war, target)| (*war, target.clone()))
+            .collect();
+        for (war, target) in open {
+            self.invite_war_roster(war, target, Some(&[character]));
         }
     }
 
@@ -573,6 +617,101 @@ mod tests {
                   "card_component": 0, "state_component": 2},
         "points": []}]}"#;
 
+    /// Undying: a roster player that walks over a sim border gets its invite from the taker;
+    /// a player on no roster gets none.
+    #[test]
+    fn a_roster_player_that_comes_over_a_border_gets_its_invite_again() {
+        let mut world = world_with_spawns(Vec::new());
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            war_forts: nw_content::war_forts::WarForts::parse(LATE_FORT).expect("forts"),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let admit = admit_at(PLAYER, 0.0, true);
+        let other = admit_at(PLAYER + 1, 0.0, true);
+        let placed = war(vec![signup(admit.character, None, Some((ROSTER_GROUP, 0)))]);
+        let war_id = placed.war;
+        world.wars_done(Vec::new(), Ok(vec![placed]));
+        world.invite_war_roster(war_id, target(), None);
+        assert!(world.take_social_inputs().is_empty(), "nobody is here yet");
+
+        world.admit(&other, NOW, SERVER_TIME).expect("admit");
+        world.invite_arrived_roster_player(other.character);
+        assert!(world.take_social_inputs().is_empty(), "on no roster");
+
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        world.invite_arrived_roster_player(admit.character);
+        let inputs = world.take_social_inputs();
+        assert!(
+            matches!(
+                inputs.as_slice(),
+                [SocialInput::RaidInvite { character, activity, group, .. }]
+                    if *character == admit.character && *activity == war_id && *group == ROSTER_GROUP
+            ),
+            "the taker's invite: {inputs:?}"
+        );
+        assert!(world.raids.war_moves.contains_key(&admit.character));
+    }
+
+    /// Undying (T478): a roster player that logs in after the invites went out gets its invite
+    /// once its client is in game, and only once.
+    #[test]
+    fn a_roster_player_that_logs_in_during_the_war_gets_its_invite_in_game() {
+        let mut world = world_with_spawns(Vec::new());
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            war_forts: nw_content::war_forts::WarForts::parse(LATE_FORT).expect("forts"),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let admit = admit_at(PLAYER, 0.0, true);
+        let placed = war(vec![signup(admit.character, None, Some((ROSTER_GROUP, 0)))]);
+        let war_id = placed.war;
+        world.wars_done(Vec::new(), Ok(vec![placed]));
+        world.invite_war_roster(war_id, target(), None);
+        assert!(world.take_social_inputs().is_empty(), "offline at the opening");
+
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        world.take_social_inputs();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.heard_from(&admit.connection);
+        assert!(world.take_social_inputs().is_empty(), "not in game before its card");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .own_card_sent = true;
+        world.heard_from(&admit.connection);
+        let inputs = world.take_social_inputs();
+        assert!(
+            matches!(
+                inputs.as_slice(),
+                [SocialInput::RaidInvite { character, activity, group, .. }]
+                    if *character == admit.character && *activity == war_id && *group == ROSTER_GROUP
+            ),
+            "the login's invite: {inputs:?}"
+        );
+        world.heard_from(&admit.connection);
+        assert!(world.take_social_inputs().is_empty(), "once");
+    }
+
+    #[test]
+    fn an_instance_opened_before_the_war_was_read_invites_at_the_read() {
+        let mut world = world_with_spawns(Vec::new());
+        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            war_forts: nw_content::war_forts::WarForts::parse(LATE_FORT).expect("forts"),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let admit = admit_at(PLAYER, 0.0, true);
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let placed = war(vec![signup(admit.character, None, Some((ROSTER_GROUP, 0)))]);
+        world.invite_war_roster(placed.war, target(), None);
+        assert!(world.take_social_inputs().is_empty(), "the war is not read yet");
+
+        world.wars_done(Vec::new(), Ok(vec![placed]));
+        assert!(
+            matches!(world.take_social_inputs().as_slice(), [SocialInput::RaidInvite { .. }]),
+            "the invite goes out at the read"
+        );
+    }
+
     #[test]
     fn a_player_placed_after_the_instance_opened_gets_its_invite_at_the_next_read() {
         let mut world = world_with_spawns(Vec::new());
@@ -676,6 +815,7 @@ mod tests {
                     game_mode: mode.id.clone(),
                     phase: PHASE,
                     return_level: "newworld_vitaeeterna".to_owned(),
+                    return_layer: 1,
                     return_position: nw_bus::StoredPoint::default(),
                     activated_ns: 1,
                     mutation_difficulty: None,

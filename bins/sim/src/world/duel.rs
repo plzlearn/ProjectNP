@@ -13,13 +13,21 @@
 //!   From here the two can hurt each other.
 //! - each hit between the two: the timer again, 90 s after the hit.
 //! - 83.896: one player's health reaches 0. It goes down (the incapacitated state), it does
-//!   not die. Script state 0, its status 11, an end value 0, the timer again; each player's
+//!   not die. Script state 0, its status 11, `WinningTeamIdx` (the winner's team: 0 here, 1 in
+//!   `Hive_bow_and_spear_in_duels` 49.065 s), the timer again; each player's
 //!   affiliation is empty again and its participant flags change.
 //! - 86.931: the loser's status is 3 again; it stands up with its whole health.
 //! - 91.966: each player's participant state names no mode; the game mode entity goes.
 //!
 //! Inferred: a duel whose timer runs out ends with no loser; a duel ends when one of its
-//! players leaves the sim. Unknown: the meaning of the participant flag bits and of the
+//! players leaves the sim.
+//!
+//! Undying (T249): the duel area (`[duel] area_radius_m`, off when left out): a circle around
+//! the middle of the two players at the start. A player that stays outside it for
+//! `leave_grace_ms` in the fight forfeits: the duel ends with it as the loser, as a fall would,
+//! but it does not go down. Leaving the sim in the fight forfeits too: the other player gets the
+//! duel's end before both leave the mode. The leaver gets one system chat line when it steps
+//! out (Inferred: retail's warning is Unknown). Unknown: the meaning of the participant flag bits and of the
 //! status values, the names of the timers and of the end value (their CRC-32 keys are sent as
 //! retail sent them), and the rule of the team ids (a pair of numbers one apart; this server
 //! takes them from the game mode entity's slot key).
@@ -60,8 +68,12 @@ const LOST_STATUS: u8 = 11;
 /// The keys of the duel's timers: the countdown's end and the fight's end.
 const COUNTDOWN_TIMER: u32 = 0xf920_f724;
 const FIGHT_TIMER: u32 = 0x47d6_e652;
-/// The key of the value the duel's end sets to 0.
-const END_VALUE: u32 = 0x428a_d202;
+/// The key of the value the duel's end sets: `WinningTeamIdx`, the arena's key (Observed: 0 in
+/// both `duel_capture` duels, won by team 0; 1 in `Hive_bow_and_spear_in_duels` 49.065 s, won
+/// by team 1).
+const END_VALUE: u32 = super::arena_match::WINNING_TEAM;
+/// The end value of a duel with no loser (Inferred: no capture ended by its timer).
+const NO_WINNER_VALUE: u64 = 0;
 /// The countdown before the fight.
 const COUNTDOWN_MS: u64 = 6_000;
 /// The fight ends this long after its start or its last hit.
@@ -93,7 +105,7 @@ enum Phase {
 }
 
 /// One duel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Duel {
     /// The slot key of its game mode entity.
     entity: u64,
@@ -104,7 +116,14 @@ pub(super) struct Duel {
     version: u64,
     /// The version of its players' participant lists.
     list_version: u64,
+    /// Undying (T249): the middle of the duel area (east, north).
+    center: [f32; 2],
+    /// Undying (T249): since when (server ms) each player stands outside the area.
+    outside_since: [Option<u64>; DUELISTS],
 }
+
+/// Undying (T249): the line a player gets when it steps out of the duel area.
+const OUT_OF_AREA_LINE: &str = "You left the duel area: go back or you forfeit the duel.";
 
 /// The duels of this sim.
 #[derive(Debug, Default)]
@@ -138,6 +157,13 @@ impl Duel {
             .iter()
             .position(|(player, _)| *player == number)
     }
+}
+
+/// The `WinningTeamIdx` of a duel that `loser` (a team index) lost: the other team.
+fn winning_team(loser: Option<usize>) -> u64 {
+    loser.map_or(NO_WINNER_VALUE, |loser| {
+        (DUELISTS - 1).saturating_sub(loser) as u64
+    })
 }
 
 /// The team id of team `team` of the duel whose game mode entity has slot key `entity`.
@@ -239,6 +265,8 @@ impl SimWorld {
             },
             version: FIRST_LIST_VERSION,
             list_version,
+            center: [middle.x, middle.y],
+            outside_since: [None; DUELISTS],
         });
         tracing::info!(first = first.0, second = second.0, "duel started");
         true
@@ -315,7 +343,7 @@ impl SimWorld {
                         value: LOST_STATUS,
                     }])
                 }),
-                values: Some(full(version, vec![(END_VALUE, 0)])),
+                values: Some(full(version, vec![(END_VALUE, winning_team(loser))])),
                 timers: Some(timers),
                 ..GameModeState::default()
             },
@@ -346,7 +374,18 @@ impl SimWorld {
                     .get::<Player>(*entity)
                     .is_some_and(|player| player.number == *number)
             });
+            // Undying (T249): a player that left the sim in the fight loses; the other gets
+            // the end, and the next tick takes both out.
+            let gone = duel.players.iter().position(|(number, entity)| {
+                !self
+                    .world
+                    .get::<Player>(*entity)
+                    .is_some_and(|player| player.number == *number)
+            });
             match duel.phase {
+                Phase::Fight { .. } if !here => {
+                    self.forfeit_duel(index, gone, now_ms);
+                }
                 _ if !here => {
                     self.leave_duel(index);
                     continue;
@@ -355,6 +394,11 @@ impl SimWorld {
                     self.start_fight(index, now_ms)
                 }
                 Phase::Fight { ends_ms } if now_ms >= ends_ms => self.end_duel(index, None, now_ms),
+                Phase::Fight { .. } => {
+                    if let Some(leaver) = self.duel_area_leaver(index, now_ms) {
+                        self.forfeit_duel(index, Some(leaver), now_ms);
+                    }
+                }
                 Phase::Ended { ended_ms, down } => {
                     if let Some(loser) = down
                         && now_ms >= ended_ms.saturating_add(STAND_UP_MS)
@@ -366,10 +410,61 @@ impl SimWorld {
                         continue;
                     }
                 }
-                Phase::Countdown { .. } | Phase::Fight { .. } => {}
+                Phase::Countdown { .. } => {}
             }
             index += 1;
         }
+    }
+
+    /// Undying (T249): the player of the duel at `index` that stood outside the duel area for
+    /// `[duel] leave_grace_ms` at `now_ms`; notes who steps out (and tells it) and who comes back.
+    /// `None` without an area.
+    fn duel_area_leaver(&mut self, index: usize, now_ms: u64) -> Option<usize> {
+        let rules = self.settings.duel;
+        let radius = rules.area_radius_m?;
+        let duel = self.duels.running[index].clone();
+        let mut leaver = None;
+        for (team, (_, entity)) in duel.players.iter().enumerate() {
+            let Some(at) = self
+                .world
+                .get::<Body>(*entity)
+                .map(|body| body.motion.position())
+            else {
+                continue;
+            };
+            let off = (at.x - duel.center[0]).hypot(at.y - duel.center[1]);
+            if off <= radius {
+                self.duels.running[index].outside_since[team] = None;
+                continue;
+            }
+            match duel.outside_since[team] {
+                None => {
+                    self.duels.running[index].outside_since[team] = Some(now_ms);
+                    let connection = self
+                        .world
+                        .get::<Player>(*entity)
+                        .map(|player| player.connection.clone());
+                    if let Some(connection) = connection {
+                        self.answer_gm_chat(&connection, vec![OUT_OF_AREA_LINE.to_owned()]);
+                    }
+                }
+                Some(out) if now_ms.saturating_sub(out) >= rules.leave_grace_ms => {
+                    leaver = leaver.or(Some(team));
+                }
+                Some(_) => {}
+            }
+        }
+        leaver
+    }
+
+    /// Undying (T249): the duel at `index` ends at `now_ms` with `loser` (a team index) as the
+    /// loser that forfeited: it does not lie down.
+    fn forfeit_duel(&mut self, index: usize, loser: Option<usize>, now_ms: u64) {
+        self.end_duel(index, loser, now_ms);
+        if let Phase::Ended { down, .. } = &mut self.duels.running[index].phase {
+            *down = None;
+        }
+        tracing::info!(?loser, "duel forfeited");
     }
 
     /// The fight of the duel at `index` starts at `now_ms`.
@@ -455,5 +550,120 @@ impl SimWorld {
             }
             self.put_participant_state(entity, left_state(duel.list_version.saturating_add(1)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_sim_core::Position;
+
+    use super::*;
+    use crate::config::DuelConfig;
+    use crate::world::Placement;
+    use crate::world::tests::{NOW, connection, join, world_with_spawns};
+
+    const FIRST: u64 = 1;
+    const SECOND: u64 = 2;
+    const RADIUS_M: f32 = 20.0;
+    const GRACE_MS: u64 = 10_000;
+    const FAR_M: f32 = 60.0;
+
+    /// Two players in the fight of a duel, with the duel area `area`.
+    fn fighting(area: Option<f32>) -> (SimWorld, Entity, Entity) {
+        let mut world = world_with_spawns(Vec::new());
+        world.settings.duel = DuelConfig {
+            area_radius_m: area,
+            leave_grace_ms: GRACE_MS,
+        };
+        join(&mut world, FIRST, 0.0);
+        join(&mut world, SECOND, 3.0);
+        let first = world.player_by_number(FIRST).expect("first");
+        let second = world.player_by_number(SECOND).expect("second");
+        assert!(world.start_duel(first, second));
+        world.server_ms += COUNTDOWN_MS;
+        world.tick_duels();
+        assert!(world.duels.fighting(FIRST, SECOND));
+        (world, first, second)
+    }
+
+    fn move_to_x(world: &mut SimWorld, entity: Entity, x: f32) {
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        world.place_player(entity, Position { x, ..at }, None, Placement::Stand, NOW);
+    }
+
+    fn wait(world: &mut SimWorld, ms: u64) {
+        world.server_ms += ms;
+        world.tick_duels();
+    }
+
+    #[test]
+    fn without_an_area_a_duel_goes_on_anywhere() {
+        let (mut world, _, second) = fighting(None);
+        move_to_x(&mut world, second, 500.0);
+        wait(&mut world, 1);
+        wait(&mut world, GRACE_MS * 2);
+        assert!(world.duels.fighting(FIRST, SECOND));
+    }
+
+    #[test]
+    fn a_player_outside_the_area_for_the_grace_forfeits() {
+        let (mut world, _, second) = fighting(Some(RADIUS_M));
+        move_to_x(&mut world, second, FAR_M);
+        wait(&mut world, 1);
+        assert!(world.duels.fighting(FIRST, SECOND), "warned, not out yet");
+        wait(&mut world, GRACE_MS - 1);
+        assert!(world.duels.fighting(FIRST, SECOND), "one ms left");
+        wait(&mut world, 1);
+        assert!(!world.duels.fighting(FIRST, SECOND), "forfeited");
+        assert!(world.duels.dueling(FIRST), "both still in the mode until it ends");
+        let duel = &world.duels.running[0];
+        assert!(matches!(duel.phase, Phase::Ended { down: None, .. }));
+        let vitals = world.world.get::<Vitals>(second).expect("vitals");
+        assert!(!vitals.fallen(), "a forfeit is no fall");
+        wait(&mut world, LEAVE_MS);
+        assert!(!world.duels.dueling(FIRST) && !world.duels.dueling(SECOND));
+    }
+
+    #[test]
+    fn a_player_that_comes_back_in_time_fights_on() {
+        let (mut world, _, second) = fighting(Some(RADIUS_M));
+        move_to_x(&mut world, second, FAR_M);
+        wait(&mut world, 1);
+        wait(&mut world, GRACE_MS / 2);
+        move_to_x(&mut world, second, 3.0);
+        wait(&mut world, 1);
+        move_to_x(&mut world, second, FAR_M);
+        wait(&mut world, 1);
+        wait(&mut world, GRACE_MS / 2 + 10);
+        assert!(world.duels.fighting(FIRST, SECOND), "the grace starts again");
+    }
+
+    #[test]
+    fn a_player_that_leaves_the_sim_in_the_fight_forfeits() {
+        let (mut world, _, _) = fighting(None);
+        assert!(world.leave(&connection(SECOND)).is_some());
+        wait(&mut world, 1);
+        assert!(world.duels.dueling(FIRST), "the winner gets the end first");
+        assert!(matches!(
+            world.duels.running[0].phase,
+            Phase::Ended { down: None, .. }
+        ));
+        wait(&mut world, 1);
+        assert!(!world.duels.dueling(FIRST), "then both leave the mode");
+    }
+
+    #[test]
+    fn the_end_names_the_winning_team() {
+        // `duel_capture`: team 1 went down both times, 0; `Hive_bow_and_spear_in_duels`: team 0
+        // went down, 1.
+        assert_eq!(winning_team(Some(1)), 0);
+        assert_eq!(winning_team(Some(0)), 1);
+        assert_eq!(winning_team(None), NO_WINNER_VALUE);
+        assert_eq!(END_VALUE, 0x428a_d202);
     }
 }

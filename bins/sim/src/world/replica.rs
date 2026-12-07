@@ -18,17 +18,19 @@
 //! into view, as on retail. A player's new state from its input also goes between ticks
 //! ([`super::remote_now`]); those states take their place in the next tick's budget.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use nw_bus::{
-    GHOST_VISIBLE_ITEMS, GhostItem, GhostMount, GhostName, GhostPosture, GhostPvpFlags,
-    GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState, PlayerGhost,
+    GHOST_EFFECTS, GHOST_VISIBLE_ITEMS, GhostEffect, GhostItem, GhostMount, GhostName, GhostPosture,
+    GhostPvpFlags, GhostSlayer, GhostSlotChange, GhostUpperSlots, ItemLookState, PlayerGhost,
 };
+use nw_messages::alc::PLAYER_DATA_BITS_HIGH;
 use nw_messages::appearance::{
     LOOK_UNCHANGED, PLAYER_APPEARANCE_COMPONENT, PlayerAppearanceState, next_change_flag,
 };
 use nw_messages::faction_state::{FactionStateChange, PublicFaction};
 use nw_messages::mount::riding_active_map;
+use nw_messages::social::states::{GROUPS_STATE_COMPONENT, GroupsState};
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, BundleGroup, BundleMember, CardPlace, DamageReceiverState,
@@ -50,14 +52,15 @@ const VITALS_COMPONENT: u64 = nw_messages::PLAYER_VITALS_COMPONENT;
 const DAMAGE_RECEIVER_COMPONENT: u64 = 14;
 /// The player component of the paperdoll (player component table).
 pub(super) const PAPERDOLL_COMPONENT: u64 = 62;
-/// A remote player this near the viewer goes every tick (our choice: a melee and short-range
-/// fight; retail sent the duel's remote player every 17 ms tick).
-const NEAR_M: f32 = 30.0;
-/// One this near goes every second tick; farther ones every [`FAR_PERIOD_TICKS`] (our choice:
-/// retail's 45-vs-45 war sent remote players at a median 33 ms and a p90 135 ms).
-const MID_M: f32 = 60.0;
-const MID_PERIOD_TICKS: u64 = 2;
-const FAR_PERIOD_TICKS: u64 = 4;
+/// Undying (movement study): retail sends another player's every new state, at every distance it
+/// sees it at (Observed, 28 ledgers, 869,959 new states of other players: the gap to the next new
+/// state was 17/34/51 ms p10/50/90 at 0 to 30 m, 16/34/55 at 30 to 60 m, 15/34/56 at 60 to 90 m
+/// and 16/34/57 beyond, up to 110 m; the 180-player `Reekwater_Invasion` 14/34/58 to 14/34/64 in
+/// each band; a 20 Hz input, `roads-windsward`, 32/50/66 to 28/49/66). Ours sent a player 30 to
+/// 60 m away every second tick and a farther one every fourth: it moved in 67 and 133 ms jumps.
+/// [`REMOTE_GROUPS_PER_TICK`] still bounds a crowd. Band start (m) and retail's median gap (ms).
+pub(super) const RETAIL_GAP_BY_BAND_MS: [(f32, u64); 4] =
+    [(0.0, 34), (30.0, 34), (60.0, 34), (90.0, 34)];
 /// Most remote players one viewer gets in one tick besides cards and changes, with the states it
 /// got since the tick before ([`RemotePlan::send_now`]) (our choice: about 1 KB of 40-byte remote
 /// states, retail's p99 datagram of 1,028 bytes).
@@ -127,11 +130,15 @@ pub(super) struct ReplicaSource {
     /// It has its inventory open (`lookingThroughLoadout`; retail sent others the change too,
     /// newchar 2026-09-18 at 1792696377099).
     pub(super) looking_through_loadout: bool,
+    /// Undying: its `dataBitsHigh` (ALC child 42, [`super::Player::data_bits_high`]).
+    pub(super) data_bits_high: u8,
     /// The mount it rides as others see it (mount state slots 2 and 3; Observed: other players'
     /// cards carried the ridden mount, or 0 and the flags 0x04 for a player on foot).
     pub(super) mount: GhostMount,
     /// The title and the pronoun type it shows (its social state for others).
     pub(super) social: ShownSocial,
+    /// The group and raid it is in, as others see them (their groups state).
+    pub(super) group: ShownGroup,
     /// Its faction and PvP flags (the public slot of its faction state).
     pub(super) faction: PublicFaction,
     /// The non-lightweight status effects others see on it (`m_remoteEffectsMap`, component 44).
@@ -153,7 +160,18 @@ impl ReplicaSource {
                 },
             });
         }
+        // Undying: its effects go with it, so the next sim's viewers keep them over a border.
+        let mut effects = [None; GHOST_EFFECTS];
+        for (shown, (key, effect)) in effects.iter_mut().zip(&self.remote_effects) {
+            *shown = Some(GhostEffect {
+                key: *key,
+                stacks: effect.stacks,
+                potent: effect.potent,
+            });
+        }
         PlayerGhost {
+            yaw: self.view.map(|view| view.yaw),
+            effects,
             character: uuid::Uuid::from_bytes(self.character),
             name: self.name,
             level: self.level,
@@ -220,7 +238,8 @@ impl ReplicaSource {
             look: ghost.look.map(PlayerLook::of_choices),
             health: ghost.health,
             max_health: ghost.max_health,
-            view: ghost.facing.map(|yaw| LookDir {
+            // Undying: the look's own yaw, when the ghost has it; the body's turned the look.
+            view: ghost.yaw.or(ghost.facing).map(|yaw| LookDir {
                 yaw,
                 pitch: ghost.pitch.unwrap_or_default(),
             }),
@@ -285,18 +304,34 @@ impl ReplicaSource {
             in_combat: false,
             target: ghost.target,
             looking_through_loadout: ghost.looking_through_loadout,
+            data_bits_high: PLAYER_DATA_BITS_HIGH,
             mount: ghost.mount,
             social: ShownSocial {
                 title: ghost.title,
                 pronoun: ghost.pronoun,
             },
+            // The ghost has no group (no bus change): viewers next door see none.
+            group: ShownGroup::default(),
             faction: PublicFaction {
                 faction: ghost.faction,
                 pvp_flag: ghost.pvp_flags.pvp,
                 sanctuary: ghost.pvp_flags.sanctuary,
                 ffa_flag: ghost.pvp_flags.free_for_all,
             },
-            remote_effects: Vec::new(),
+            remote_effects: ghost
+                .effects
+                .iter()
+                .flatten()
+                .map(|effect| {
+                    (
+                        effect.key,
+                        RemoteEffect {
+                            stacks: effect.stacks,
+                            potent: effect.potent,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -362,6 +397,40 @@ const fn slot_of_ghost(slot: GhostSlotChange) -> SlotChange {
 }
 
 /// What the viewers were last sent of one player.
+/// The group and raid a player is in as others see them: retail put its groups state on other
+/// players' cards while grouped and sent them each join and leave (Observed: 16 group ledgers,
+/// e.g. `starstone_barrows_group_run`, `Hive_catacombs_test_4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::world) struct ShownGroup {
+    /// The group; all zero for none.
+    pub(in crate::world) group: [u8; RAW_ID_LEN],
+    /// The raid id; 0 for none.
+    pub(in crate::world) raid: u64,
+}
+
+impl ShownGroup {
+    fn state(self, raid: bool) -> BundleMember {
+        BundleMember {
+            component: GROUPS_STATE_COMPONENT,
+            state: MemberState::Groups(GroupsState {
+                group_id: Some(self.group),
+                raid_id: raid.then_some(self.raid),
+                ..GroupsState::default()
+            }),
+        }
+    }
+
+    /// The card's groups state: the group (and the raid in one); none when ungrouped.
+    fn card(self) -> Option<BundleMember> {
+        (self != Self::default()).then(|| self.state(self.raid != 0))
+    }
+
+    /// The change from `before`: the new group, and the raid while in or just out of one.
+    fn change_from(self, before: Self) -> BundleMember {
+        self.state(self.raid != 0 || before.raid != 0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReplicaMemory {
     health: u32,
@@ -372,6 +441,7 @@ pub(super) struct ReplicaMemory {
     looking_through_loadout: bool,
     mount: GhostMount,
     social: ShownSocial,
+    group: ShownGroup,
     faction: PublicFaction,
     /// Its look, and the change flag of the look the viewers have (Inferred: the viewers get
     /// the owner's change with its own flag, 1, 0, 1, ... from the card's 0, as the owner does;
@@ -394,6 +464,9 @@ pub(super) struct ReplicaMemory {
     /// The weapon accuracy of its movement, and how many more states carry it.
     accuracy: f32,
     accuracy_echoes: u8,
+    /// Its `dataBitsHigh`, and how many more states carry it.
+    data_bits_high: u8,
+    data_bits_echoes: u8,
     /// Its remote status effects, their list version, and how many more states carry them.
     remote_effects: Vec<(u16, RemoteEffect)>,
     remote_effects_version: u64,
@@ -427,6 +500,8 @@ pub(super) struct Replica {
     mount_change: Option<BundleMember>,
     /// The change of the title or the pronoun type it shows.
     social_change: Option<ShownSocial>,
+    /// The change of its group or raid, and the raid it left.
+    group_change: Option<(ShownGroup, ShownGroup)>,
     /// The change of its look (a barber change).
     look_change: Option<PlayerAppearanceState>,
     /// The change of its faction or PvP flags as others see them.
@@ -451,6 +526,10 @@ pub(super) struct Replica {
     /// Its state of this tick carries the weapon accuracy of its movement
     /// ([`REMOTE_ACTION_ECHO_STATES`]).
     sends_accuracy: bool,
+    /// Its `dataBitsHigh` changed: the others see it now.
+    data_bits_changed: bool,
+    /// Its state of this tick carries its `dataBitsHigh` ([`REMOTE_ACTION_ECHO_STATES`]).
+    sends_data_bits: bool,
     /// Its remote status effects changed: the others see them now.
     remote_effects_changed: bool,
     /// Its state of this tick carries its remote status effects ([`REMOTE_ACTION_ECHO_STATES`]).
@@ -549,6 +628,12 @@ impl Replica {
             seen.map(|seen| (seen.accuracy, seen.accuracy_echoes)),
             source.movement_accuracy,
         );
+        // Undying: `42=53` as it leaves on a fast travel and on its card where it arrives, `03`
+        // once its client loaded (retail: 398 of 408 departures; cards `53` to `03`, 289).
+        let (data_bits_changed, data_bits_echoes_left) = echoes_from(
+            seen.map(|seen| (seen.data_bits_high, seen.data_bits_echoes)),
+            source.data_bits_high,
+        );
         let remote_effects_changed =
             seen.is_some_and(|seen| seen.remote_effects != source.remote_effects);
         let remote_effects_version = match seen {
@@ -583,6 +668,9 @@ impl Replica {
         let social_change = seen
             .filter(|seen| seen.social != source.social)
             .map(|_| source.social);
+        let group_change = seen
+            .filter(|seen| seen.group != source.group)
+            .map(|seen| (seen.group, source.group));
         let look_flag = seen.map_or(LOOK_UNCHANGED, |seen| seen.look_flag);
         let look_change = seen
             .filter(|seen| seen.look != source.look)
@@ -624,6 +712,7 @@ impl Replica {
             looking_through_loadout: source.looking_through_loadout,
             mount: source.mount,
             social: source.social,
+            group: source.group,
             faction: source.faction,
             look: source.look,
             look_flag: look_change
@@ -644,6 +733,8 @@ impl Replica {
             stamina_echoes: stamina_echoes_left.saturating_sub(1),
             accuracy: source.movement_accuracy,
             accuracy_echoes: accuracy_echoes_left.saturating_sub(1),
+            data_bits_high: source.data_bits_high,
+            data_bits_echoes: data_bits_echoes_left.saturating_sub(1),
             remote_effects: source.remote_effects.clone(),
             remote_effects_version,
             remote_effects_echoes: remote_effects_echoes_left.saturating_sub(1),
@@ -660,6 +751,7 @@ impl Replica {
             loadout_change,
             mount_change,
             social_change,
+            group_change,
             look_change,
             faction_change,
             block_changed,
@@ -672,6 +764,8 @@ impl Replica {
             stamina_changed,
             sends_stamina: stamina_echoes_left > 0,
             sends_accuracy: accuracy_echoes_left > 0,
+            data_bits_changed,
+            sends_data_bits: data_bits_echoes_left > 0,
             remote_effects_changed,
             sends_remote_effects: remote_effects_echoes_left > 0,
             remote_effects_version,
@@ -691,6 +785,7 @@ impl Replica {
             || self.loadout_change.is_some()
             || self.mount_change.is_some()
             || self.social_change.is_some()
+            || self.group_change.is_some()
             || self.look_change.is_some()
             || self.faction_change.is_some()
             || self.block_changed
@@ -698,6 +793,7 @@ impl Replica {
             || self.posture_changed
             || self.flags_changed
             || self.stamina_changed
+            || self.data_bits_changed
             || self.remote_effects_changed
             || self.anchor_moved
             || self.upper_due
@@ -786,6 +882,9 @@ impl Replica {
             // too (general-other-01: slot 2 child 4 `00`).
             put_looking_through_loadout(&mut group.members, source.looking_through_loadout);
             put_member(&mut group.members, source.faction.card().member()?);
+            if let Some(groups) = source.group.card() {
+                put_member(&mut group.members, groups);
+            }
             if !source.remote_effects.is_empty() {
                 put_member(
                     &mut group.members,
@@ -822,6 +921,12 @@ impl Replica {
                     .with_stamina_segments(source.stamina_segments)
                     .with_movement_accuracy(source.movement_accuracy),
                 );
+                if source.data_bits_high != PLAYER_DATA_BITS_HIGH
+                    && let MemberState::Alc(card) = &alc.state
+                    && let Some(card) = card.with_data_bits_high(source.data_bits_high)?
+                {
+                    alc.state = MemberState::Alc(card);
+                }
             }
             // The first state carries the own spawn's sequence time and the whole clock: the
             // viewer's client has them from there.
@@ -871,6 +976,9 @@ impl Replica {
                 component: SOCIAL_COMPONENT,
                 state: social.state(),
             });
+        }
+        if let Some((before, after)) = self.group_change {
+            members.push(after.change_from(before));
         }
         if let Some(change) = self.look_change {
             members.push(BundleMember {
@@ -958,6 +1066,15 @@ impl Replica {
             })?),
         };
         sight.stamp = sight.stamp.after(self.stamp);
+        if self.sends_data_bits
+            && let MemberState::Alc(step) = &member.state
+            && let Some(step) = step.with_data_bits_high(source.data_bits_high)?
+        {
+            return Ok(BundleMember {
+                component: member.component,
+                state: MemberState::Alc(step),
+            });
+        }
         Ok(member)
     }
 }
@@ -973,16 +1090,10 @@ fn echoes_from<T: PartialEq>(seen: Option<(T, u8)>, now: T) -> (bool, u8) {
     }
 }
 
-/// How long a viewer may wait for a remote player `distance_m` away (in ticks): every tick near
-/// or in combat, then less often with distance.
-const fn period_ticks(distance_m: f32, in_combat: bool) -> u64 {
-    if in_combat || distance_m <= NEAR_M {
-        1
-    } else if distance_m <= MID_M {
-        MID_PERIOD_TICKS
-    } else {
-        FAR_PERIOD_TICKS
-    }
+/// How long a viewer may wait for a remote player, in ticks: one at every distance and in or out
+/// of combat ([`RETAIL_GAP_BY_BAND_MS`]).
+const fn period_ticks(_distance_m: f32, _in_combat: bool) -> u64 {
+    1
 }
 
 /// One remote player a viewer may get this tick.
@@ -999,9 +1110,10 @@ pub(super) struct RemoteCandidate<'a> {
 #[derive(Debug, Default)]
 pub(super) struct RemotePlan {
     /// The bundle step each remote player was last sent in, by entity number.
-    last_sent: HashMap<u64, u64>,
+    /// Undying (T389): server entity numbers, with the fast hash (also `sights`).
+    last_sent: FxHashMap<u64, u64>,
     /// What this viewer's client has of each remote player's clocks.
-    sights: HashMap<u64, ViewerSight>,
+    sights: FxHashMap<u64, ViewerSight>,
     /// The remote states without a change it got between ticks since the last pick
     /// ([`Self::send_now`], [`Self::repeat_now`]): they count against the next tick's
     /// [`REMOTE_GROUPS_PER_TICK`].
@@ -1024,11 +1136,16 @@ impl RemotePlan {
     /// longest waiting, then the nearest, at most [`REMOTE_GROUPS_PER_TICK`].
     /// Players no longer seen are forgotten.
     pub(super) fn pick(&mut self, step: u64, candidates: &[RemoteCandidate<'_>]) -> Vec<u64> {
-        let seen = |number: &u64| {
-            candidates
-                .iter()
-                .any(|candidate| candidate.number == *number)
-        };
+        // Undying (T389): a binary search of the sorted numbers, not a scan of the candidates for
+        // each kept entry (quadratic: some 20,000 compares per viewer and tick in a pile of 100).
+        let mut numbers: Vec<u64> = candidates
+            .iter()
+            .map(|candidate| candidate.number)
+            .collect();
+        if !numbers.is_sorted() {
+            numbers.sort_unstable();
+        }
+        let seen = |number: &u64| numbers.binary_search(number).is_ok();
         self.last_sent.retain(|number, _| seen(number));
         self.sights.retain(|number, _| seen(number));
         let mut picked: Vec<u64> = Vec::new();
@@ -1157,8 +1274,10 @@ pub(super) mod tests {
             in_combat: false,
             target: None,
             looking_through_loadout: false,
+            data_bits_high: PLAYER_DATA_BITS_HIGH,
             mount: GhostMount::default(),
             social: ShownSocial::default(),
+            group: ShownGroup::default(),
             faction: PublicFaction::default(),
             remote_effects: Vec::new(),
         }
@@ -1204,11 +1323,11 @@ pub(super) mod tests {
             .collect();
         let mut plan = RemotePlan::default();
         assert!(
-            !plan.send_now(&candidate(CROWD + 1, FAR, &still)),
-            "a far player waits for its tick"
+            plan.send_now(&candidate(CROWD + 1, FAR, &still)),
+            "a far player goes between ticks too, as retail"
         );
         let sent = crowd.iter().filter(|near| plan.send_now(near)).count();
-        assert_eq!(sent, REMOTE_GROUPS_PER_TICK, "at most the tick's budget");
+        assert_eq!(sent, REMOTE_GROUPS_PER_TICK - 1, "at most the tick's budget");
         assert!(
             plan.send_now(&candidate(CROWD + 2, FAR, &changed)),
             "a change always goes"
@@ -1417,6 +1536,76 @@ pub(super) mod tests {
         );
     }
 
+    /// The groups state of a bundle group, when it has one.
+    fn groups_of(group: &BundleGroup) -> Option<GroupsState> {
+        group.members.iter().find_map(|member| match &member.state {
+            MemberState::Groups(state) if member.component == GROUPS_STATE_COMPONENT => {
+                Some(state.clone())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn others_see_the_group_on_the_card_and_each_join_and_leave_as_retail() {
+        let grouped = ReplicaSource {
+            group: ShownGroup {
+                group: [7; RAW_ID_LEN],
+                raid: 0,
+            },
+            ..source()
+        };
+        let (alone, _) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let card = alone
+            .group(5, 9, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("encodes")
+            .expect("a card");
+        assert_eq!(groups_of(&card), None, "no groups state while ungrouped");
+        let (first, seen) = Replica::new(grouped.clone(), AT, None, SPAWNED_MS);
+        let card = first
+            .group(5, 9, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("encodes")
+            .expect("a card");
+        assert_eq!(
+            groups_of(&card),
+            Some(GroupsState {
+                group_id: Some([7; RAW_ID_LEN]),
+                ..GroupsState::default()
+            })
+        );
+        let raid = ReplicaSource {
+            group: ShownGroup {
+                group: [8; RAW_ID_LEN],
+                raid: 33,
+            },
+            ..grouped
+        };
+        let (joined, seen) = Replica::new(raid, AT, Some(&seen), SPAWNED_MS + 10);
+        assert!(joined.changed(), "every viewer gets the change now");
+        let change = joined
+            .group(5, 9, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("encodes")
+            .expect("a change");
+        assert_eq!(
+            groups_of(&change).and_then(|state| state.raid_id),
+            Some(33)
+        );
+        let (left, _) = Replica::new(source(), AT, Some(&seen), SPAWNED_MS + 20);
+        let change = left
+            .group(5, 9, AT, false, HOME_WORLD, &mut ViewerSight::default())
+            .expect("encodes")
+            .expect("a change");
+        // Leaving a raid: zero group and raid id 0 (Observed: change g0 with raid_id).
+        assert_eq!(
+            groups_of(&change),
+            Some(GroupsState {
+                group_id: Some([0; RAW_ID_LEN]),
+                raid_id: Some(0),
+                ..GroupsState::default()
+            })
+        );
+    }
+
     #[test]
     fn changes_are_found_against_what_viewers_saw() {
         let (first, seen) = Replica::new(source(), AT, None, SPAWNED_MS + 10);
@@ -1508,6 +1697,80 @@ pub(super) mod tests {
                 (false, after.clone()),
                 (false, after),
                 (false, None),
+            ]
+        );
+    }
+
+    /// Undying: a fast traveller's `dataBitsHigh` as retail's others got it (fast travel study
+    /// 2026-12-03): `42=53` in the state where it leaves (398 of 408), `53` on its card where it
+    /// arrives (ledger 1522539908676321300, destination capture: `13=1f 15=b910 ... 42=53`), `03`
+    /// once loaded.
+    #[test]
+    fn others_get_a_fast_travellers_data_bits_high_on_the_card_and_the_change() {
+        const DATA_BITS_HIGH: usize = 42;
+        const TRAVEL: u8 = 0x53;
+        const LOADED: u8 = 0x03;
+        let bits = |replica: &Replica| {
+            let group = replica
+                .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+                .expect("group")
+                .expect("state");
+            let MemberState::Alc(alc) = &group.members[0].state else {
+                panic!("the ALC first");
+            };
+            alc.slot0_children()
+                .expect("children")
+                .into_iter()
+                .find(|(child, _)| *child == DATA_BITS_HIGH)
+                .map(|(_, bytes)| bytes)
+        };
+        let travelling = ReplicaSource {
+            data_bits_high: TRAVEL,
+            ..source()
+        };
+        let (card, _) = Replica::new(travelling.clone(), AT, None, SPAWNED_MS);
+        let card = card
+            .group(9, 1, AT, true, HOME_WORLD, &mut ViewerSight::default())
+            .expect("group")
+            .expect("card");
+        let card_bits = card.members.iter().find_map(|member| match &member.state {
+            MemberState::Alc(alc) => alc
+                .slot0_children()
+                .expect("children")
+                .into_iter()
+                .find(|(child, _)| *child == DATA_BITS_HIGH)
+                .map(|(_, bytes)| bytes),
+            _ => None,
+        });
+        assert_eq!(card_bits, Some(vec![TRAVEL]), "the arrival card");
+        let (_, mut seen) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let mut sent = Vec::new();
+        for (tick, now) in [
+            source(),
+            travelling.clone(),
+            travelling.clone(),
+            travelling.clone(),
+            travelling,
+            source(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at_ms = SPAWNED_MS + (u64::try_from(tick).expect("tick") + 1) * 33;
+            let (replica, now_seen) = Replica::new(now, AT, Some(&seen), at_ms);
+            sent.push((replica.changed(), bits(&replica)));
+            seen = now_seen;
+        }
+        let leaving = Some(vec![TRAVEL]);
+        assert_eq!(
+            sent,
+            [
+                (false, None),
+                (true, leaving.clone()),
+                (false, leaving.clone()),
+                (false, leaving),
+                (false, None),
+                (true, Some(vec![LOADED])),
             ]
         );
     }
@@ -1772,8 +2035,30 @@ pub(super) mod tests {
         assert_eq!(card.pos10, far.anchor, "the card is on the shared anchor");
     }
 
+    /// Retail's new-state gap of another player in each distance band is one tick: every band of
+    /// [`RETAIL_GAP_BY_BAND_MS`] gets a still player in every bundle step.
     #[test]
-    fn near_and_fighting_players_go_first_and_far_ones_wait() {
+    fn every_distance_band_gets_a_state_each_tick_as_retail() {
+        let (_, memory) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let (still, _) = Replica::new(source(), AT, Some(&memory), SPAWNED_MS);
+        for (number, (band_m, gap_ms)) in (1_u64..).zip(RETAIL_GAP_BY_BAND_MS) {
+            let ticks = gap_ms.div_ceil(crate::config::TICK_MS);
+            assert_eq!(ticks, 1, "retail's {gap_ms} ms is one tick");
+            let candidates = [RemoteCandidate {
+                number,
+                distance_m: band_m + 1.0,
+                replica: &still,
+                new: false,
+            }];
+            let mut plan = RemotePlan::default();
+            for step in 0..4 {
+                assert_eq!(plan.pick(step, &candidates), [number], "{band_m} m, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn fighting_players_go_first_and_far_ones_every_tick() {
         let (calm, _) = Replica::new(source(), AT, None, SPAWNED_MS);
         let (fighting, _) = Replica::new(
             ReplicaSource {
@@ -1791,11 +2076,10 @@ pub(super) mod tests {
             new: false,
         };
         let mut plan = RemotePlan::default();
-        let far = MID_M + 1.0;
+        let far = RETAIL_GAP_BY_BAND_MS[3].0 + 1.0;
         let candidates = [candidate(1, far, &calm), candidate(2, far, &fighting)];
         assert_eq!(plan.pick(0, &candidates), [2, 1], "a fight first");
-        assert_eq!(plan.pick(1, &candidates), [2], "the far one waits");
-        assert_eq!(plan.pick(FAR_PERIOD_TICKS, &candidates), [2, 1]);
+        assert_eq!(plan.pick(1, &candidates), [2, 1], "far ones every tick too");
         let many: Vec<RemoteCandidate<'_>> = (0..100_u64)
             .map(|number| candidate(number, 1.0, &calm))
             .collect();
@@ -1807,6 +2091,39 @@ pub(super) mod tests {
             second.iter().all(|number| !first.contains(number)),
             "the ones that waited go next"
         );
+    }
+
+    /// Undying (T389): the players no longer among the candidates are forgotten, the others
+    /// kept, whether the candidates come sorted by number or not.
+    #[test]
+    fn a_pick_forgets_exactly_the_players_no_longer_seen() {
+        let (calm, _) = Replica::new(source(), AT, None, SPAWNED_MS);
+        let candidate = |number| RemoteCandidate {
+            number,
+            distance_m: 1.0,
+            replica: &calm,
+            new: false,
+        };
+        for order in [[3_u64, 5, 9, 12], [12, 3, 9, 5]] {
+            let mut plan = RemotePlan::default();
+            let all: Vec<RemoteCandidate<'_>> = order.iter().map(|n| candidate(*n)).collect();
+            plan.pick(0, &all);
+            for number in order {
+                plan.sight(number);
+            }
+            let kept: Vec<RemoteCandidate<'_>> = order
+                .iter()
+                .filter(|n| **n != 9 && **n != 3)
+                .map(|n| candidate(*n))
+                .collect();
+            plan.pick(1, &kept);
+            let mut sent: Vec<u64> = plan.last_sent.keys().copied().collect();
+            let mut sights: Vec<u64> = plan.sights.keys().copied().collect();
+            sent.sort_unstable();
+            sights.sort_unstable();
+            assert_eq!(sent, [5, 12], "{order:?}");
+            assert_eq!(sights, [5, 12], "{order:?}");
+        }
     }
 
     #[test]
@@ -1893,5 +2210,87 @@ pub(super) mod tests {
             !has_effects(&quiet),
             "after echoes, no status effect member"
         );
+    }
+
+    /// Undying: a player that crosses a sim border switches from real to ghost for the viewers
+    /// of the sim it left, and from ghost to real for those of the sim it enters: each viewer
+    /// gets the same bytes either way, so nothing is sent again and nothing drops.
+    #[test]
+    fn a_ghost_and_its_player_send_the_same_bytes() {
+        let states = [
+            ("idle", source()),
+            (
+                "blocking",
+                ReplicaSource {
+                    blocking: true,
+                    ..source()
+                },
+            ),
+            (
+                "sprinting",
+                ReplicaSource {
+                    movement: (0x1b, 1855),
+                    sequence: Some(0.4),
+                    facing: Some(2.0),
+                    view: Some(LookDir {
+                        yaw: 2.5,
+                        pitch: 0.1,
+                    }),
+                    movement_accuracy: 0.5,
+                    ..source()
+                },
+            ),
+            (
+                "mounted",
+                ReplicaSource {
+                    mount: GhostMount {
+                        mount_id: 5,
+                        flags: 1,
+                        dye: [2; nw_bus::MOUNT_DYE_LEN],
+                    },
+                    ..source()
+                },
+            ),
+            (
+                "mid-attack",
+                ReplicaSource {
+                    action: Some(SlayerState {
+                        state: Some(AIM_STATE),
+                        started: Some(AIM_STARTED),
+                        sequence: AIM_SEQUENCE,
+                        second: None,
+                    }),
+                    posture: AlcPosture::Crouch,
+                    ..source()
+                },
+            ),
+            (
+                "status effect",
+                ReplicaSource {
+                    remote_effects: vec![
+                        (3, RemoteEffect::of(2, 1.0)),
+                        (9, RemoteEffect::of(1, 0.0)),
+                    ],
+                    ..source()
+                },
+            ),
+        ];
+        let bytes = |source: ReplicaSource, seen: &ReplicaMemory| {
+            Replica::new(source, AT, Some(seen), SPAWNED_MS + 33)
+                .0
+                .group(9, 1, AT, false, HOME_WORLD, &mut ViewerSight::default())
+                .expect("group")
+        };
+        for (name, real) in states {
+            let ghost = ReplicaSource::of_ghost(&real.ghost());
+            let (_, seen) = Replica::new(real.clone(), AT, None, SPAWNED_MS);
+            assert_eq!(
+                bytes(ghost.clone(), &seen),
+                bytes(real.clone(), &seen),
+                "real to ghost: {name}"
+            );
+            let (_, seen) = Replica::new(ghost.clone(), AT, None, SPAWNED_MS);
+            assert_eq!(bytes(real, &seen), bytes(ghost, &seen), "ghost to real: {name}");
+        }
     }
 }

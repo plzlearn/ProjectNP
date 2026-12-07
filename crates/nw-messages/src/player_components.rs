@@ -109,8 +109,13 @@ const CHILD_ON_DEATH_RESPAWN_COOLDOWN: u32 = 1 << 12;
 /// (live 2026-11-03; Inferred: its UI follows `OnIsChangingMountChanged`).
 const CHILD_IS_CHANGING_MOUNT: u32 = 1 << 16;
 /// The `onDeathRespawnCooldown` of an open-world death (retail: 0.0 in all three captured
-/// deaths; the meaning of other values is Unknown).
+/// deaths). In a war it is the seconds to the player's respawn wave (Observed: 0.3 to 52.1 s in
+/// the war and invasion deaths of `arvaysa_ES_attacker_war_45vs45`, `CK_won_offensive_war`,
+/// `joining_defending_war_2` and `Reekwater_Invasion`; the 1938 came once it ran out).
 const OPEN_WORLD_RESPAWN_COOLDOWN: f32 = 0.0;
+/// The `onDeathRespawnCooldown` after a respawn (Observed: -1.0, 80 to 450 ms after every
+/// answered 1938 of the war ledgers and of `Hivecamp` and `HiveNormaleStarstone`).
+pub const RESPAWNED_COOLDOWN_S: f32 = -1.0;
 /// The component of the player's 3935 state.
 pub const PLAYER_COMPONENT_COMPONENT: u64 = 9;
 /// Slot-byte bit for slot 2 (packet `group1`: `characterId`, `playerConnected`, …).
@@ -492,9 +497,13 @@ impl EmptyState {
         if byte == NO_SLOT {
             return Ok(Self { class });
         }
-        if body.first() != Some(&byte) || reader.bytes(body.len() - 1)? != &body[1..] {
+        // A shorter body (a delta) is not this one either: Unsized, so the walk falls back to
+        // the wire layout instead of failing on the missing bytes.
+        if body.first() != Some(&byte) || reader.rest().get(..body.len() - 1) != Some(&body[1..])
+        {
             return Err(unsized_body);
         }
+        reader.bytes(body.len() - 1)?;
         Ok(Self { class })
     }
 
@@ -578,6 +587,41 @@ impl PlayerComponentState {
             looking_through_loadout: None,
             is_in_store: None,
         }
+    }
+
+    /// The change of `onDeathRespawnCooldown` to `seconds` ([`OPEN_WORLD_RESPAWN_COOLDOWN`]).
+    pub fn respawn_cooldown(seconds: f32) -> Self {
+        Self {
+            on_death_respawn_cooldown: Some(seconds),
+            ..Self::default()
+        }
+    }
+
+    /// Takes every child that `later` sets over this one.
+    pub fn merge(&mut self, later: Self) {
+        let Self {
+            account_in_probation,
+            session_start,
+            on_death_respawn_cooldown,
+            is_changing_mount,
+            character_id,
+            character_name,
+            home_world_id,
+            player_connected,
+            looking_through_loadout,
+            is_in_store,
+        } = later;
+        self.account_in_probation = account_in_probation.or(self.account_in_probation);
+        self.session_start = session_start.or(self.session_start);
+        self.on_death_respawn_cooldown =
+            on_death_respawn_cooldown.or(self.on_death_respawn_cooldown);
+        self.is_changing_mount = is_changing_mount.or(self.is_changing_mount);
+        self.character_id = character_id.or(self.character_id);
+        self.character_name = character_name.or_else(|| self.character_name.take());
+        self.home_world_id = home_world_id.or(self.home_world_id);
+        self.player_connected = player_connected.or(self.player_connected);
+        self.looking_through_loadout = looking_through_loadout.or(self.looking_through_loadout);
+        self.is_in_store = is_in_store.or(self.is_in_store);
     }
 
     /// The change of `lookingThroughLoadout` to `looking`. Retail sends it at every open and
@@ -1367,6 +1411,9 @@ pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
             ) => {
                 earlier.merge(later);
             }
+            (MemberState::PlayerComponent(earlier), MemberState::PlayerComponent(later)) => {
+                earlier.merge(later);
+            }
             (state, later) => *state = later,
         },
         None => members.insert(members.len().saturating_sub(1), member),
@@ -1419,6 +1466,16 @@ pub fn put_is_changing_mount(members: &mut Vec<BundleMember>, changing: bool) {
         members,
         PlayerComponentState::changing_mount(changing),
         |state| state.is_changing_mount = Some(changing),
+    );
+}
+
+/// Puts the change of `onDeathRespawnCooldown` to `seconds` into the own group `members`, as
+/// [`put_looking_through_loadout`] puts its change.
+pub fn put_respawn_cooldown(members: &mut Vec<BundleMember>, seconds: f32) {
+    put_player_change(
+        members,
+        PlayerComponentState::respawn_cooldown(seconds),
+        |state| state.on_death_respawn_cooldown = Some(seconds),
     );
 }
 
@@ -1858,6 +1915,31 @@ mod tests {
         let mut writer = Writer::new();
         state.write(&mut writer).expect("write");
         assert_eq!(writer.finish(), RETAIL_BODY);
+    }
+
+    /// Undying (T477): a war's wait put after the death's 3935 takes its place and keeps the
+    /// other children of that 3935.
+    #[test]
+    fn a_respawn_cooldown_put_after_a_death_keeps_the_other_children() {
+        const WAIT_S: f32 = 12.5;
+        let mut members = vec![BundleMember {
+            component: PLAYER_COMPONENT_COMPONENT,
+            state: MemberState::PlayerComponent(PlayerComponentState::died()),
+        }];
+        put_looking_through_loadout(&mut members, true);
+        let mut extra = Vec::new();
+        put_respawn_cooldown(&mut extra, WAIT_S);
+        for member in extra {
+            put_member(&mut members, member);
+        }
+        let [member] = members.as_slice() else {
+            panic!("one 3935: {members:?}");
+        };
+        let MemberState::PlayerComponent(state) = &member.state else {
+            panic!("a 3935");
+        };
+        assert_eq!(state.on_death_respawn_cooldown, Some(WAIT_S));
+        assert_eq!(state.looking_through_loadout, Some(true));
     }
 
     #[test]
@@ -2575,5 +2657,40 @@ mod tests {
             hex(&STAT_MULTIPLIER_PUBLIC_FIRST_BODY),
             "040100010301010000271001"
         );
+    }
+
+    /// A slot 1 delta of the stat multiplier table, shorter than the 518-byte first body, falls
+    /// back to the wire layout and the walk goes on (before, it failed "517 bytes needed").
+    /// Same layout as retail's own-player deltas (`02 01`, count, mask, key, version,
+    /// multiplier, flag; 1533164617285505324_Swimming record 3413); the values are made up.
+    /// The second member is a retail mob's body (mob prefab table, component 8, slot 2).
+    #[test]
+    fn a_short_stat_multiplier_delta_is_read_by_its_layout() {
+        use crate::payload::BundlePayload;
+        use nw_reflect::{TypeId, encode_type_id};
+        const DELTA: [u8; 12] = [
+            0x02, 0x01, 0x01, 0x01, 0x0b, 0x01, 0x01, 0x00, 0x00, 0x27, 0x10, 0x00,
+        ];
+        const MOB_BODY: [u8; 12] = [
+            0x04, 0x01, 0x00, 0x01, 0x02, 0x01, 0x01, 0x00, 0x00, 0x27, 0x74, 0x01,
+        ];
+        let state = MemberState::decode(STAT_MULTIPLIER_TABLE_TYPE_INDEX, &DELTA).expect("delta");
+        assert_eq!(
+            state,
+            MemberState::Recorded {
+                class: STAT_MULTIPLIER_TABLE_TYPE_INDEX,
+                body: DELTA.to_vec()
+            }
+        );
+        let class =
+            encode_type_id(&TypeId::FileSlot(STAT_MULTIPLIER_TABLE_TYPE_INDEX)).expect("class");
+        let mut payload = Writer::new();
+        payload.prefixed(1).expect("interest").u8(2);
+        payload.prefixed(43).expect("component").bytes(&class).bytes(&DELTA);
+        payload.prefixed(8).expect("component").bytes(&class).bytes(&MOB_BODY);
+        let known = BundlePayload::decode_known(&payload.finish()).expect("payload");
+        assert_eq!(known.failed, None);
+        assert_eq!(known.members.len(), 2);
+        assert_eq!(known.members[1].0.component, 8);
     }
 }

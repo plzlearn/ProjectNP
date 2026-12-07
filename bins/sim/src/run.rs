@@ -28,6 +28,7 @@ use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
+use nw_sim_core::walk_map_file::WalkMapFile;
 use nw_sim_core::{LevelGround, level_bounds};
 use nw_world::WorldFile;
 use nw_world::camps::CampSlices;
@@ -135,9 +136,17 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         global: secret(&config.global_database_password_env)?,
     };
     let _log_flush = init_logging(&config.log_filter)?;
+    // Undying (T083): a reason log that cannot start leaves the sim running without it.
+    if let Some(dir) = &config.ledger_dir {
+        match crate::reason_log::start(dir.clone(), config.sim_id.to_string()) {
+            Ok(()) => tracing::info!(dir = %dir.display(), "coin and item reason log on"),
+            Err(error) => tracing::error!(%error, dir = %dir.display(), "reason log off"),
+        }
+    }
     let level = load_level(&config, &nw_content::layout::content_dir())?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_start(|| crate::tail_trace::pin(crate::tail_trace::Role::Runtime))
         .build()
         .map_err(RunError::Runtime)?
         .block_on(serve_async(config, passwords, level))
@@ -157,6 +166,63 @@ pub struct LoadedLevel {
     pub design: LevelDesign,
     /// The mob AI data.
     pub mob_ai: Arc<MobAi>,
+    /// Undying (walk map file): the level's walk map built ahead of time, when the content has
+    /// one for this level and its files ([`load_walk_map_file`]).
+    pub walk_map_file: Option<Arc<WalkMapFile>>,
+}
+
+/// Undying (walk map file): the walk map built ahead of time for `level` of `layout`
+/// (`levels/<level>/walk-map.bin`, `content-tool walk-map`), when it is there, reads, was built
+/// for this level, its world and collision files (their sizes) and the map's body. `None`
+/// otherwise, with a log line why: the map then judges every cell live.
+pub fn load_walk_map_file(layout: &ContentLayout, level: &str) -> Option<Arc<WalkMapFile>> {
+    let path = layout
+        .level_file(nw_content::layout::COLLISION, level)
+        .with_file_name(nw_sim_core::walk_map_file::FILE_NAME);
+    let started = std::time::Instant::now();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::info!(path = %path.display(), %error, "no walk map file: the walk map judges live");
+            return None;
+        }
+    };
+    let file = match WalkMapFile::from_bytes(&bytes) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "walk map file not read");
+            return None;
+        }
+    };
+    let size_of = |file: nw_content::layout::LevelFile| {
+        std::fs::metadata(layout.level_file(file, level)).map_or(0, |meta| meta.len())
+    };
+    let source = file.source();
+    let fits = source.level == level
+        && source.world_bytes == size_of(nw_content::layout::WORLD)
+        && source.collision_bytes == size_of(nw_content::layout::COLLISION)
+        && source.body.height_m.to_bits() == MOB_BODY.height_m.to_bits()
+        && source.body.step_m.to_bits() == MOB_BODY.step_m.to_bits()
+        && source.body.max_slope_deg.to_bits() == MOB_BODY.max_slope_deg.to_bits();
+    if !fits {
+        tracing::warn!(
+            path = %path.display(),
+            "walk map file built for another level, level files or body: not used"
+        );
+        return None;
+    }
+    let size = file.size();
+    tracing::info!(
+        path = %path.display(),
+        file_bytes = bytes.len(),
+        memory_bytes = size.bytes,
+        columns = size.columns,
+        layer_tiles = size.layer_tiles,
+        radii_mm = ?file.radii_mm(),
+        load_ms = started.elapsed().as_millis(),
+        "walk map file"
+    );
+    Some(Arc::new(file))
 }
 
 /// Reads the world file, the level collision, the content bundle and the side tables of the
@@ -242,6 +308,12 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let ground = ground_over(Arc::clone(&collision));
     let mob_ground = ground_over(mob_collision).with_marks(marks);
     log_memory("collision indexes and ground");
+    let walk_map_file = if config.mob_walk_map && config.mob_walk_map_file {
+        load_walk_map_file(&layout, &config.level)
+    } else {
+        None
+    };
+    log_memory("walk map file");
     let gameplay = load_gameplay(&config.edge_config, config.world_id)?;
     let mut bundle = ContentBundle::load(&layout).map_err(RunError::Bundle)?;
     datatable_overrides::apply(&mut bundle.tables, &gameplay.datatable_overrides)?;
@@ -286,12 +358,27 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         }
     };
     // Only the combat rows and the player content stay; the rest of the bundle is dropped here.
-    let combat = Arc::new(
-        CombatData::from_tables(&bundle.tables, &config.combat.rows())?
-            .with_player_attacks(player_attacks)
-            .with_player_abilities(player_abilities)
-            .with_player_sequences(player_sequences),
-    );
+    // Undying: our own creature attack rows, each a copy of a retail row
+    // (combat/mob-attack-copies.json: [[table, damage_id, from_table, from_id], ...]).
+    let mob_row_copies: Vec<(String, String, String, String)> = {
+        let path = layout
+            .file(nw_content::layout::PLAYER_ATTACKS)
+            .with_file_name("mob-attack-copies.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                tracing::warn!(%error, "bad mob attack copies file: none taken");
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        }
+    };
+    let (combat, copied) = CombatData::from_tables(&bundle.tables, &config.combat.rows())?
+        .with_player_attacks(player_attacks)
+        .with_player_abilities(player_abilities)
+        .with_player_sequences(player_sequences)
+        .with_copied_mob_rows(&mob_row_copies);
+    tracing::info!(asked = mob_row_copies.len(), added = copied, "our creature attack rows");
+    let combat = Arc::new(combat);
     let creature_animations = match CreatureAnimations::load(&layout) {
         Ok(table) => {
             tracing::info!(creatures = table.len(), "creature animation table");
@@ -390,7 +477,15 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         }
     }
     .with_slice_vitals(slice_vitals)
-    .with_standing(standing);
+    .with_standing(standing)
+    .with_collider_radii(
+        creature_animations
+            .iter()
+            .filter_map(|(asset, creature)| Some((*asset, creature.collider_radius_m()?))),
+    )
+    .with_standoffs(creature_animations.iter().filter_map(|(asset, creature)| {
+        Some((*asset, crate::mob_ai::standoff_m(&creature.slice)?))
+    }));
     log_memory("AI data");
     let tutorial_level = match FtueLevel::load(&layout) {
         Ok(level) => {
@@ -419,8 +514,96 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         AssetSolids::of(&deferred_level, &collision, &content.tutorial_level.assets);
     content.slice_solids = SliceSolids::of(&deferred_level, &collision);
     content.trading_post = config.trading_post.clone();
+    // Undying (T190): the operator's attribute points of item perks.
+    content.gear_attributes = std::mem::take(&mut content.gear_attributes).with_configured(
+        config
+            .gear_attribute_perks
+            .iter()
+            .map(|perk| (perk.perk.clone(), perk.points)),
+    );
     content.store = store_table(&bundle.tables, &bundle.text);
+    // Undying (T203): every account holds every emote entitlement.
+    let emotes = nw_content::emote_unlocks::emote_entitlements(&bundle.tables);
+    tracing::info!(entitlements = emotes.len(), "emotes free for all");
+    content.store.held_by_all.extend(emotes);
+    let emote_texts = match nw_content::emote_lines::EmoteTexts::load(&layout) {
+        Ok(texts) => texts,
+        Err(error) => {
+            tracing::warn!(%error, "no emote texts: only English emote lines play");
+            nw_content::emote_lines::EmoteTexts::default()
+        }
+    };
+    content.emote_lines = nw_content::emote_lines::EmoteLines::of_languages(
+        &bundle.tables,
+        &bundle.text,
+        &emote_texts,
+    );
+    tracing::info!(
+        forms = content.emote_lines.len(),
+        languages = emote_texts.languages.len() + 1,
+        "emote lines"
+    );
     content.shop = load_shop(&config.edge_config)?;
+    // T075: one rule grants every retail cosmetic; off, none is granted.
+    if content.shop.all_cosmetics_free {
+        content.store.free_all();
+        content.skins.grant_all();
+        content.dyes.free_store_colors();
+        tracing::info!(
+            cosmetics = content.store.cosmetics.len(),
+            skins = content.skins.granted_count(),
+            "every retail cosmetic is every account's"
+        );
+    } else if content.store.locked.is_empty() {
+        content.store.cosmetics.clear();
+    } else {
+        // Undying earn store: what the store sells is owned once bought, the rest by all.
+        use nw_protocol::cosmetics::{Cosmetic, CosmeticKind};
+        fn of_kind(list: &[Cosmetic], kind: CosmeticKind) -> Vec<(&str, &str)> {
+            list.iter()
+                .filter(|cosmetic| cosmetic.kind == kind)
+                .flat_map(|cosmetic| {
+                    cosmetic
+                        .rewards
+                        .iter()
+                        .map(|reward| (cosmetic.entitlement.as_str(), reward.as_str()))
+                })
+                .collect()
+        }
+        content.skins.grant_all();
+        let (locked, free) = (&content.store.locked, &content.store.cosmetics);
+        let skins = content.skins.lock(
+            of_kind(locked, CosmeticKind::ItemSkin),
+            of_kind(free, CosmeticKind::ItemSkin).into_iter().map(|(_, item)| item),
+        );
+        let colors = content.dyes.lock(
+            of_kind(locked, CosmeticKind::ItemDye),
+            of_kind(free, CosmeticKind::ItemDye).into_iter().map(|(_, item)| item),
+        );
+        let store = &mut content.store;
+        let emotes = store.held_by_all.len();
+        let sold: Vec<String> = store
+            .held_by_all
+            .iter()
+            .filter(|held| store.is_locked(&held.entitlement))
+            .map(|held| held.entitlement.clone())
+            .collect();
+        store.held_by_all.retain(|held| !sold.contains(&held.entitlement));
+        tracing::info!(
+            offers = store.offers.len(),
+            locked = store.locked.len(),
+            free = store.cosmetics.len(),
+            skins,
+            colors,
+            emotes_locked = emotes - store.held_by_all.len(),
+            "earn store: sold cosmetics are owned once bought"
+        );
+    }
+    // Undying earn store: the level cap is a milestone (owner rule).
+    let cap = content.progression.max_level().saturating_add(1);
+    if content.shop.earn.enabled && !content.shop.earn.level_milestones.contains(&cap) {
+        tracing::warn!(cap, "[shop.earn] level_milestones misses the level cap");
+    }
     for entitlement in content.shop.mount_prices.keys() {
         if content.store.mount_of(entitlement).is_none() {
             tracing::warn!(
@@ -436,6 +619,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         }
     }
     content.dungeon_scripts = dungeon_scripts;
+    content.mutations =
+        std::mem::take(&mut content.mutations).with_rotation(config.mutation_rotation);
     content.catacomb_tiles = match CatacombTiles::load(&layout) {
         Ok(tiles) => {
             tracing::info!(variations = tiles.by_variation.len(), "catacombs tiles");
@@ -761,6 +946,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         content,
         design,
         mob_ai: Arc::new(mob_ai),
+        walk_map_file,
     })
 }
 
@@ -1004,21 +1190,35 @@ async fn serve_async(
         content: level.content,
         snapshot_interval: (config.admin.snapshot_interval_ms != 0)
             .then(|| std::time::Duration::from_millis(config.admin.snapshot_interval_ms)),
+        feedback_layer_list: (config.feedback_layer_list_ms != 0)
+            .then(|| std::time::Duration::from_millis(config.feedback_layer_list_ms)),
     };
     let shutdown = async {
         // A failed signal handler means sim runs until killed.
         let _ = nw_common::shutdown::stop_signal().await;
     };
     let databases = Databases { world: db, global };
-    tracing::info!(on = config.mob_walk_map, "mob walk map");
+    tracing::info!(
+        on = config.mob_walk_map,
+        file = level.walk_map_file.is_some(),
+        "mob walk map"
+    );
+    let mob_ground = WalkMapGround::new(level.mob_ground, MOB_BODY, config.mob_walk_map);
+    let mob_ground = match level.walk_map_file {
+        Some(file) => mob_ground.with_file(file),
+        None => mob_ground,
+    };
+    let mob_ground = Arc::new(mob_ground);
+    // Undying (tail1): cells over a tick's judge budget are judged on their own thread.
+    if config.mob_walk_map
+        && let Err(error) = WalkMapGround::judge_off_tick(&mob_ground)
+    {
+        tracing::warn!(%error, "walk map cells stay in the tick");
+    }
     Ok(serve_loop(
         settings,
         level.ground,
-        Arc::new(WalkMapGround::new(
-            level.mob_ground,
-            MOB_BODY,
-            config.mob_walk_map,
-        )),
+        mob_ground,
         bus,
         databases,
         shutdown,

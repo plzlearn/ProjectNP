@@ -36,12 +36,13 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::combat::ReactionSequence;
-use nw_content::player_attacks::{AttackMotion, ReactionEntry, stance_key};
+use nw_content::player_attacks::{AttackMotion, stance_key};
 use nw_formats::mannequin::CageWorld;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::EquipLoad;
 
 use super::attack::{Blow, INPUT_RECORD_MS, Vitals};
+use super::forced_motion::Curve;
 use super::gear::Gear;
 use super::mob_timeline::HitSide;
 use super::stamina::Guard;
@@ -136,6 +137,16 @@ impl Grit {
         last_hit_ms: None,
     };
 
+    /// Undying: its value and the time of its last hit, for a sim border crossing.
+    pub(super) const fn parts(self) -> (f32, Option<u64>) {
+        (self.value, self.last_hit_ms)
+    }
+
+    /// Undying: the grit a crossing carried, its last hit at `last_hit_ms` on this sim's clock.
+    pub(super) const fn of_parts(value: f32, last_hit_ms: Option<u64>) -> Self {
+        Self { value, last_hit_ms }
+    }
+
     /// Its value at `now_ms`.
     fn value_at(self, now_ms: u64) -> f32 {
         match self.last_hit_ms {
@@ -175,6 +186,16 @@ impl ReactionCount {
     /// Whether a dodge breaks the reaction out (`StunToBreakout=2`).
     pub(super) fn dodge_breaks_out(self) -> bool {
         self.0 >= DODGE_BREAKOUT
+    }
+
+    /// Undying: the count, for a sim border crossing.
+    pub(super) const fn count(self) -> f32 {
+        self.0
+    }
+
+    /// Undying: the count a crossing carried.
+    pub(super) const fn of_count(count: f32) -> Self {
+        Self(count)
     }
 }
 
@@ -290,10 +311,11 @@ fn reaction_times(stun_ms: u64) -> (u64, u64) {
     (end_after_ms, end_after_ms.saturating_sub(frame))
 }
 
-/// The motion of a reaction entry that holds the keys for `held_ms`: its root motion, else a
-/// still body for that time (the keys stay held all the same).
-fn reaction_motion(entry: &ReactionEntry, held_ms: u64) -> Arc<AttackMotion> {
-    Arc::new(entry.motion.clone().unwrap_or_else(|| AttackMotion {
+/// The motion of a reaction that holds the keys for `held_ms`: a still body. Undying (skillc):
+/// its root motion is not played, the hit's push moves the body ([`super::forced_motion`];
+/// Observed: the same sequence moved by different totals for rows of different push).
+pub(super) fn still_motion(held_ms: u64) -> Arc<AttackMotion> {
+    Arc::new(AttackMotion {
         // A reaction holds for a few seconds at most.
         #[allow(clippy::cast_precision_loss)]
         step_ms: held_ms as f32,
@@ -301,7 +323,7 @@ fn reaction_motion(entry: &ReactionEntry, held_ms: u64) -> Arc<AttackMotion> {
         inherit_velocity: false,
         inherit_max_mps: None,
         decel_mps2: [0.0; 2],
-    }))
+    })
 }
 
 impl SimWorld {
@@ -326,6 +348,7 @@ impl SimWorld {
         let data = Arc::clone(&self.combat.data);
         let [x, y, z] = self.attacker_position(attacker);
         let from = Position { x, y, z };
+        let source = self.impact_source(from, blow.impacts.from_attacker);
         let rules = &self.content.status_effects;
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
@@ -382,7 +405,14 @@ impl SimWorld {
             additive_allowed: !attacking && !aiming && !reacting,
         };
         let action = hit.action(blow.power_level);
+        // Undying (skillc): the hit's push; a `NoReaction` hit only pushes (`Pushable`).
+        let impact = blow.impacts.on_player(guard.is_some(), blow.crit);
+        let pushable =
+            action.is_none() && blow.impacts.no_reaction && !uninterruptible && !hit.grit_holds;
         if action.is_none() && !hit.upper_body(blow.power_level) {
+            if pushable {
+                self.push_player(entity, source, (impact, Curve::Even), now_ms);
+            }
             return;
         }
         let Some(row) = stance.reaction(blow.power_level, |test| test.holds_in(&hit)) else {
@@ -432,6 +462,9 @@ impl SimWorld {
             if melee_unblocked {
                 self.add_sprint_delay(entity, attacker, &effect::STAGGER_SPRINT_DELAYS, now_ms);
             }
+            if pushable {
+                self.push_player(entity, source, (impact, Curve::Even), now_ms);
+            }
             return;
         };
         let (end_after_ms, free_after_ms) = reaction_times(entry.stun_ms(blow.hit_stun));
@@ -450,7 +483,7 @@ impl SimWorld {
             end_after_ms,
             "hit reaction"
         );
-        let motion = reaction_motion(entry, free_after_ms);
+        let motion = still_motion(free_after_ms);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -484,6 +517,8 @@ impl SimWorld {
         self.drinks.retain(|(drinker, _, _)| *drinker != number);
         self.player_swings
             .retain(|swing| !swing.is_of(&connection) || swing.opened(now_ms));
+        // Undying (skillc): the reaction's push (`ReactionMotion`).
+        self.push_player(entity, source, (impact, Curve::of(impact)), now_ms);
     }
 
     /// Puts on player `entity` the sprint delay of `delays` (fast, normal, slow) for its equip
@@ -865,14 +900,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reaction_without_root_motion_holds_the_body_still_for_its_length() {
-        let entry = ReactionEntry {
-            animations: "unarmed_r2_f".to_owned(),
-            length_ms: 800,
-            can_transition_ms: None,
-            motion: None,
-        };
-        let motion = reaction_motion(&entry, 600);
+    fn a_reaction_holds_the_body_still_for_its_length() {
+        let motion = still_motion(600);
         assert!((motion.length_ms() - 600.0).abs() < f32::EPSILON);
         assert_eq!(motion.offset_at(300.0), [0.0; 2]);
     }

@@ -54,6 +54,7 @@
 use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::Flight;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::combat_effects::MobHitScan;
 use nw_messages::facet::facet_entity;
 use nw_messages::projectile_state::ProjectileState;
 use nw_messages::{
@@ -104,6 +105,8 @@ pub(super) struct MobShot {
     entity: Option<u64>,
     /// What it spawns and hits with where it lands, and the yaw it flew along.
     impact: Option<(ProjectileImpact, f32)>,
+    /// The 2832 of a hit scan, sent when it lands ([`super::hit_effects`]).
+    scan: Option<MobHitScan>,
 }
 
 /// How a lobbed throw flies ([`lob`]).
@@ -354,6 +357,10 @@ impl SimWorld {
             }
             _ => None,
         };
+        let scan = attack
+            .hit_scan
+            .then(|| super::hit_effects::mob_hit_scan(intent, clip, way.muzzle, aim))
+            .flatten();
         self.mob_shots.push(MobShot {
             mob: intent.mob,
             target: intent.target,
@@ -366,6 +373,7 @@ impl SimWorld {
             impact: entity
                 .and_then(|entity| entity.impact)
                 .map(|impact| (impact, yaw_toward(way.muzzle, aim))),
+            scan,
         });
     }
 
@@ -455,8 +463,26 @@ impl SimWorld {
             stuck_ms: whole_ms(entity.stuck_lifetime_s),
         };
         let ownership = entity.ownership_component.map(ownership_member);
-        self.spawn_projectile_with(spawn, ownership.into_iter().collect(), now_ms)
-            .map(|(number, _)| number)
+        let spawned = self
+            .spawn_projectile_with(spawn, ownership.into_iter().collect(), now_ms)
+            .map(|(number, _)| number);
+        // Undying (T390): each projectile entity of a mob shot, for the combat ledger's `card`
+        // lines of the bots that see it.
+        if let Some(number) = spawned {
+            tracing::debug!(
+                mob = intent.mob,
+                target = intent.target,
+                entity = number,
+                asset = entity
+                    .asset
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+                lifetime_ms = whole_ms(way.lifetime_s),
+                "mob shot entity spawned"
+            );
+        }
+        spawned
     }
 
     /// Lands the mob shots that got where they aimed at `now_ms`: each hits its target when the
@@ -488,6 +514,9 @@ impl SimWorld {
                 .filter(|outcome| matches!(outcome, AttackOutcome::Hit { .. }))
                 .map(|_| shot.target);
             outcomes.extend(own_hit);
+            if let Some(scan) = shot.scan {
+                self.send_mob_hit_scan(scan, met.map(|body| (shot.target, muzzle_of(body))));
+            }
             if let Some((impact, yaw)) = &shot.impact {
                 outcomes.extend(self.land_impact(&shot, (impact, *yaw), spared, now_ms));
             }
@@ -497,11 +526,14 @@ impl SimWorld {
 
     /// Where the target of `shot` stands when its body is within the shot's radius of where it
     /// landed and level with it; `None` when the shot missed it.
+    // Undying (T390): the shot flies at the middle of the body it aimed at, so it passes through
+    // a body that stands up to half a body height (and its radius) below or above the aim point.
+    // It asked for the body above the aim only: a target a few cm down a slope was missed.
     fn shot_meets(&mut self, shot: &MobShot) -> Option<Position> {
         let (body, _) = self.shot_target(shot.target)?;
         let wide_m = shot.radius_m + PLAYER_CAPSULE.radius_m;
-        let level =
-            (shot.aim.z - shot.radius_m..=shot.aim.z + PLAYER_CAPSULE.height_m).contains(&body.z);
+        let tall_m = PLAYER_CAPSULE.height_m / 2.0 + shot.radius_m;
+        let level = (body.z - shot.aim.z).abs() <= tall_m;
         if body.horizontal_distance(shot.aim) > wide_m || !level {
             tracing::debug!(
                 mob = shot.mob,
@@ -536,7 +568,7 @@ impl SimWorld {
         let table = data.name(impact.table).to_owned();
         let row = data.name(impact.row).to_owned();
         let inside: Vec<u64> = self
-            .players_within(shot.aim, impact.radius_m)
+            .players_in_area(shot.aim, impact.radius_m)
             .into_iter()
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
             .filter(|number| Some(*number) != spared)
@@ -570,6 +602,9 @@ impl SimWorld {
                 reach: AREA_REACH,
                 ranged: None,
                 open_until_ms: None,
+                one_hit: None,
+                root_at: None,
+                root_box: None,
             }),
         };
         let defender = self.player_by_number(target);
@@ -590,7 +625,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FROM: Position = Position {
@@ -676,6 +711,9 @@ mod tests {
                     speed_mps: Some(TEST_SHOT_SPEED_MPS),
                 }),
                 open_until_ms: None,
+                one_hit: None,
+                root_at: None,
+                root_box: None,
             }),
         }
     }
@@ -760,6 +798,140 @@ mod tests {
         assert_eq!(health_of(&mut world), full);
     }
 
+    /// Puts player 1 `dz` above the mob's aim point, on the line.
+    fn raise_player(world: &mut SimWorld, dz: f32) {
+        let entity = world.player_by_number(1).expect("player");
+        let limits = world.settings.limits;
+        let at = Position {
+            x: MOB_X + SHOT_M,
+            y: 10.0,
+            z: 50.0 + dz,
+        };
+        world.world.get_mut::<Body>(entity).expect("body").motion = Motion::new(at, NOW, &limits);
+    }
+
+    // Undying (T390): 9 of 25 live misses (0018 logs) had the body within 0.25 m of the aim
+    // point and 0.002 to 0.19 m below it; the shot passed through the body.
+    #[test]
+    fn a_mob_shot_hits_a_player_a_little_below_or_above_its_aim() {
+        for dz in [-0.8, -0.03, 0.8] {
+            let mut world = range();
+            let full = health_of(&mut world);
+            world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+            raise_player(&mut world, dz);
+            world.mob_shots_due(NOW + 1_000);
+            assert!(health_of(&mut world) < full, "dz {dz}");
+        }
+    }
+
+    #[test]
+    fn a_mob_shot_misses_a_player_a_body_above_or_below_its_aim() {
+        for dz in [-1.8, 1.8] {
+            let mut world = range();
+            let full = health_of(&mut world);
+            world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+            raise_player(&mut world, dz);
+            world.mob_shots_due(NOW + 1_000);
+            assert_eq!(health_of(&mut world), full, "dz {dz}");
+        }
+    }
+
+    /// Undying (T390): the debug lines of a run, each its fields as ` name=value`.
+    #[derive(Default)]
+    struct Lines(std::sync::Mutex<Vec<String>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!(" {}={value:?}", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            if let Ok(mut lines) = self.0.lock() {
+                lines.push(text.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The debug lines that `run` writes.
+    pub(in crate::world) fn lines_of(run: impl FnOnce()) -> Vec<String> {
+        let lines = std::sync::Arc::new(Lines::default());
+        tracing::subscriber::with_default(std::sync::Arc::clone(&lines), run);
+        lines.0.lock().map(|held| held.clone()).unwrap_or_default()
+    }
+
+    /// Undying (T390): a hit on a dead player is refused before it is logged as a hit (build
+    /// 0018: "hit on a player" lines on bots that had died, counted as landed hits).
+    #[test]
+    fn a_shot_on_a_dead_player_is_no_hit_in_the_log() {
+        let mut world = range();
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        let entity = world.player_by_number(1).expect("player");
+        let max = world
+            .world
+            .get::<Vitals>(entity)
+            .expect("vitals")
+            .health
+            .max();
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .health = nw_sim_core::Health::at(0, max);
+        let lines = lines_of(|| {
+            world.mob_shots_due(NOW + 1_000);
+        });
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("message=hit on a player attacker")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("hit on a player refused: dead")),
+            "{lines:?}"
+        );
+    }
+
+    /// Undying (T390): a mob shot's projectile entity is logged when it spawns, so the ledger's
+    /// `card` lines of the bots that see it can be matched.
+    #[test]
+    fn a_mob_shot_entity_is_logged_when_it_spawns() {
+        let mut world = range_with(data_with(anchor, None));
+        let lines = lines_of(|| {
+            world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        });
+        let number = world.mob_shots[0].entity.expect("an entity");
+        let asset = hex(&ANCHOR_ASSET);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("mob shot entity spawned")
+                    && line.contains(&format!("entity={number}"))
+                    && line.contains(&asset)),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     fn a_mob_fires_no_shot_beyond_its_range_or_without_its_profile() {
         let mut world = range();
@@ -834,8 +1006,10 @@ mod tests {
             power_level: 0,
             hit_stun: 0,
             creature_hit_stun: 0,
+            creature_power_level: 0,
             stagger_mod: 0.0,
             stun_breakout: 0.0,
+            impacts: nw_content::combat::RowImpacts::NONE,
         }
     }
 
@@ -917,6 +1091,83 @@ mod tests {
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, 1, MOB_X + SHOT_M);
         world
+    }
+
+    /// The 2832s to player 1 in `messages`.
+    fn scans_of(
+        messages: &[nw_messages::ServerMessage],
+    ) -> Vec<(nw_messages::FacetHeader, nw_messages::HitScanEffects)> {
+        use nw_messages::{CombatEffectMsg, ServerMessage};
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::CombatEffect(CombatEffectMsg::HitScanEffects { header, effects }) => {
+                    Some((*header, *effects))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Retail sends each mob hit scan as a 2832, hit or miss, after the hit's 3601 (report
+    /// `combat-effects.md`, 2832).
+    #[test]
+    fn a_mob_hit_scan_sends_its_2832_on_a_hit_and_on_a_miss() {
+        use nw_messages::combat_effects::{HITSCAN_NO_TARGET, MOB_ACTION_LIST};
+        use nw_messages::{CombatEffectMsg, FacetHeader, ServerMessage};
+
+        use crate::world::tests::messages_to;
+        let mut data = test_ai_data();
+        for attack in &mut data.ranged_attacks {
+            attack.hit_scan = true;
+        }
+        let mut world = range_with(data);
+        let full = health_of(&mut world);
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        let _ = world.take_messages();
+        world.mob_shots_due(NOW);
+        assert!(health_of(&mut world) < full, "hit");
+        let messages = messages_to(&world.take_messages(), 1);
+        let scans = scans_of(&messages);
+        assert_eq!(scans.len(), 1, "{messages:?}");
+        let (header, effects) = scans[0];
+        assert_eq!(header, FacetHeader::of(MOB_ACTION_LIST, mob_entity(0)));
+        assert_eq!(effects.hit_entity, facet_entity(1));
+        assert_eq!(
+            (effects.damage_table, effects.damage_row, effects.ranged_attack),
+            (
+                lowercase_crc32(TEST_MOB_TABLE),
+                lowercase_crc32(TEST_MOB_ROW),
+                lowercase_crc32(TEST_RANGED_ATTACK)
+            )
+        );
+        let scan_at = messages
+            .iter()
+            .position(|m| matches!(m, ServerMessage::CombatEffect(CombatEffectMsg::HitScanEffects { .. })));
+        let hurt_at = messages
+            .iter()
+            .position(|m| matches!(m, ServerMessage::OnDamage(_)));
+        if let (Some(scan_at), Some(hurt_at)) = (scan_at, hurt_at) {
+            assert!(hurt_at < scan_at, "the 3601 first");
+        }
+        let later = NOW + 10_000;
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], later);
+        move_player(&mut world, MOB_X + SHOT_M, 11.0);
+        let _ = world.take_messages();
+        world.mob_shots_due(later);
+        let scans = scans_of(&messages_to(&world.take_messages(), 1));
+        assert_eq!(scans.len(), 1, "a miss is sent too");
+        assert_eq!((scans[0].1.hit_entity, scans[0].1.hit_volume), (HITSCAN_NO_TARGET, 0));
+    }
+
+    /// A shot that is not a hit scan sends no 2832.
+    #[test]
+    fn a_projectile_shot_sends_no_2832() {
+        use crate::world::tests::messages_to;
+        let mut world = range();
+        world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+        world.mob_shots_due(NOW + 1_000);
+        assert!(scans_of(&messages_to(&world.take_messages(), 1)).is_empty());
     }
 
     /// The bomb's throw at player 1: the clip's row is the bomb's.

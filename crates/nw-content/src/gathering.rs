@@ -91,6 +91,9 @@ pub struct Gatherables {
     /// The gatherers each group gatherable needs, by the CRC-32 of its lowercase id
     /// ([`Gatherables::gatherers_needed`]).
     gatherers_needed: HashMap<u32, u32>,
+    /// The CRC-32 of the lowercase id of each gatherable whose `WaitForImpact` is 1
+    /// ([`Gatherables::waits_for_impact`]).
+    wait_for_impact: HashSet<u32>,
 }
 
 impl Gatherable {
@@ -176,6 +179,27 @@ impl Gatherables {
             let needed = u32::try_from(row.num_required_to_gather?).ok()?;
             (needed > ONE_GATHERER).then_some((row.gatherable_id.as_str(), needed))
         }))
+        .with_wait_for_impact(
+            rows()
+                .filter(|row| row.wait_for_impact == Some(true))
+                .map(|row| row.gatherable_id.as_str()),
+        )
+    }
+
+    /// The same gatherables, with the gatherables of ids `ids` (any case) waiting for the
+    /// tool's impact.
+    #[must_use]
+    pub fn with_wait_for_impact<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> Self {
+        self.wait_for_impact
+            .extend(ids.into_iter().map(lowercase_crc32));
+        self
+    }
+
+    /// Whether a tool gather of the gatherable whose lowercase id has the CRC-32 `crc` ends only
+    /// on a swing's impact (`WaitForImpact` 1; client 1.460.6033 by animation: `Mining` 145 of
+    /// 155, `Chopping` 79 of 80, `ChoppingVertical` 18 of 20, `Cutting` 29 of 163).
+    pub fn waits_for_impact(&self, crc: u32) -> bool {
+        self.wait_for_impact.contains(&crc)
     }
 
     /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, and each
@@ -188,6 +212,7 @@ impl Gatherables {
                 .collect(),
             kept_progress: HashSet::new(),
             gatherers_needed: HashMap::new(),
+            wait_for_impact: HashSet::new(),
         }
     }
 
@@ -1010,6 +1035,30 @@ mod tests {
                 .keeps_progress(lowercase_crc32("treehardwoodmedium")),
             "a built set keeps nothing unless told"
         );
+    }
+
+    #[test]
+    fn a_gatherable_waits_for_the_impact_only_when_its_cell_is_true() {
+        // Client 1.460.6033: `OreVeinOrichalcumMedium` 1, `HempMedium` 0.
+        let row = |id: &str, wait: Option<bool>| {
+            let mut row = gatherable_row(id, None);
+            row.wait_for_impact = wait;
+            row
+        };
+        let mut tables = Tables::default();
+        tables.gatherable_data.push(crate::table::Table {
+            source_path: "javelindata_gatherables.datasheet".to_owned(),
+            unique_id: "Gatherables".to_owned(),
+            rows: vec![
+                row("OreVeinOrichalcumMedium", Some(true)),
+                row("HempMedium", Some(false)),
+                row("EmptyCell", None),
+            ],
+        });
+        let gatherables = Gatherables::from_tables(&tables);
+        assert!(gatherables.waits_for_impact(lowercase_crc32("oreveinorichalcummedium")));
+        assert!(!gatherables.waits_for_impact(lowercase_crc32("hempmedium")));
+        assert!(!gatherables.waits_for_impact(lowercase_crc32("emptycell")));
     }
 
     #[test]

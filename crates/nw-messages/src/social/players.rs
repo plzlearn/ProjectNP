@@ -519,6 +519,61 @@ impl PlayerPush {
     }
 }
 
+/// Undying (T060, slice 5): `SocialComponentServerFacet_JoinCharacterPhase`, most likely the
+/// client's "Join Shard" button (layers build plan, section 1). No capture has one: its layout
+/// is Unknown. [`JoinPhaseCall::decode`] takes a body only when it reads whole as one of the
+/// layouts of the other character calls of this facet: the character as UUID text (2799), a
+/// request id and that text (6454), or a character reference (6453 entries). Anything else is
+/// `None`; the sim logs its bytes for the capture.
+pub const JOIN_CHARACTER_PHASE_TYPE_INDEX: u64 = 6386;
+
+/// A read "Join Shard" call (Inferred layout, see [`JOIN_CHARACTER_PHASE_TYPE_INDEX`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinPhaseCall {
+    /// The header.
+    pub header: FacetHeader,
+    /// The character whose phase (layer) the player joins.
+    pub character: [u8; RAW_ID_LEN],
+}
+
+impl JoinPhaseCall {
+    /// The call in `body`, when it reads whole as one of the known character layouts.
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let whole = |read: &dyn Fn(&mut Reader<'_>) -> Option<[u8; RAW_ID_LEN]>| {
+            let mut reader = Reader::new(body);
+            let header = FacetHeader::read(&mut reader).ok()?;
+            let character = read(&mut reader)?;
+            reader.finish().ok()?;
+            Some(Self { header, character })
+        };
+        let text = |reader: &mut Reader<'_>| {
+            let text = read_text(reader).ok()?;
+            uuid_bytes(&text)
+        };
+        whole(&text)
+            .or_else(|| {
+                whole(&|reader| {
+                    reader.raw_id().ok()?;
+                    text(reader)
+                })
+            })
+            .or_else(|| whole(&|reader| CharacterRef::read(reader).ok()?.0))
+    }
+}
+
+/// The 16 bytes of the dashed UUID `text`.
+fn uuid_bytes(text: &str) -> Option<[u8; RAW_ID_LEN]> {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() != RAW_ID_LEN * 2 || text.len() != RAW_ID_LEN * 2 + 4 {
+        return None;
+    }
+    let mut bytes = [0; RAW_ID_LEN];
+    for (at, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +593,39 @@ mod tests {
     const HEADER: &str = "c2a7dec3a310d6b4b3ac442d2430908c";
     const REQUEST: &str = "c035bb6b0d984dfcb658da0273ed6916";
     const CHARACTER: &str = "00000000-0000-4000-8000-000000000002";
+
+    /// Undying (T060): "Join Shard" reads in the three character layouts of this facet and
+    /// nothing else.
+    #[test]
+    fn join_shard_reads_only_a_known_character_layout() {
+        let id: [u8; RAW_ID_LEN] = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 2];
+        let text = |prefix: &str| {
+            let mut writer = Writer::new();
+            write_text(&mut writer, CHARACTER).expect("text");
+            hex(&format!("{HEADER}{prefix}{}", hex_string(&writer.finish())))
+        };
+        for body in [
+            text(""),
+            text(REQUEST),
+            hex(&format!("{HEADER}05{}", hex_string(&id))),
+        ] {
+            let call = JoinPhaseCall::decode(&body).expect("reads");
+            assert_eq!(call.character, id);
+            assert_eq!(call.header.target, 0xc2a7_dec3_a310_d6b4);
+        }
+        for body in [
+            hex(HEADER),
+            hex(&format!("{HEADER}00")),
+            hex(&format!("{HEADER}05{}00", hex_string(&id))),
+            hex(&format!("{HEADER}{}", hex_of("not a uuid"))),
+        ] {
+            assert_eq!(JoinPhaseCall::decode(&body), None);
+        }
+    }
+
+    fn hex_string(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 
     /// The call of the retail body of `type_index` with arguments `args`; its encode gives the
     /// same body back.

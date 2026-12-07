@@ -54,12 +54,20 @@ pub const NEW_COMPANY_SIEGE_HOUR: f32 = 14.0;
 /// The 5429 copies a creator or a joining player got (`creating_a_company`,
 /// `ranks-rights-compagny`: three each time).
 pub const JOIN_UPDATE_COPIES: usize = 3;
+/// An edit the members get a 5429 for: name (2 of 2 retail) and crest (1 of 1).
+const TELL: bool = true;
+/// An edit the members see only in their state: MOTD, siege window and withdrawal limit (retail
+/// 1, 1 and 3 calls, no 5429 after any).
+const QUIET: bool = false;
 /// The war count of a company: this server runs no wars.
 const NO_WARS: u32 = 0;
 /// The id of no company.
 const NO_COMPANY: [u8; 16] = [0; 16];
 /// The crest of a game master's company: no symbol, no colors.
 const GM_CREST: [u8; nw_db::CREST_LEN] = [0; nw_db::CREST_LEN];
+// Undying (T383): the most characters of a company's message of the day. The retail limit is
+// not recorded in this repo; a longer one is refused quietly (it goes to every member).
+pub(crate) const MAX_MOTD_CHARS: usize = 512;
 
 /// A page request of the company list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,15 +271,9 @@ impl SocialWorld {
                     metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
                 }
             }
-            GuildCall::Refresh => {
-                let guild = self
-                    .company_of(character)
-                    .map_or(NO_COMPANY, |(id, _)| *id.as_bytes());
-                self.push(
-                    &[character],
-                    SocialPush::Guild(GuildPush::DataUpdated { guild }),
-                );
-            }
+            // Undying: retail answered no 5492 (28 of 28 in 20 ledgers); the own company state
+            // (3147) already carries the company.
+            GuildCall::Refresh => {}
             GuildCall::Invite { character: invitee } => {
                 self.invite_to_company(character, &invitee, now_ms);
             }
@@ -290,19 +292,23 @@ impl SocialWorld {
             GuildCall::Withdraw { amount } => self.withdraw(character, amount, now_ms),
             GuildCall::SetWithdrawalLimit { limit } => {
                 let right = Right::Has(Privilege::TreasurySetDailyLimit);
-                self.edit_company(character, right, |company| {
+                self.edit_company(character, right, QUIET, |company| {
                     company.withdrawal_limit = Some(limit);
                 });
             }
+            GuildCall::EditMotd { text } if text.chars().nth(MAX_MOTD_CHARS).is_some() => {
+                metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+            }
             GuildCall::EditMotd { text } => {
-                self.edit_company(character, Right::Has(Privilege::MotdSet), |company| {
+                let right = Right::Has(Privilege::MotdSet);
+                self.edit_company(character, right, QUIET, |company| {
                     company.motd = text;
                     company.motd_author = Some(character);
                     company.motd_at_ms = Some(now_ms);
                 });
             }
             GuildCall::EditCrest { crest } => {
-                let edited = self.edit_company(character, Right::Lead, |company| {
+                let edited = self.edit_company(character, Right::Lead, TELL, |company| {
                     company.crest = crest_bytes(&crest);
                     company.crest_changes = company.crest_changes.saturating_add(1);
                 });
@@ -316,7 +322,7 @@ impl SocialWorld {
                     let old = own
                         .and_then(|id| self.companies.get(&id))
                         .map(|company| company.record.name.to_lowercase());
-                    let renamed = self.edit_company(character, Right::Lead, |company| {
+                    let renamed = self.edit_company(character, Right::Lead, TELL, |company| {
                         company.name = name.clone();
                         company.renames = company.renames.saturating_add(1);
                     });
@@ -327,7 +333,9 @@ impl SocialWorld {
                 }
             }
             GuildCall::SetSiegeWindow { hour } if hour.is_finite() => {
-                self.edit_company(character, Right::Lead, |company| company.siege_hour = hour);
+                self.edit_company(character, Right::Lead, QUIET, |company| {
+                    company.siege_hour = hour;
+                });
             }
             GuildCall::SetSiegeWindow { .. } => {
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
@@ -580,8 +588,10 @@ impl SocialWorld {
             }
             self.store(StoreOp::DeleteCompany(company));
         } else {
-            let members = self.members_of(company);
-            self.tell_company_changed(company, 1, &members);
+            // Retail (2 of 2 kicks) sends the members no 5429; their state shows the list.
+            for member in self.members_of(company) {
+                self.touch(member);
+            }
         }
     }
 
@@ -699,6 +709,7 @@ impl SocialWorld {
         if handover {
             changes.push((actor, RANK_CONSUL));
         }
+        let mut changed = Vec::with_capacity(changes.len());
         for (character, rank) in changes {
             if let Some(person) = self.people.get_mut(&character) {
                 person.company = Some((company, rank));
@@ -708,17 +719,23 @@ impl SocialWorld {
                 company,
                 rank,
             }));
+            changed.push(character);
         }
-        let members = self.members_of(company);
-        self.tell_company_changed(company, 1, &members);
+        // Retail: a rank set sends the setter no 5429 (12 of 12) unless its own rank changes
+        // (handover, 3 of 3); the others see the ranks in their state.
+        for member in self.members_of(company) {
+            self.touch(member);
+        }
+        self.tell_company_changed(company, 1, &changed);
     }
 
-    /// Applies `edit` to the company of `character` when its rank has `right`, stores it and
-    /// tells the members. Returns whether it did.
+    /// Applies `edit` to the company of `character` when its rank has `right` and stores it; with
+    /// `tell` the members get a 5429. Returns whether it did.
     fn edit_company(
         &mut self,
         character: Uuid,
         right: Right,
+        tell: bool,
         edit: impl FnOnce(&mut Company),
     ) -> bool {
         let Some((company, _)) = self
@@ -734,8 +751,10 @@ impl SocialWorld {
         edit(&mut state.record);
         let record = state.record.clone();
         self.store(StoreOp::UpdateCompany(record));
-        let members = self.members_of(company);
-        self.tell_company_changed(company, 1, &members);
+        if tell {
+            let members = self.members_of(company);
+            self.tell_company_changed(company, 1, &members);
+        }
         true
     }
 
@@ -832,6 +851,35 @@ pub(crate) mod tests {
         assert_eq!(RANK_PRIVILEGES[usize::from(RANK_GOVERNOR)], u32::MAX);
         assert!(may(RANK_GOVERNOR, Right::Lead));
         assert!(!may(RANK_SETTLER + 1, Right::Has(Privilege::ChatListen)));
+    }
+
+    #[test]
+    fn a_motd_over_the_length_limit_is_refused() {
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        create(&mut world, 1, "Alpha");
+        let company = world.people[&character(1)].company.expect("company").0;
+        let header = FacetHeader {
+            target: 0,
+            entity: 0,
+        };
+        let most = "m".repeat(MAX_MOTD_CHARS);
+        world.guild_call(
+            character(1),
+            header,
+            GuildCall::EditMotd { text: most.clone() },
+            NOW_MS,
+        );
+        assert_eq!(world.companies[&company].record.motd, most);
+        world.guild_call(
+            character(1),
+            header,
+            GuildCall::EditMotd {
+                text: format!("{most}m"),
+            },
+            NOW_MS,
+        );
+        assert_eq!(world.companies[&company].record.motd, most, "unchanged");
     }
 
     #[test]
@@ -1125,6 +1173,138 @@ pub(crate) mod tests {
                 .any(|effect| matches!(effect, Effect::Store(StoreOp::DeleteCompany(_))))
         );
         assert!(world.companies.is_empty() && world.company_names.is_empty());
+    }
+
+    /// The 5429 recipients of `effects`, sorted.
+    fn told(effects: &[Effect]) -> Vec<Uuid> {
+        let mut told: Vec<Uuid> = deliveries(effects, GUILD_DATA_UPDATED_TYPE_INDEX)
+            .into_iter()
+            .flat_map(|delivery| delivery.recipients)
+            .collect();
+        told.sort();
+        told
+    }
+
+    /// The characters `effects` send a company state, sorted.
+    fn restated(effects: &[Effect]) -> Vec<Uuid> {
+        let mut restated: Vec<Uuid> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::OwnState { delivery, .. }
+                    if delivery.kind == nw_bus::SocialStateKind::Guilds =>
+                {
+                    Some(delivery.character)
+                }
+                _ => None,
+            })
+            .collect();
+        restated.sort();
+        restated
+    }
+
+    #[test]
+    fn a_refresh_is_answered_with_nothing_as_retail() {
+        let (mut world, _) = company_of_two();
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            nw_messages::social::guilds::REFRESH_GUILD_DATA_TYPE_INDEX,
+            &[],
+            NOW_MS,
+        );
+        assert!(told(&effects).is_empty(), "no 5429");
+        assert!(restated(&effects).is_empty());
+    }
+
+    #[test]
+    fn rank_motd_and_kick_send_5429_only_as_retail() {
+        let (mut world, company) = company_of_two();
+        join(&mut world, 3, "Cid", "sim-a");
+        call(
+            &mut world,
+            1,
+            "sim-a",
+            CREATE_INVITE_TYPE_INDEX,
+            &id_text(3),
+            NOW_MS,
+        );
+        let mut answer = company.as_bytes().to_vec();
+        answer.push(1);
+        call(
+            &mut world,
+            3,
+            "sim-a",
+            RESPOND_TO_INVITE_TYPE_INDEX,
+            &answer,
+            NOW_MS,
+        );
+        let all = {
+            let mut all = vec![character(1), character(2), character(3)];
+            all.sort();
+            all
+        };
+        // A rank set tells only the member whose rank changed; all see the ranks in their state.
+        let mut rank = id_text(2);
+        rank.push(RANK_OFFICER);
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            SET_MEMBER_RANK_TYPE_INDEX,
+            &rank,
+            NOW_MS,
+        );
+        assert_eq!(told(&effects), [character(2)]);
+        assert_eq!(restated(&effects), all);
+        // A MOTD edit has no 5429; the state carries it.
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            nw_messages::social::guilds::EDIT_MOTD_TYPE_INDEX,
+            &text("hello"),
+            NOW_MS,
+        );
+        assert!(told(&effects).is_empty());
+        assert_eq!(restated(&effects), all);
+        assert_eq!(world.companies[&company].record.motd, "hello");
+        // A rename still tells every member.
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            nw_messages::social::guilds::EDIT_NAME_TYPE_INDEX,
+            &text("Beta"),
+            NOW_MS,
+        );
+        assert_eq!(told(&effects), all);
+        // A kick tells the rest nothing; their member lists change in their state.
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            REMOVE_MEMBER_TYPE_INDEX,
+            &id_text(3),
+            NOW_MS,
+        );
+        assert!(told(&effects).is_empty());
+        assert_eq!(pushes(&effects, KICKED_TYPE_INDEX)[0].0, [character(3)]);
+        let mut rest = vec![character(1), character(2)];
+        rest.sort();
+        assert!(rest.iter().all(|member| restated(&effects).contains(member)));
+        // A handover tells both whose ranks changed (retail 3 of 3 told the old governor).
+        let mut rank = id_text(2);
+        rank.push(RANK_GOVERNOR);
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            SET_MEMBER_RANK_TYPE_INDEX,
+            &rank,
+            NOW_MS,
+        );
+        assert_eq!(told(&effects), rest);
     }
 
     #[test]

@@ -1,0 +1,313 @@
+{
+  "stances": [
+    {
+      "tags": "1H_Melee,Dagger",
+      "press": {"slot": "first", "sequence": 4808, "state": 10, "marker": 1},
+      "releases": [
+        {"after": {"slot": "first", "sequence": 4808}, "start": {"slot": "first", "sequence": 1185}},
+        {"after": {"slot": "first", "sequence": 5052}, "start": {"slot": "first", "sequence": 4851}},
+        {"after": {"slot": "first", "sequence": 3112}, "start": {"slot": "first", "sequence": 4851}},
+        {"after": {"slot": "first", "sequence": 1666}, "start": {"slot": "first", "sequence": 2517}},
+        {"after": {"slot": "first", "sequence": 2645}, "start": {"slot": "first", "sequence": 2517}}
+      ],
+      "holds": [
+        {"after": {"slot": "first", "sequence": 4808}, "start": {"slot": "first", "sequence": 582}, "records": 9},
+        {"after": {"slot": "first", "sequence": 5052}, "start": {"slot": "first", "sequence": 2645}, "records": 9},
+        {"after": {"slot": "first", "sequence": 3112}, "start": {"slot": "first", "sequence": 2645}, "records": 9},
+        {"after": {"slot": "first", "sequence": 1666}, "start": {"slot": "first", "sequence": 591}, "records": 9},
+        {"after": {"slot": "first", "sequence": 2645}, "start": {"slot": "first", "sequence": 591}, "records": 30}
+      ],
+      "dodge": {"back": {"sequence": 4877, "state": 7}, "forward": {"sequence": 4844, "state": 7}, "right": {"sequence": 4606, "state": 7}, "left": {"sequence": 2077, "state": 7}},
+      "drawn_moves": {"back_start": {"sequence": 1065, "state": 27}, "idle": 4072, "restart": 1263, "run": 2763, "short_stop": 1154, "start": {"sequence": 2856, "state": 26}, "stop": 2588},
+      "alt_start": {"second_sequence": 5007, "second_state": 37},
+      "alt_end": {"second_sequence": 3972, "second_state": 45},
+      "alt_moves": {"idle": {"sequence": 3187, "state": 31}, "moving": {"sequence": 3420, "state": 27}},
+      "alt_hold": {"hold_after_ms": 134, "stand": {"start": 5007, "hold": 1049}, "walk": {"start": 4571, "hold": 4450}}
+    },
+    {
+      "tags": "1H_Melee,Axe,Throwable",
+      "releases": [
+        {"after": {"sequence": 599, "slot": "first"}, "start": {"sequence": 458, "slot": "first"}},
+        {"after": {"sequence": 5033, "slot": "first"}, "start": {"sequence": 497, "slot": "first"}},
+        {"after": {"sequence": 1128, "slot": "first"}, "start": {"sequence": 479, "slot": "first"}},
+        {"after": {"sequence": 458, "slot": "first"}, "start": {"sequence": 479, "slot": "first"}},
+        {"after": {"sequence": 5039, "slot": "first"}, "start": {"sequence": 801, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 599}, "start": {"slot": "first", "sequence": 544}, "from_records": 10},
+        {"after": {"slot": "first", "sequence": 1128}, "start": {"slot": "first", "sequence": 553}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 5033}, "start": {"slot": "first", "sequence": 553}, "from_records": 10},
+        {"after": {"slot": "first", "sequence": 5039}, "start": {"slot": "first", "sequence": 568}, "from_records": 10}
+      ],
+      "holds": [
+        {"after": {"sequence": 599, "slot": "first"}, "records": 19, "start": {"sequence": 581, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 1128}, "start": {"slot": "first", "sequence": 588}, "records": 19},
+        {"after": {"slot": "first", "sequence": 5039}, "start": {"slot": "first", "sequence": 843}, "records": 19}
+      ]
+    },
+    {
+      "tags": "1H_Melee,Flail",
+      "releases": [
+        {"after": {"sequence": 1319, "slot": "first"}, "start": {"sequence": 461, "slot": "first"}},
+        {"after": {"sequence": 5046, "slot": "first"}, "start": {"sequence": 481, "slot": "first"}},
+        {"after": {"sequence": 461, "slot": "first"}, "start": {"sequence": 481, "slot": "first"}}
+      ],
+      "holds": [
+        {"after": {"sequence": 1319, "slot": "first"}, "records": 14, "start": {"sequence": 583, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 5046}, "start": {"slot": "first", "sequence": 50}, "records": 14}
+      ],
+      "dodge": {"forward": {"sequence": 3414, "state": 7}, "back": {"sequence": 4819, "state": 7}, "left": {"sequence": 2255, "state": 7}, "right": {"sequence": 3957, "state": 7}}
+    },
+    {
+      "tags": "1H_Melee,Rapier",
+      "releases": [
+        {"after": {"sequence": 855, "slot": "first"}, "start": {"sequence": 491, "slot": "first"}},
+        {"after": {"sequence": 5057, "slot": "first"}, "start": {"sequence": 2590, "slot": "first"}},
+        {"after": {"sequence": 766, "slot": "first"}, "start": {"sequence": 483, "slot": "first"}},
+        {"after": {"sequence": 2590, "slot": "first"}, "start": {"sequence": 483, "slot": "first"}}
+      ]
+    },
+    {
+      "tags": "1H_Melee,Sword",
+      "releases": [
+        {"after": {"sequence": 1595, "slot": "first"}, "start": {"sequence": 473, "slot": "first"}},
+        {"after": {"sequence": 473, "slot": "first"}, "start": {"sequence": 3226, "slot": "first"}},
+        {"after": {"sequence": 3728, "slot": "first"}, "start": {"sequence": 3226, "slot": "first"}},
+        {"after": {"sequence": 5034, "slot": "first"}, "start": {"sequence": 495, "slot": "first"}},
+        {"after": {"sequence": 1221, "slot": "first"}, "start": {"sequence": 463, "slot": "first"}},
+        {"after": {"sequence": 3120, "slot": "first"}, "start": {"sequence": 2030, "slot": "first"}},
+        {"after": {"sequence": 5051, "slot": "first"}, "start": {"sequence": 484, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 1595}, "start": {"slot": "first", "sequence": 597}, "from_records": 9}
+      ]
+    },
+    {
+      "tags": "2H_Melee,GreatAxe",
+      "releases": [
+        {"after": {"sequence": 5056, "slot": "first"}, "start": {"sequence": 468, "slot": "first"}},
+        {"after": {"sequence": 5050, "slot": "first"}, "start": {"sequence": 485, "slot": "first"}},
+        {"after": {"sequence": 468, "slot": "first"}, "start": {"sequence": 485, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 5056}, "start": {"slot": "first", "sequence": 551}, "from_records": 11}
+      ],
+      "holds": [
+        {"after": {"sequence": 5056, "slot": "first"}, "records": 19, "start": {"sequence": 1336, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 5050}, "start": {"slot": "first", "sequence": 2992}, "records": 19}
+      ]
+    },
+    {
+      "tags": "2H_Melee,GreatSword",
+      "releases": [
+        {"after": {"sequence": 4120, "slot": "first"}, "start": {"sequence": 4510, "slot": "first"}},
+        {"after": {"sequence": 1659, "slot": "first"}, "start": {"sequence": 486, "slot": "first"}},
+        {"after": {"sequence": 56, "slot": "first"}, "start": {"sequence": 486, "slot": "first"}},
+        {"after": {"sequence": 1122, "slot": "first"}, "start": {"sequence": 494, "slot": "first"}},
+        {"after": {"sequence": 55, "slot": "first"}, "start": {"sequence": 4510, "slot": "first"}},
+        {"after": {"sequence": 3047, "slot": "first"}, "start": {"sequence": 494, "slot": "first"}},
+        {"after": {"sequence": 4510, "slot": "first"}, "start": {"sequence": 4510, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 55}, "start": {"slot": "first", "sequence": 840}, "from_records": 4},
+        {"after": {"slot": "first", "sequence": 4091}, "start": {"slot": "first", "sequence": 840}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 4120}, "start": {"slot": "first", "sequence": 840}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 56}, "start": {"slot": "first", "sequence": 560}, "from_records": 4},
+        {"after": {"slot": "first", "sequence": 1659}, "start": {"slot": "first", "sequence": 560}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 5048}, "start": {"slot": "first", "sequence": 560}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 1122}, "start": {"slot": "first", "sequence": 3443}, "from_records": 4},
+        {"after": {"slot": "first", "sequence": 3047}, "start": {"slot": "first", "sequence": 3443}, "from_records": 9}
+      ]
+    },
+    {
+      "tags": "2H_Melee,Spear,Throwable",
+      "releases": [
+        {"after": {"sequence": 3931, "slot": "first"}, "start": {"sequence": 4294, "slot": "first"}},
+        {"after": {"sequence": 1680, "slot": "first"}, "start": {"sequence": 2670, "slot": "first"}},
+        {"after": {"sequence": 4294, "slot": "first"}, "start": {"sequence": 4294, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 3931}, "start": {"slot": "first", "sequence": 2685}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 1680}, "start": {"slot": "first", "sequence": 561}, "from_records": 9}
+      ]
+    },
+    {
+      "tags": "2H_Melee,Warhammer",
+      "releases": [
+        {"after": {"sequence": 5055, "slot": "first"}, "start": {"sequence": 4603, "slot": "first"}},
+        {"after": {"sequence": 5047, "slot": "first"}, "start": {"sequence": 487, "slot": "first"}},
+        {"after": {"sequence": 4603, "slot": "first"}, "start": {"sequence": 4603, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 5055}, "start": {"slot": "first", "sequence": 2320}, "from_records": 9},
+        {"after": {"slot": "first", "sequence": 5047}, "start": {"slot": "first", "sequence": 2320}, "from_records": 9}
+      ],
+      "holds": [
+        {"after": {"sequence": 5055, "slot": "first"}, "records": 19, "start": {"sequence": 587, "slot": "first"}},
+        {"after": {"slot": "first", "sequence": 5047}, "start": {"slot": "first", "sequence": 587}, "records": 19}
+      ],
+      "dodge": {"back": {"sequence": 4833, "state": 7}, "forward": {"sequence": 4834, "state": 7}, "left": {"sequence": 4826, "state": 7}, "right": {"sequence": 917, "state": 7}},
+      "dodge_loads": {"Normal": {"back": {"sequence": 4881, "state": 7}, "forward": {"sequence": 4286, "state": 7}, "left": {"sequence": 1376, "state": 7}, "right": {"sequence": 4880, "state": 7}}}
+    },
+    {
+      "tags": "MagicGauntlet,Ice",
+      "drawn_moves": {"back_start": {"sequence": 1522, "state": 27}, "idle": 1458, "restart": 1522, "run": 3050, "short_stop": 2009, "start": {"sequence": 1865, "state": 26}, "stop": 1387}
+    },
+    {
+      "tags": "MagicGauntlet,VoidGauntlet",
+      "dodge": {"back": {"sequence": 4822, "state": 7}, "forward": {"sequence": 4845, "state": 7}, "left": {"sequence": 2149, "state": 7}, "right": {"sequence": 2314, "state": 7}, "none": {"sequence": 4822, "state": 7}},
+      "drawn_moves": {"back_start": {"sequence": 2646, "state": 27}, "idle": 1019, "restart": 2646, "run": 3050, "short_stop": 2584, "start": {"sequence": 1867, "state": 26}, "stop": 1393}
+    },
+    {
+      "tags": "MagicStaff,Heal",
+      "drawn_moves": {"back_start": {"sequence": 2980, "state": 27}, "idle": 1015, "restart": 2980, "run": 1667, "short_stop": 2403, "start": {"sequence": 1883, "state": 26}, "stop": 1511}
+    }
+  ],
+  "abilities": [
+    {"ability": "Ability_Dagger_DashSlice", "first": {"state": 8, "sequence": 171}, "slots": {"marker": 1}, "seen": 5},
+    {"ability": "Ability_VoidGauntlet_EssenceRupture", "seen": 86, "slots": {"marker": 3, "second_sequence": 3809, "second_state": 33}},
+    {"ability": "Ability_Blunderbuss_NetShot", "seen": 465, "slots": {"marker": 3, "second_state": 33, "second_sequence": 103}, "forms": [{"action": "Ability_Blunderbuss_NetShot", "first": {"state": 8, "sequence": 4466}, "slots": {"marker": 1}}]},
+    {"ability": "Ability_Hatchet_SocialDistancing", "seen": 228, "slots": {"marker": 3, "second_state": 33, "second_sequence": 11}, "forms": [{"action": "Hatchet_DistancingThrow", "first": {"state": 8, "sequence": 2235}, "slots": {"marker": 1}}]},
+    {"ability": "Ability_Lifestaff_DivineEmbrace", "seen": 88, "slots": {"marker": 33, "second_state": 36, "second_sequence": 4304, "third_state": 46, "third_sequence": 449}, "cast": {"marker": 3, "second_state": 33, "second_sequence": 2277, "third_state": 0, "third_sequence": 0}, "forms": [{"action": "Ability_Life_Staff_TouchOfLife_SelfCast", "slots": {"marker": 3, "second_state": 33, "second_sequence": 149}}, {"standing": true, "slots": {"marker": 33, "second_state": 36, "second_sequence": 147, "third_state": 46, "third_sequence": 450}, "cast": {"marker": 3, "second_state": 33, "second_sequence": 2277, "third_state": 0, "third_sequence": 0}}]},
+    {"ability": "Ability_Lifestaff_SacredGround", "seen": 643, "slots": {"marker": 33, "second_state": 36, "second_sequence": 142, "third_state": 46, "third_sequence": 449}, "cast": {"marker": 3, "second_state": 33, "second_sequence": 993, "third_state": 0, "third_sequence": 0}, "forms": [{"action": "Ability_Life_Staff_HealingWave_SelfLoop", "slots": {"marker": 3, "second_state": 33, "second_sequence": 993, "third_state": 0, "third_sequence": 0}}, {"standing": true, "slots": {"marker": 33, "second_state": 36, "second_sequence": 5024, "third_state": 46, "third_sequence": 450}, "cast": {"marker": 3, "second_state": 33, "second_sequence": 993, "third_state": 0, "third_sequence": 0}}]},
+    {"ability": "Ability_Lifestaff_LightsEmbrace", "seen": 21, "slots": {"marker": 33, "second_state": 36, "second_sequence": 150, "third_state": 46, "third_sequence": 449}, "cast": {"marker": 3, "second_state": 33, "second_sequence": 152, "third_state": 0, "third_sequence": 0}, "forms": [{"action": "Ability_Life_Staff_LightsEmbrace_SelfCast", "slots": {"marker": 3, "second_state": 33, "second_sequence": 152, "third_state": 0, "third_sequence": 0}}, {"standing": true, "slots": {"marker": 33, "second_state": 36, "second_sequence": 150, "third_state": 46, "third_sequence": 450}, "cast": {"marker": 3, "second_state": 33, "second_sequence": 152, "third_state": 0, "third_sequence": 0}}]},
+    {"ability": "Ability_Firestaff_PillarofFire", "seen": 43, "slots": {"marker": 33, "second_state": 36, "second_sequence": 678, "third_state": 46, "third_sequence": 448}, "cast": {"marker": 1, "second_state": 33, "second_sequence": 136, "third_state": 0, "third_sequence": 0}, "forms": [{"standing": true, "slots": {"marker": 33, "second_state": 36, "second_sequence": 134, "third_state": 46, "third_sequence": 1177}, "cast": {"marker": 1, "second_state": 33, "second_sequence": 136, "third_state": 0, "third_sequence": 0}}]}
+  ],
+  "emotes": [
+    {"emote": "Emote_2ThumbsUp", "sequence": 4489, "length_ms": 1366},
+    {"emote": "Emote_AirGuitar", "sequence": 4697},
+    {"emote": "Emote_AirViolin", "sequence": 2117},
+    {"emote": "Emote_Alas", "sequence": 3305},
+    {"emote": "Emote_ArmWaveDance", "sequence": 2896},
+    {"emote": "Emote_Autograph", "sequence": 2585, "length_ms": 7898},
+    {"emote": "Emote_BadSmell", "sequence": 4694, "length_ms": 10798},
+    {"emote": "Emote_BaladiDance", "sequence": 2238},
+    {"emote": "Emote_Ballerina", "sequence": 959},
+    {"emote": "Emote_BellyLaugh", "sequence": 4143, "length_ms": 5018},
+    {"emote": "Emote_BiteMedal", "sequence": 3447, "length_ms": 9282},
+    {"emote": "Emote_BlowBubbles", "sequence": 4184},
+    {"emote": "Emote_BlowFire", "sequence": 2496, "length_ms": 6369},
+    {"emote": "Emote_BopDance", "sequence": 2939},
+    {"emote": "Emote_Bow", "sequence": 1018, "length_ms": 2768},
+    {"emote": "Emote_BreakItUp", "sequence": 4690, "length_ms": 8351},
+    {"emote": "Emote_BrushShoulder", "sequence": 4689, "length_ms": 3300},
+    {"emote": "Emote_BugJar", "sequence": 1411},
+    {"emote": "Emote_CallMe", "sequence": 654, "length_ms": 4350},
+    {"emote": "Emote_CatPaw", "sequence": 4237},
+    {"emote": "Emote_ChaplinWalk", "sequence": 4688, "walks": true},
+    {"emote": "Emote_Cheer", "sequence": 4575, "length_ms": 4163},
+    {"emote": "Emote_ChefKiss", "sequence": 4687, "length_ms": 2369},
+    {"emote": "Emote_ChestPound", "sequence": 4684, "length_ms": 2267},
+    {"emote": "Emote_Coconut_Horse", "sequence": 2402, "walks": true},
+    {"emote": "Emote_CoinToss", "sequence": 4683, "length_ms": 3934},
+    {"emote": "Emote_CrabWalk", "sequence": 4608, "walks": true},
+    {"emote": "Emote_CraneKick", "sequence": 4682, "length_ms": 6633},
+    {"emote": "Emote_CrazyTapDance", "sequence": 4681},
+    {"emote": "Emote_Cry1", "sequence": 2386, "length_ms": 5800},
+    {"emote": "Emote_Curtsy", "sequence": 970, "length_ms": 2618},
+    {"emote": "Emote_DanceSwing1", "sequence": 3354},
+    {"emote": "Emote_DanceSwing2", "sequence": 3396},
+    {"emote": "Emote_DanceSwing3", "sequence": 4139},
+    {"emote": "Emote_DeathDrop", "sequence": 4028},
+    {"emote": "Emote_DevilHornRock", "sequence": 1125, "length_ms": 4951},
+    {"emote": "Emote_DiceRoll", "sequence": 4679, "length_ms": 3366},
+    {"emote": "Emote_DigGrave", "sequence": 2290},
+    {"emote": "Emote_Disco", "sequence": 883},
+    {"emote": "Emote_DoffCap", "sequence": 2457, "length_ms": 5067},
+    {"emote": "Emote_DramaticDeath", "sequence": 4332, "length_ms": 78910},
+    {"emote": "Emote_DrinkCheer", "sequence": 1745, "length_ms": 14370},
+    {"emote": "Emote_EyesOnYou", "sequence": 4190, "length_ms": 2798},
+    {"emote": "Emote_FacePalm", "sequence": 2015},
+    {"emote": "Emote_FarmerBlow", "sequence": 4677, "length_ms": 3113},
+    {"emote": "Emote_FingerGun", "sequence": 4676, "length_ms": 5471},
+    {"emote": "Emote_FireSpinDance", "sequence": 2434},
+    {"emote": "Emote_Firework1", "sequence": 4671},
+    {"emote": "Emote_Firework3", "sequence": 3815},
+    {"emote": "Emote_Firework4", "sequence": 4668},
+    {"emote": "Emote_FistShake", "sequence": 1726, "length_ms": 2352},
+    {"emote": "Emote_Flex2", "sequence": 4662, "length_ms": 5698},
+    {"emote": "Emote_Flex3", "sequence": 2049},
+    {"emote": "Emote_FlowerChildDance", "sequence": 4660},
+    {"emote": "Emote_FootballJuggle", "sequence": 804, "length_ms": 14202},
+    {"emote": "Emote_FrolicDance", "sequence": 1708, "length_ms": 7802},
+    {"emote": "Emote_Frustrated", "sequence": 2684, "length_ms": 13333},
+    {"emote": "Emote_GauntletThrow", "sequence": 4658, "length_ms": 5764},
+    {"emote": "Emote_GiveFlower", "sequence": 3172, "length_ms": 4631},
+    {"emote": "Emote_GivePresent", "sequence": 4459, "length_ms": 5350},
+    {"emote": "Emote_GleamiteJuggle", "sequence": 1134, "length_ms": 17985},
+    {"emote": "Emote_GleamiteMining", "sequence": 4578, "length_ms": 12302},
+    {"emote": "Emote_GleamiteSkip", "sequence": 4657, "walks": true},
+    {"emote": "Emote_GravePeaceSign", "sequence": 2536, "length_ms": 5565},
+    {"emote": "Emote_HearNoEvil", "sequence": 4655},
+    {"emote": "Emote_HeelClick", "sequence": 4654, "length_ms": 4185},
+    {"emote": "Emote_HipTwistDance", "sequence": 1826},
+    {"emote": "Emote_ImmatureTaunt", "sequence": 4651, "length_ms": 8417},
+    {"emote": "Emote_Impatient", "sequence": 619},
+    {"emote": "Emote_IrishDance", "sequence": 3842},
+    {"emote": "Emote_JingleBell", "sequence": 4650, "length_ms": 11635},
+    {"emote": "Emote_KneeSlide", "sequence": 2650, "length_ms": 5463},
+    {"emote": "Emote_KneelingPraise", "sequence": 2580},
+    {"emote": "Emote_KnightThee", "sequence": 4154, "length_ms": 19283},
+    {"emote": "Emote_LizardRun", "sequence": 2289, "walks": true},
+    {"emote": "Emote_LolNo", "sequence": 4647, "length_ms": 7266},
+    {"emote": "Emote_LoudPoint", "sequence": 630, "length_ms": 1349},
+    {"emote": "Emote_Mantrum", "sequence": 3281, "length_ms": 14066},
+    {"emote": "Emote_MashedPotatoDance", "sequence": 770},
+    {"emote": "Emote_MicDrop", "sequence": 1191, "length_ms": 7718},
+    {"emote": "Emote_MimeInBox", "sequence": 4645},
+    {"emote": "Emote_NailFile", "sequence": 4644},
+    {"emote": "Emote_NewspaperBonk", "sequence": 4643, "length_ms": 3132},
+    {"emote": "Emote_NoDeal", "sequence": 4034, "length_ms": 1995},
+    {"emote": "Emote_OverHere", "sequence": 4630, "length_ms": 3317},
+    {"emote": "Emote_Panic", "sequence": 4642},
+    {"emote": "Emote_ParticipationTrophy", "sequence": 1766, "length_ms": 8118},
+    {"emote": "Emote_PinCount", "sequence": 1896, "length_ms": 6700},
+    {"emote": "Emote_PiratePose", "sequence": 1911},
+    {"emote": "Emote_PlayDead", "sequence": 4640},
+    {"emote": "Emote_PocketSand", "sequence": 3702, "length_ms": 3649},
+    {"emote": "Emote_PointLaugh", "sequence": 3593, "length_ms": 2469},
+    {"emote": "Emote_Pondering", "sequence": 2739, "length_ms": 4935},
+    {"emote": "Emote_PopTheBottle", "sequence": 2534, "length_ms": 9259},
+    {"emote": "Emote_PushUps", "sequence": 1879},
+    {"emote": "Emote_PutUpDukes", "sequence": 4637},
+    {"emote": "Emote_RabbitPet", "sequence": 4636},
+    {"emote": "Emote_RoastMarshmallow", "sequence": 4634},
+    {"emote": "Emote_RobotDance", "sequence": 4633},
+    {"emote": "Emote_RockyCelebration", "sequence": 2744},
+    {"emote": "Emote_RunningMan", "sequence": 4629, "walks": true},
+    {"emote": "Emote_RussianDance", "sequence": 4213},
+    {"emote": "Emote_SeeNoEvil", "sequence": 4592},
+    {"emote": "Emote_Shhh", "sequence": 1169, "length_ms": 2449},
+    {"emote": "Emote_Shiver", "sequence": 3468, "length_ms": 2897},
+    {"emote": "Emote_ShruggyDance", "sequence": 4627},
+    {"emote": "Emote_Sit", "sequence": 4626},
+    {"emote": "Emote_SlapFight", "sequence": 3471},
+    {"emote": "Emote_SloshDance", "sequence": 1427},
+    {"emote": "Emote_SnowAngel", "sequence": 2984},
+    {"emote": "Emote_SnowPileThrow", "sequence": 4624, "length_ms": 6484},
+    {"emote": "Emote_SnowballThrow", "sequence": 4341, "length_ms": 3702},
+    {"emote": "Emote_SparklerDance", "sequence": 2969},
+    {"emote": "Emote_SpeakNoEvil", "sequence": 2263},
+    {"emote": "Emote_SpyGlass", "sequence": 4620},
+    {"emote": "Emote_Stab", "sequence": 3917},
+    {"emote": "Emote_SuperHyped", "sequence": 4619, "length_ms": 13465},
+    {"emote": "Emote_Swoon", "sequence": 4618, "length_ms": 7599},
+    {"emote": "Emote_TableFlip", "sequence": 2504, "length_ms": 5835},
+    {"emote": "Emote_TalkToHand", "sequence": 4617},
+    {"emote": "Emote_TeaBag", "sequence": 1836},
+    {"emote": "Emote_Thanks", "sequence": 1670, "length_ms": 3935},
+    {"emote": "Emote_ThumbsDown", "sequence": 4613, "length_ms": 2983},
+    {"emote": "Emote_ThumbsSide", "sequence": 4612, "length_ms": 2952},
+    {"emote": "Emote_ThumbsUp", "sequence": 3298, "length_ms": 3019},
+    {"emote": "Emote_TouchGrass", "sequence": 4611, "length_ms": 7169},
+    {"emote": "Emote_TrafficCop", "sequence": 4386, "length_ms": 13819},
+    {"emote": "Emote_Tremble", "sequence": 4649, "length_ms": 4518},
+    {"emote": "Emote_TugOfWar", "sequence": 1288},
+    {"emote": "Emote_TwirlDance", "sequence": 2284, "walks": true},
+    {"emote": "Emote_Umpire", "sequence": 4609, "length_ms": 3598},
+    {"emote": "Emote_Vanity", "sequence": 2591, "length_ms": 13315},
+    {"emote": "Emote_Walk_Drunk", "sequence": 1908, "walks": true},
+    {"emote": "Emote_Walk_FingerGuns", "sequence": 4607, "walks": true},
+    {"emote": "Emote_Walk_FrankenMummy", "sequence": 4605, "walks": true},
+    {"emote": "Emote_Walk_IceSkate", "sequence": 2911, "length_ms": 9265, "walks": true},
+    {"emote": "Emote_Walk_NinjaRun", "sequence": 1057, "walks": true},
+    {"emote": "Emote_Walk_Possessed", "sequence": 2237, "walks": true},
+    {"emote": "Emote_Walk_TipToe", "sequence": 627, "walks": true},
+    {"emote": "Emote_Walk_Torch", "sequence": 2651, "walks": true},
+    {"emote": "Emote_Walk_Trex", "sequence": 3792, "walks": true},
+    {"emote": "Emote_Wave", "sequence": 1720, "length_ms": 2452},
+    {"emote": "Emote_WiggleArms", "sequence": 4600},
+    {"emote": "Emote_Wings", "sequence": 3654, "length_ms": 4699},
+    {"emote": "Emote_WormDance", "sequence": 4598, "walks": true},
+    {"emote": "Emote_Yoga_TreePose", "sequence": 1886},
+    {"emote": "Emote_YouMeNow", "sequence": 4596, "length_ms": 3650}
+  ]
+}

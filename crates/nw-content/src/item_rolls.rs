@@ -99,6 +99,9 @@ pub struct RolledItem {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ItemRolls {
     items: HashMap<String, ItemRollRow>,
+    /// Undying (T283): the lowercase ids of each kind's items without a fixed gear score, best
+    /// first ([`Self::best_of_kind`]); a scan of every item for each worn slot held the tick.
+    kinds: HashMap<Vec<String>, Vec<String>>,
     /// The perks, swaps and buckets.
     pub perks: PerkTable,
 }
@@ -190,11 +193,29 @@ impl ItemRolls {
 
     /// The roll data of `rows` with the perk table `perks`.
     pub fn build(rows: impl IntoIterator<Item = ItemRollRow>, perks: PerkTable) -> Self {
+        let items: HashMap<String, ItemRollRow> = rows
+            .into_iter()
+            .map(|row| (row.item_id.to_lowercase(), row))
+            .collect();
+        let mut kinds: HashMap<Vec<String>, Vec<(u32, String)>> = HashMap::new();
+        for (id, row) in &items {
+            if row.gear_score_override.is_none() {
+                kinds
+                    .entry(kind_of(&row.classes))
+                    .or_default()
+                    .push((row.max_gear_score, id.clone()));
+            }
+        }
+        let kinds = kinds
+            .into_iter()
+            .map(|(kind, mut ids)| {
+                ids.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                (kind, ids.into_iter().map(|(_, id)| id).collect())
+            })
+            .collect();
         Self {
-            items: rows
-                .into_iter()
-                .map(|row| (row.item_id.to_lowercase(), row))
-                .collect(),
+            items,
+            kinds,
             perks,
         }
     }
@@ -233,16 +254,12 @@ impl ItemRolls {
         item_id: &str,
         fits: impl Fn(&ItemRollRow) -> bool,
     ) -> Option<&ItemRollRow> {
-        let kind = sorted_classes(&self.item(item_id)?.classes);
-        self.items
-            .values()
-            .filter(|row| row.gear_score_override.is_none() && sorted_classes(&row.classes) == kind)
-            .filter(|row| fits(row))
-            .max_by(|a, b| {
-                a.max_gear_score
-                    .cmp(&b.max_gear_score)
-                    .then_with(|| b.item_id.to_lowercase().cmp(&a.item_id.to_lowercase()))
-            })
+        // Undying (T283): the kind's items best first, so the first that fits is the best.
+        self.kinds
+            .get(&kind_of(&self.item(item_id)?.classes))?
+            .iter()
+            .filter_map(|id| self.items.get(id))
+            .find(|row| fits(row))
     }
 
     /// The gear score `wanted` held to `item_id`'s range: its override when it has one, else at
@@ -356,6 +373,14 @@ fn sorted_classes(classes: &[String]) -> Vec<&str> {
     let mut sorted: Vec<&str> = classes.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     sorted
+}
+
+/// Undying (T283): the kind of an item with `classes`: its classes sorted, owned.
+fn kind_of(classes: &[String]) -> Vec<String> {
+    sorted_classes(classes)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
@@ -526,6 +551,17 @@ mod tests {
             "only an item that fits"
         );
         assert!(rolls.best_of_kind("no_such_item", |_| true).is_none());
+        // Undying (T283): the best item is found without a look at every item of the kind.
+        let looked = std::cell::Cell::new(0);
+        let best = rolls.best_of_kind("1hSwordT2_FTUE", |_| {
+            looked.set(looked.get() + 1);
+            true
+        });
+        assert_eq!(
+            best.map(|best| best.item_id.as_str()),
+            Some("Infix_Enrage_1hLongsword")
+        );
+        assert_eq!(looked.get(), 1, "the best one is looked at first");
     }
 
     #[test]

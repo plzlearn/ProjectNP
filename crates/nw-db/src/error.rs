@@ -7,6 +7,9 @@ pub enum DbError {
     /// That username is already registered.
     #[error("username is already registered")]
     DuplicateUsername,
+    /// Undying: that email address is already registered.
+    #[error("email is already registered")]
+    DuplicateEmail,
     /// The account already has a Discord login of another Discord user.
     #[error("account already has a Discord login")]
     AccountHasDiscordLogin,

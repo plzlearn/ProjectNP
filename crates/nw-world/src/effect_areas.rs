@@ -156,6 +156,33 @@ impl EffectArea {
         shape_bounds(&self.volume.shape, &self.volume.place)
     }
 
+    /// Undying (T389): its box and the inverse of its mesh's place, computed once: the sim
+    /// tests every living player against every level area each tick, and the box from every
+    /// mesh point and the inverse were most of that test (perf lab 2026-12-03).
+    #[must_use]
+    pub fn prepare(&self) -> PreparedArea {
+        PreparedArea {
+            bounds: self.bounds(),
+            inverse: match &self.volume.shape {
+                Geometry::Mesh { .. } => invert(&self.volume.place),
+                _ => None,
+            },
+        }
+    }
+
+    /// Undying (T389): whether point `point` is inside the box and the area, as
+    /// `bounds().holds(point) && contains(point)`, with `prepared` of this area
+    /// ([`Self::prepare`]).
+    pub fn holds_prepared(&self, prepared: &PreparedArea, point: [f32; 3]) -> bool {
+        prepared.bounds.holds(point)
+            && match &self.volume.shape {
+                Geometry::Mesh { points, triangles } => prepared.inverse.is_some_and(|inverse| {
+                    mesh_contains(points, triangles, transform_point(&inverse, point))
+                }),
+                _ => self.volume.contains(point),
+            }
+    }
+
     /// The area placed by `place` (the world from the area's slice space).
     #[must_use]
     pub fn placed(&self, place: &crate::collision::Affine) -> Self {
@@ -177,6 +204,14 @@ impl EffectArea {
             z[TRANSLATION_COLUMN],
         ]
     }
+}
+
+/// Undying (T389): what [`EffectArea::holds_prepared`] needs of an area that never changes:
+/// its box and the inverse of its mesh's place ([`EffectArea::prepare`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreparedArea {
+    bounds: Bounds,
+    inverse: Option<crate::collision::Affine>,
 }
 
 /// The areas that one encounter stage of a placed slice spawns, in the world: they stand while
@@ -817,6 +852,58 @@ mod tests {
         });
         assert!(moved.bounds().holds([2.0, 8.0, LIFT_M + 1.0]));
         assert!(!moved.bounds().holds([2.0, 8.0, 1.0]));
+    }
+
+    /// Undying (T389): the prepared test of an area is its box test and its own test, point
+    /// for point, for a turned and lifted prism and for a sphere.
+    #[test]
+    fn a_prepared_area_holds_exactly_the_points_of_its_box_and_area() {
+        let corners = [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [4.0, 4.0],
+            [4.0, 10.0],
+            [0.0, 10.0],
+        ];
+        let (sin, cos) = 0.7_f32.sin_cos();
+        let place = [
+            [cos, -sin, 0.0, 30.0],
+            [sin, cos, 0.0, -20.0],
+            [0.0, 0.0, 1.0, 5.0],
+        ];
+        let prism = EffectArea {
+            effects: vec!["ApplyCurseL4".to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: prism_mesh(&corners, 13.0).expect("prism"),
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules::default(),
+        }
+        .placed(&place);
+        let sphere = EffectArea {
+            volume: Detector {
+                shape: Geometry::Sphere { radius: 6.0 },
+                place,
+            },
+            ..prism.clone()
+        };
+        for area in [&prism, &sphere] {
+            let prepared = area.prepare();
+            let mut inside = 0;
+            for x in -10..60 {
+                for y in -40..20 {
+                    for z in [-1.0, 4.0, 6.0, 12.5, 17.0, 19.0] {
+                        let point = [x as f32 * 0.7, y as f32 * 0.7, z];
+                        let plain = area.bounds().holds(point) && area.contains(point);
+                        assert_eq!(area.holds_prepared(&prepared, point), plain, "{point:?}");
+                        inside += usize::from(plain);
+                    }
+                }
+            }
+            assert!(inside > 0, "some points are inside");
+        }
     }
 
     /// A polygon prism component's corners (`AZ::Vector2`, big-endian) and height; an area's
