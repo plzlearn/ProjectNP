@@ -13,7 +13,7 @@ const { listen } = window.__TAURI__.event;
 
 const element = (id) => document.getElementById(id);
 /** The heading of the server row before the server answers. */
-const NO_SERVER = "Project Undying";
+const NO_SERVER = "Project NP";
 /** Shortest password the server takes. */
 const PASSWORD_MIN = 8;
 /** Longest password the server takes. */

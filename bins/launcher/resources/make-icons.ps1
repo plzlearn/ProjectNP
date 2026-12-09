@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# make-icons.ps1 - make the launcher icons from the Project Undying logo.
+# make-icons.ps1 - make the launcher icons and page logo from the Project NP logo.
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File make-icons.ps1 -Launcher <path to bins\launcher>
-# It writes icons: 32x32.png, 128x128.png, 128x128@2x.png, icon.png, icon.ico, and ui/img/crest.png.
+# It writes icons: 32x32.png, 128x128.png, 128x128@2x.png, icon.png, icon.ico, and ui/img/logo.png.
 #
-# Cuts the round emblem (the U and the flame) out of resources/project-undying-logo.png with
-# System.Drawing and writes the PNG icons and a multi-size ICO.
+# Cuts the emblem (the NP in its ring) out of resources/projectnp-logo.png with System.Drawing
+# and writes the PNG icons and a multi-size ICO. ui/img/logo.png is the whole logo, scaled down.
 param(
     [Parameter(Mandatory = $true)][string]$Launcher,
     [string]$Logo = ''
@@ -13,10 +13,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-if (-not $Logo) { $Logo = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'project-undying-logo.png' }
+if (-not $Logo) { $Logo = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'projectnp-logo.png' }
 $source = [System.Drawing.Image]::FromFile((Resolve-Path $Logo))
-# The emblem in the 800x880 logo: a square around the ring and its four points.
-$crop = New-Object System.Drawing.RectangleF 88, 18, 624, 624
+# The emblem in the 1254x1254 logo: a square around the ring, above the PROJECT NP lettering.
+$crop = New-Object System.Drawing.RectangleF 197, 55, 860, 860
 
 function New-Mark([int]$Size) {
     $bitmap = New-Object System.Drawing.Bitmap $Size, $Size, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -26,21 +26,25 @@ function New-Mark([int]$Size) {
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.Clear([System.Drawing.Color]::Transparent)
 
-    # Rounded corners, a little over a fifth of the side.
-    $d = [single]($Size * 0.44)
-    $rect = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $rect.AddArc(0, 0, $d, $d, 180, 90)
-    $rect.AddArc($Size - $d, 0, $d, $d, 270, 90)
-    $rect.AddArc($Size - $d, $Size - $d, $d, $d, 0, 90)
-    $rect.AddArc(0, $Size - $d, $d, $d, 90, 90)
-    $rect.CloseFigure()
-    $brush = New-Object System.Drawing.TextureBrush $source, $crop
-    $scale = [single]($Size / $crop.Width)
-    $brush.ScaleTransform($scale, $scale)
-    $g.FillPath($brush, $rect)
-    $brush.Dispose()
+    # The logo is already cut out (transparent ground), so the emblem is drawn as it is.
+    $target = New-Object System.Drawing.RectangleF 0, 0, $Size, $Size
+    $g.DrawImage($source, $target, $crop, [System.Drawing.GraphicsUnit]::Pixel)
     $g.Dispose()
     return $bitmap
+}
+
+# The whole logo (emblem and lettering) for the page, scaled to $Size square.
+function Save-Logo([int]$Size, [string]$Path) {
+    $bitmap = New-Object System.Drawing.Bitmap $Size, $Size, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bitmap)
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $g.DrawImage($source, 0, 0, $Size, $Size)
+    $g.Dispose()
+    $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bitmap.Dispose()
+    Write-Host ("wrote {0} ({1}x{1})" -f $Path, $Size)
 }
 
 function Save-Png([int]$Size, [string]$Path) {
@@ -131,5 +135,5 @@ Save-Png 32 (Join-Path $icons '32x32.png')
 Save-Png 128 (Join-Path $icons '128x128.png')
 Save-Png 256 (Join-Path $icons '128x128@2x.png')
 Save-Png 512 (Join-Path $icons 'icon.png')
-Save-Png 256 (Join-Path $Launcher 'ui\img\crest.png')
+Save-Logo 640 (Join-Path $Launcher 'ui\img\logo.png')
 Save-Ico (Join-Path $icons 'icon.ico')

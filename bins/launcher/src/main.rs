@@ -20,7 +20,7 @@ use launcher::steam;
 use launcher::updates::{self, UpdateState};
 
 /// Title of the error box. The window title is in `tauri.conf.json`.
-const APP_NAME: &str = "Project Undying";
+const APP_NAME: &str = "Project NP";
 
 fn main() -> ExitCode {
     install_crypto_provider();

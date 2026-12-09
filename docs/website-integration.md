@@ -349,7 +349,7 @@ The launcher then reads the feed from the site:
 - `pictureUrl` is an absolute address of a JPEG, or `null`. The launcher takes at most 4 MiB. It
   reads the picture only over `https` (or `http` on `localhost` and `127.0.0.1`), and never from
   an Amazon or CloudFront host. The same rules hold for the feed address.
-- A picture may be at most 4096 px on each side. The launcher scales it to at most 960 px wide
+- A picture may be at most 4096 px on each side. The launcher scales it to at most 1600 px wide
   before it keeps it.
 - `createdAt` is an RFC 3339 time.
 - The feed may be at most 1 MiB.

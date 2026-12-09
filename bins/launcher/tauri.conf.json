@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Project Undying",
+        "title": "Project NP",
         "width": 1080,
         "height": 720,
         "minWidth": 420,
@@ -36,8 +36,8 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "publisher": "Project Undying",
-    "shortDescription": "Project Undying launcher",
+    "publisher": "Project NP",
+    "shortDescription": "Project NP launcher",
     "windows": {
       "nsis": {
         "installMode": "currentUser",

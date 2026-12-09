@@ -221,7 +221,7 @@ pub fn friendly(error: &ApiError) -> String {
             }
             "second_factor_locked" => "Too many wrong codes. Wait a while, then log in again.",
             "update_launcher" => {
-                "This server needs a newer launcher. Download the latest Project Undying launcher."
+                "This server needs a newer launcher. Download the latest Project NP launcher."
             }
             "unavailable" => "The login service is not available right now. Try again soon.",
             "bad_request" => "The server did not accept that request.",

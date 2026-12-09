@@ -4,18 +4,24 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Project Undying</title>
+  <title>Project NP</title>
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
+  <!-- Behind the whole window: the featured news post's picture, or the bundled Nighthaven
+       picture when it has none (news.js). -->
+  <div class="backdrop" id="backdrop" aria-hidden="true">
+    <img id="backdrop-picture" class="shown" src="img/backdrop-nighthaven.jpg" data-address="img/backdrop-nighthaven.jpg" alt="">
+    <div class="backdrop-shade"></div>
+  </div>
+
   <aside class="side">
-    <!-- The Project Undying emblem: a golden U around a flame. -->
-    <img class="crest" src="img/crest.png" alt="Project Undying">
-    <div>
-      <h1 class="wordmark">Project Undying</h1>
-      <p class="wordmark-sub">New World</p>
-    </div>
+    <!-- The Project NP logo: the NP emblem over a crossed bow and spear, with its lettering. -->
+    <header class="brand">
+      <img class="logo" src="img/logo.png" alt="">
+      <h1 class="unseen">Project NP: a New World preservation project</h1>
+    </header>
 
     <section class="server">
       <div>
@@ -91,7 +97,7 @@
       </form>
       <form id="code-step" hidden novalidate>
         <div class="label">Authenticator code</div>
-        <p class="hint" id="code-hint">Open your authenticator app and enter the 6-digit code for Project Undying.</p>
+        <p class="hint" id="code-hint">Open your authenticator app and enter the 6-digit code for Project NP.</p>
         <input class="field code-input" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="Authenticator code" spellcheck="false">
         <input class="field" id="recovery-code" placeholder="xxxxx-xxxxx" aria-label="Recovery code" autocomplete="off" spellcheck="false" hidden>
         <div class="row">
@@ -157,10 +163,10 @@
       <button type="button" class="update-state" id="update-state" disabled hidden></button>
     </nav>
 
-    <section class="page" data-page="news">
-      <h2 class="page-title">News</h2>
-      <p class="meta" id="news-status" hidden></p>
-      <div id="news-posts"></div>
+    <section class="page news-page" data-page="news">
+      <h2 class="unseen">News</h2>
+      <p class="meta news-status" id="news-status" hidden></p>
+      <div class="news" id="news-posts"></div>
     </section>
 
     <section class="page" data-page="options" hidden>
@@ -191,7 +197,7 @@
         <button type="button" class="picker" data-theme-choice="day">Day</button>
       </div>
       <div class="field-label">Interface update</div>
-      <p class="hint">Project Undying can change a few game menus (texts and buttons) on your PC. Your game files are not changed; the update is one extra file next to them.</p>
+      <p class="hint">Project NP can change a few game menus (texts and buttons) on your PC. Your game files are not changed; the update is one extra file next to them.</p>
       <div class="row">
         <button type="button" class="button" id="remove-update">Remove interface update</button>
       </div>
@@ -200,6 +206,18 @@
       <p class="mono meta" id="settings-file"></p>
     </section>
   </main>
+
+  <div class="popup" id="reader" hidden>
+    <article class="dialog reader" role="dialog" aria-modal="true" aria-labelledby="reader-title">
+      <div class="row spread">
+        <div id="reader-meta"></div>
+        <button type="button" class="link-button" id="reader-close">Close</button>
+      </div>
+      <h2 id="reader-title"></h2>
+      <img class="reader-picture" id="reader-picture" alt="" hidden>
+      <div id="reader-body"></div>
+    </article>
+  </div>
 
   <div class="popup" id="update-popup" hidden>
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="update-title">

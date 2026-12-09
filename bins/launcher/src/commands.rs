@@ -395,7 +395,7 @@ pub fn save_recovery_codes(state: State<'_, AppState>) -> Result<bool, String> {
 fn save_text_file(text: &str) -> Result<bool, String> {
     let Some(path) = rfd::FileDialog::new()
         .set_title("Save your recovery codes")
-        .set_file_name("project-undying-recovery-codes.txt")
+        .set_file_name("project-np-recovery-codes.txt")
         .add_filter("Text file", &["txt"])
         .save_file()
     else {

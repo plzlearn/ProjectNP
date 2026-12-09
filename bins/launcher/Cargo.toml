@@ -1,7 +1,7 @@
 [package]
 name = "launcher"
 version = "0.3.1"
-description = "Project Undying launcher: logs in to the Project Undying server and starts the patched game directly."
+description = "Project NP launcher: logs in to the Project NP server and starts the patched game directly."
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
@@ -26,7 +26,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
-# Kept for the update code path (src/updates.rs), which is off until Project Undying has its own
+# Kept for the update code path (src/updates.rs), which is off until Project NP has its own
 # update endpoint and signing key.
 tauri-plugin-updater.workspace = true
 thiserror.workspace = true

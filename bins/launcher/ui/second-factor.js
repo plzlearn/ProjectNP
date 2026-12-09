@@ -62,7 +62,7 @@ function showMode() {
   element("use-recovery").textContent = useRecovery ? "Use the app code instead" : "Use a recovery code";
   element("code-hint").textContent = useRecovery
     ? "Enter one of your recovery codes. Each one works once."
-    : "Open your authenticator app and enter the 6-digit code for Project Undying.";
+    : "Open your authenticator app and enter the 6-digit code for Project NP.";
 }
 
 /** Shows the step of `view` (or none); returns whether one is shown. */

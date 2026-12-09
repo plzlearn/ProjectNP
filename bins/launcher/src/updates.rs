@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The launcher's own updates. Project Undying has no update endpoint and no signing key yet, so
+//! The launcher's own updates. Project NP has no update endpoint and no signing key yet, so
 //! the update check is off ([`UPDATES_ENABLED`]): the launcher never asks the upstream GitHub
 //! releases and trusts no upstream key. The rest of this file is the upstream code path, kept for
 //! the day the check is turned on again.
@@ -19,7 +19,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Whether the launcher checks for its own updates.
 ///
-/// TODO(project-undying): to turn updates on, (1) add a `plugins.updater` block to
+/// TODO(project-np): to turn updates on, (1) add a `plugins.updater` block to
 /// `tauri.conf.json` with OUR `endpoints` (the `latest.json` of our own releases) and OUR minisign
 /// `pubkey`, never the upstream ones, (2) set `bundle.createUpdaterArtifacts` to `true` there,
 /// and (3) set this to `true`. `main.rs` registers the updater plugin only when this is `true`,

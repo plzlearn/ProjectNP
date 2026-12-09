@@ -162,7 +162,7 @@ pub fn code_looks_valid(code: &str, enrolling: bool) -> bool {
 /// The text of the recovery codes file the player may save.
 pub fn recovery_file_text(codes: &[String]) -> String {
     let mut text = String::from(
-        "Project Undying recovery codes\r\n\
+        "Project NP recovery codes\r\n\
          Each code works once in place of the authenticator code.\r\n\r\n",
     );
     for code in codes {

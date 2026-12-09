@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The launcher's own update: the state at the right of the tab row and the update popup
 // (updates.rs). "Later" closes the popup for this launch; "Update ready" opens it again.
-// Project Undying has no update endpoint yet, so Rust sends the state "disabled" and this file
+// Project NP has no update endpoint yet, so Rust sends the state "disabled" and this file
 // shows nothing; the rest is kept for the day updates are turned on.
 
 const { invoke } = window.__TAURI__.core;

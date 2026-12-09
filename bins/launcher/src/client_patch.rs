@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Project Undying client interface update (`crates/nw-client-patch`,
+//! The Project NP client interface update (`crates/nw-client-patch`,
 //! `docs/client-interface-patch.md`): the server's signed bundle of our own edits, applied into
 //! `assets/undying-patch.pak` on the player's machine before the game starts. No game file is
 //! ever downloaded or shipped. A failure never stops play; it shows one short line.
@@ -79,10 +79,10 @@ impl Outcome {
         match self {
             Self::Nothing | Self::UpToDate => None,
             Self::Applied { serial, skipped: 0 } => Some(format!(
-                "Project Undying interface update {serial} is applied."
+                "Project NP interface update {serial} is applied."
             )),
             Self::Applied { serial, skipped } => Some(format!(
-                "Project Undying interface update {serial} is applied ({skipped} part(s) skipped: \
+                "Project NP interface update {serial} is applied ({skipped} part(s) skipped: \
                  the game files differ)."
             )),
             Self::Failed(reason) => Some(format!("Interface update not applied: {reason}")),
@@ -92,7 +92,7 @@ impl Outcome {
 
 /// The line shown while update `serial` is written.
 pub fn applying_line(serial: u64) -> String {
-    format!("Applying Project Undying interface update {serial}...")
+    format!("Applying Project NP interface update {serial}...")
 }
 
 /// One pass: fetch the bundle from `api`, check it against `key` and apply it to `assets` when
@@ -123,7 +123,7 @@ pub fn apply_bundle(
         Ok(None) => Outcome::UpToDate,
         Ok(Some(report)) => applied(&report),
         Err(nw_client_patch::ApplyError::Bundle(_)) => {
-            Outcome::Failed("the update is not signed by Project Undying.".to_owned())
+            Outcome::Failed("the update is not signed by Project NP.".to_owned())
         }
         // An older bundle than the one applied: keep the newer one, say nothing.
         Err(nw_client_patch::ApplyError::Older { .. }) => Outcome::UpToDate,
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(Outcome::Nothing.line(), None);
         assert_eq!(
             applying_line(3),
-            "Applying Project Undying interface update 3..."
+            "Applying Project NP interface update 3..."
         );
         assert!(
             Outcome::Applied {

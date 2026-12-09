@@ -19,7 +19,7 @@ pub const SETTINGS_DIR: &str = "undying-launcher";
 /// The server a new launcher already has saved and selected.
 pub const DEFAULT_SERVER: &str = BUILT_IN_SERVER;
 /// The name the default server is saved under.
-pub const DEFAULT_SERVER_NAME: &str = "Project Undying";
+pub const DEFAULT_SERVER_NAME: &str = "Project NP";
 /// Settings file name.
 pub const SETTINGS_FILE: &str = "settings.json";
 /// File mode of the settings file on Unix: owner read and write only.
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(loaded, Settings::first_run());
         assert_eq!(
             loaded.profiles,
-            [profile("Project Undying", DEFAULT_SERVER, None)]
+            [profile("Project NP", DEFAULT_SERVER, None)]
         );
         assert_eq!(
             loaded.selected_profile().map(|saved| saved.server.as_str()),
