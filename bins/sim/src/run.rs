@@ -522,6 +522,10 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             .map(|perk| (perk.perk.clone(), perk.points)),
     );
     content.store = store_table(&bundle.tables, &bundle.text);
+    // Undying: `!find` looks items up by their English names.
+    content.item_finder =
+        nw_content::item_finder::ItemFinder::from_tables(&bundle.tables, &bundle.text);
+    tracing::info!(items = content.item_finder.len(), "item finder");
     // Undying (T203): every account holds every emote entitlement.
     let emotes = nw_content::emote_unlocks::emote_entitlements(&bundle.tables);
     tracing::info!(entitlements = emotes.len(), "emotes free for all");

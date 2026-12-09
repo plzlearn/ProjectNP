@@ -215,6 +215,15 @@ pub enum AdminAction {
         /// Item ids and counts, taken from the bag.
         items: Vec<(String, u32)>,
     },
+    /// Undying: finishes a quest of the player as if it was played and turned in (a GM test
+    /// shortcut): a quest not running starts first, the achievements of its unlock steps are set,
+    /// and it gets its rewards, its achievement and its success event.
+    FinishQuest {
+        /// The player.
+        entity: u64,
+        /// The objective id (`Objectives` `ObjectiveID`).
+        objective: String,
+    },
 }
 
 /// Undying (T003/T089): a maintenance notice to every sim
@@ -372,6 +381,10 @@ mod tests {
             AdminAction::ResetQuest {
                 entity: 7,
                 objective: "12A_MSQ_20_CollectCrown".to_owned(),
+            },
+            AdminAction::FinishQuest {
+                entity: 7,
+                objective: "9401_BefriendHorse".to_owned(),
             },
             AdminAction::WarnCharacter {
                 character: Uuid::from_u128(3),

@@ -125,7 +125,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 44] = [
+const VERBS: [Verb; 46] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -280,6 +280,16 @@ const VERBS: [Verb; 44] = [
             })
         },
     },
+    // Undying: item ids by name, for `!give` ([`find_lines`]).
+    Verb {
+        name: "find",
+        usage: "!find <item name or id words>",
+        read: |words| {
+            (!words.is_empty()).then(|| Command::Find {
+                query: words.join(" "),
+            })
+        },
+    },
     Verb {
         name: "gearup",
         usage: "!gearup [player]",
@@ -324,6 +334,19 @@ const VERBS: [Verb; 44] = [
             Some(Command::Change {
                 target,
                 change: Change::ResetQuest {
+                    objective: words[0].to_owned(),
+                },
+            })
+        },
+    },
+    Verb {
+        name: "questdone",
+        usage: "!questdone <objective id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Change {
+                target,
+                change: Change::FinishQuest {
                     objective: words[0].to_owned(),
                 },
             })
@@ -689,6 +712,10 @@ enum Command {
     },
     /// Undying (T473): `!slay`.
     Slay,
+    /// Undying: `!find`, the items whose name or id holds these words.
+    Find {
+        query: String,
+    },
     Where {
         target: Target,
     },
@@ -832,6 +859,9 @@ enum Change {
     ResetQuest {
         objective: String,
     },
+    FinishQuest {
+        objective: String,
+    },
 }
 
 impl Change {
@@ -864,6 +894,7 @@ impl Change {
             Self::GearUp => AdminAction::GearUp { entity },
             Self::Quest { objective } => AdminAction::StartQuest { entity, objective },
             Self::ResetQuest { objective } => AdminAction::ResetQuest { entity, objective },
+            Self::FinishQuest { objective } => AdminAction::FinishQuest { entity, objective },
         }
     }
 }
@@ -1556,6 +1587,7 @@ impl SimWorld {
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Slay => self.slay_nearest(sender, number, now_ms),
+            Command::Find { query } => find_lines(&self.content.item_finder, &query),
             Command::Ftue { target, stage } => match self.gm_target(&target, number) {
                 Some(entity) => match self.skip_tutorial(entity, stage, now_ms) {
                     Some(()) => vec![DONE.to_owned()],
@@ -1844,6 +1876,44 @@ fn event_line(event: &RunningEvent) -> String {
     )
 }
 
+/// The most items one `!find` answer lists.
+const FIND_SHOWN: usize = 12;
+
+/// Undying: the `!find` answer: one line per item, best first (`<id> - <name> (T<tier>)`), and a
+/// last line with the count when more match than [`FIND_SHOWN`].
+fn find_lines(finder: &nw_content::item_finder::ItemFinder, query: &str) -> Vec<String> {
+    if finder.is_empty() {
+        return vec!["No item names are loaded on this server.".to_owned()];
+    }
+    let found = finder.find(query);
+    if found.is_empty() {
+        return vec![format!("No item matches \"{query}\".")];
+    }
+    let mut lines: Vec<String> = found
+        .iter()
+        .take(FIND_SHOWN)
+        .map(|item| {
+            let mut line = item.id.clone();
+            if !item.name.is_empty() {
+                line.push_str(" - ");
+                line.push_str(&item.name);
+            }
+            if let Some(tier) = item.tier {
+                line.push_str(&format!(" (T{tier})"));
+            }
+            line
+        })
+        .collect();
+    if found.len() > FIND_SHOWN {
+        lines.push(format!(
+            "{} of {} items shown; add words to narrow it. Give one: !give <item id> <quantity>",
+            FIND_SHOWN,
+            found.len()
+        ));
+    }
+    lines
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::sync::Arc;
@@ -2002,6 +2072,19 @@ pub(super) mod tests {
         assert_eq!(
             read("!questreset"),
             Some(Err("Usage: !questreset <objective id> [player]".to_owned()))
+        );
+        assert_eq!(
+            read("!questdone 9401_BefriendHorse"),
+            Some(Ok(Command::Change {
+                target: Target::Sender,
+                change: Change::FinishQuest {
+                    objective: "9401_BefriendHorse".to_owned(),
+                },
+            }))
+        );
+        assert_eq!(
+            read("!questdone"),
+            Some(Err("Usage: !questdone <objective id> [player]".to_owned()))
         );
         assert_eq!(
             read("!mastery all 20"),
@@ -2543,6 +2626,45 @@ pub(super) mod tests {
             chat(&mut world, GM, "!sheet Nobody"),
             Some(GmChat::Forward { .. })
         ));
+    }
+
+    #[test]
+    fn find_lists_item_ids_by_name() {
+        use nw_content::item_finder::ItemFinder;
+        assert_eq!(
+            read("!find iron  sword"),
+            Some(Ok(Command::Find {
+                query: "iron sword".to_owned(),
+            }))
+        );
+        assert_eq!(
+            read("!find"),
+            Some(Err("Usage: !find <item name or id words>".to_owned()))
+        );
+        let mut world = world();
+        chat(&mut world, GM, "!find sword");
+        assert_eq!(
+            answers(&mut world, GM)[0].body,
+            "No item names are loaded on this server."
+        );
+        let rows = (1..=20).map(|tier| (format!("SwordT{tier}"), format!("Sword {tier}"), Some(tier)));
+        let finder = ItemFinder::build(
+            rows.chain([("IronIngotT2".to_owned(), "Iron Ingot".to_owned(), Some(2))]),
+        );
+        world.content = Arc::new(PlayerContent {
+            item_finder: finder,
+            ..(*world.content).clone()
+        });
+        chat(&mut world, GM, "!find iron ingot");
+        let lines: Vec<String> = answers(&mut world, GM).into_iter().map(|line| line.body).collect();
+        assert_eq!(lines, ["IronIngotT2 - Iron Ingot (T2)"]);
+        chat(&mut world, GM, "!find mithril");
+        assert_eq!(answers(&mut world, GM)[0].body, "No item matches \"mithril\".");
+        chat(&mut world, GM, "!find sword");
+        let lines = answers(&mut world, GM);
+        assert_eq!(lines.len(), FIND_SHOWN + 1);
+        assert_eq!(lines[0].body, "SwordT1 - Sword 1 (T1)");
+        assert!(lines[FIND_SHOWN].body.starts_with("12 of 20 items shown"));
     }
 
     #[test]
