@@ -162,3 +162,6 @@ forget_after_ms = 600000
 # character_prefixes and game_masters skip it for some characters only.
 [tutorial_skip]
 everyone = true
+
+# Undying: a house market maker can keep the trading post stocked: a [market] section with the
+# items, prices and stock. config/market.example.toml has one to paste here.

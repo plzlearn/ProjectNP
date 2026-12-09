@@ -73,6 +73,10 @@ pub struct DirectorConfig {
     /// without it the defaults (no soft cap). One layer needs none of it.
     #[serde(default)]
     pub layers: LayersConfig,
+    /// Undying: `[market]`, the house market maker of the trading post ([`crate::market`]);
+    /// without it the trading post holds only the players' orders.
+    #[serde(default)]
+    pub market: Option<crate::market::MarketConfig>,
 }
 
 /// Undying (T060): the `[layers]` section.
@@ -499,6 +503,9 @@ impl DirectorConfig {
                 );
             }
         }
+        if let Some(reason) = self.market.as_ref().and_then(|market| market.problem()) {
+            return invalid("market", reason);
+        }
         Ok(())
     }
 
@@ -664,6 +671,41 @@ mod tests {
         let config = loaded.expect("config without the cut keys");
         assert!(config.stripe_borders_m.is_empty(), "left out: even stripes");
         assert!(config.area_maps.is_empty(), "left out: no area map");
+    }
+
+    /// Undying: the example `[market]` section loads after the committed file, and a bad value
+    /// in it is refused.
+    #[test]
+    fn the_example_market_section_loads() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let example =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/market.example.toml");
+        let mut text = std::fs::read_to_string(&path).expect("committed config");
+        text.push('\n');
+        text.push_str(&std::fs::read_to_string(&example).expect("market example"));
+        let load = |text: &str, name: &str| {
+            let temp = std::env::temp_dir().join(format!(
+                "world-director-market-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(&temp, text).expect("temp config");
+            let loaded = load_director_config(&temp);
+            let _ = std::fs::remove_file(&temp);
+            loaded
+        };
+        let config = load(&text, "good").expect("config with the example market");
+        let market = config.market.expect("market");
+        assert_eq!(market.character_name, "Market");
+        assert!(market.items.len() > 40);
+        assert_eq!(market.items[0].item, "OreT1");
+        assert_eq!(market.items[0].price, Some(0.10));
+        assert_eq!((market.items[0].stock, market.items[0].buy), (500, 200));
+        let bad = text.replace("price_jitter = 0.1", "price_jitter = 2.0");
+        assert!(matches!(
+            load(&bad, "bad"),
+            Err(DirectorConfigError::Invalid { key: "market", .. })
+        ));
+        assert!(committed().market.is_none(), "the committed file has no market");
     }
 
     /// Undying: an area map as written in the file, a `[[area_maps]]` table after the

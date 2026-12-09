@@ -8600,6 +8600,7 @@ dependencies = [
  "nw-common",
  "nw-content",
  "nw-db",
+ "nw-formats",
  "nw-login",
  "nw-sim-core",
  "nw-world",
