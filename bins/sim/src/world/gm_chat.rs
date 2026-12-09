@@ -1302,6 +1302,10 @@ impl SimWorld {
         if fits && let Some(pick) = super::layers::read_pick(&line) {
             return Some(self.layer_pick(sender, connection, pick));
         }
+        // Undying: `!preset` for every player (the mastery window's preset tabs send it).
+        if fits && let Some(ask) = super::presets::read_preset(&line) {
+            return Some(self.preset_line(sender, connection, ask));
+        }
         // Undying: an emote line starts the emote's animation ([`SimWorld::emote_line`]).
         if fits && channel == ChatChannel::Emote.wire() {
             self.emote_line(sender, &line, now_ms);

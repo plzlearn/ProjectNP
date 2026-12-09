@@ -132,6 +132,7 @@ mod item_calls;
 mod kill_rewards;
 pub(crate) mod land_claims;
 mod layers;
+mod presets;
 // Undying: `!stats`.
 mod live_stats;
 mod shard_invites;
@@ -1321,6 +1322,7 @@ impl Player {
             rested_experience: self.rested.experience(),
             // A handoff counts no time away.
             away_ns: 0,
+            mastery_presets: self.masteries.carried_presets(),
         }
     }
 
@@ -6541,7 +6543,8 @@ impl SimWorld {
                     .with_slots(
                         &arrival.progression.ability_slots,
                         &self.content.progression,
-                    ),
+                    )
+                    .with_presets(&arrival.progression.mastery_presets),
                     attributes: points::Attributes::of(
                         &arrival.progression.attributes,
                         arrival.attribute_version,

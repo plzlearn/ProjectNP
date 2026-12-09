@@ -874,6 +874,11 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
         } else {
             now_ns.saturating_sub(saved.rested.saved_ns)
         },
+        mastery_presets: nw_bus::PlayerMasteryPresets {
+            active: saved.mastery_presets.active,
+            points: saved.mastery_presets.points,
+            slots: saved.mastery_presets.slots,
+        },
     }
 }
 
@@ -1494,6 +1499,16 @@ mod tests {
                 experience: RESTED_EXPERIENCE,
                 saved_ns: SAVED_NS,
             },
+            mastery_presets: nw_db::SavedMasteryPresets {
+                active: vec![("GreatSwordAbilityTable".to_owned(), 1)],
+                points: vec![(
+                    "GreatSwordAbilityTable".to_owned(),
+                    0,
+                    "Ability_Greatsword_Combo".to_owned(),
+                    1,
+                )],
+                slots: Vec::new(),
+            },
         };
         assert_eq!(
             player_progression(saved, SAVED_NS + AWAY_NS),
@@ -1604,6 +1619,16 @@ mod tests {
                 season: nw_bus::PlayerSeason::default(),
                 rested_experience: RESTED_EXPERIENCE,
                 away_ns: AWAY_NS,
+                mastery_presets: nw_bus::PlayerMasteryPresets {
+                    active: vec![("GreatSwordAbilityTable".to_owned(), 1)],
+                    points: vec![(
+                        "GreatSwordAbilityTable".to_owned(),
+                        0,
+                        "Ability_Greatsword_Combo".to_owned(),
+                        1,
+                    )],
+                    slots: Vec::new(),
+                },
             }
         );
     }

@@ -3517,6 +3517,11 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
             experience: progression.rested_experience,
             saved_ns: taken_at_ms.saturating_mul(NS_PER_MS),
         },
+        mastery_presets: nw_db::SavedMasteryPresets {
+            active: progression.mastery_presets.active.clone(),
+            points: progression.mastery_presets.points.clone(),
+            slots: progression.mastery_presets.slots.clone(),
+        },
     }
 }
 

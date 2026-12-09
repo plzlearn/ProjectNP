@@ -31,6 +31,7 @@ mod gather_nodes;
 mod invasions;
 mod items;
 mod log_out_state;
+mod mastery_presets;
 mod meta_achievements;
 mod migrate;
 mod mounts;
@@ -138,6 +139,7 @@ pub use items::{
     save_character_items,
 };
 pub use log_out_state::{SavedAbilityCooldown, SavedLogOutState, SavedVitals};
+pub use mastery_presets::{SavedMasteryPresets, SavedPresetPoint, SavedPresetSlot};
 pub use meta_achievements::SavedSlot;
 pub use migrate::{GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
