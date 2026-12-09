@@ -4023,6 +4023,7 @@ dependencies = [
  "png",
  "quick-xml",
  "serde",
+ "sha1",
  "tempfile",
  "thiserror 2.0.21",
  "weezl",
