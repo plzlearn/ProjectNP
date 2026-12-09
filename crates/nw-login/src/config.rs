@@ -160,6 +160,9 @@ pub struct LauncherConfig {
     pub second_factor_max_failures: u32,
     /// Length of that lock.
     pub second_factor_lockout_seconds: u64,
+    /// The signed client interface bundle (`undying-client-patch seal`) that
+    /// `GET /launcher/client-patch` serves; left out or missing: `404`, no update.
+    pub client_patch: Option<std::path::PathBuf>,
 }
 
 /// Default wrong codes before a lock.
@@ -173,6 +176,7 @@ impl Default for LauncherConfig {
             second_factor: SecondFactorMode::Off,
             second_factor_max_failures: DEFAULT_SECOND_FACTOR_MAX_FAILURES,
             second_factor_lockout_seconds: DEFAULT_SECOND_FACTOR_LOCKOUT_SECONDS,
+            client_patch: None,
         }
     }
 }

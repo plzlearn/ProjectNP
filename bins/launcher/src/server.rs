@@ -26,10 +26,25 @@ pub const SERVER_OVERRIDE_ENV: &str = "UNDYING_SERVER";
 /// non-empty line names the server.
 pub const SERVER_OVERRIDE_FILE: &str = "dev-server.txt";
 
+/// Whether an override may name a server outside [`PROJECT_DOMAIN`]: debug builds only, for a
+/// developer's own test world (for example `undying.test:8443`). A release build that players get
+/// keeps the project's domain, so a planted override file cannot send it to another server.
+pub const OVERRIDE_ANY_SERVER: bool = cfg!(debug_assertions);
+
 /// The server to use: the override variable, else the override file in `settings_dir`, else
-/// [`BUILT_IN_SERVER`]. An override that is not a valid address under [`PROJECT_DOMAIN`] is
-/// ignored.
+/// [`BUILT_IN_SERVER`]. An override that is not a valid address is ignored, and so is one outside
+/// [`PROJECT_DOMAIN`] unless [`OVERRIDE_ANY_SERVER`].
 pub fn configured_server(lookup: impl Fn(&str) -> Option<String>, settings_dir: &Path) -> String {
+    configured_server_with(lookup, settings_dir, OVERRIDE_ANY_SERVER)
+}
+
+/// [`configured_server`] with the domain rule given, so the tests cover both builds.
+fn configured_server_with(
+    lookup: impl Fn(&str) -> Option<String>,
+    settings_dir: &Path,
+    any_server: bool,
+) -> String {
+    let usable = |value: &String| usable_override(value, any_server);
     let from_file = || {
         std::fs::read_to_string(settings_dir.join(SERVER_OVERRIDE_FILE))
             .ok()
@@ -42,8 +57,8 @@ pub fn configured_server(lookup: impl Fn(&str) -> Option<String>, settings_dir: 
     };
     lookup(SERVER_OVERRIDE_ENV)
         .map(|value| value.trim().to_owned())
-        .filter(|value| usable_override(value))
-        .or_else(|| from_file().filter(|value| usable_override(value)))
+        .filter(usable)
+        .or_else(|| from_file().filter(usable))
         .unwrap_or_else(|| BUILT_IN_SERVER.to_owned())
 }
 
@@ -64,9 +79,9 @@ pub fn launcher_base_url(server: &str) -> Result<String, ServerAddressError> {
     api_base_url(server)
 }
 
-/// An override must be a valid address under [`PROJECT_DOMAIN`].
-fn usable_override(value: &str) -> bool {
-    api_base_url(value).is_ok_and(|base| is_project_host(api_host_name(&base)))
+/// An override must be a valid address, under [`PROJECT_DOMAIN`] unless `any_server`.
+fn usable_override(value: &str, any_server: bool) -> bool {
+    api_base_url(value).is_ok_and(|base| any_server || is_project_host(api_host_name(&base)))
 }
 
 /// Host label of the launcher API: `login.<domain>`.
@@ -175,9 +190,38 @@ mod tests {
     }
 
     #[test]
+    fn debug_builds_take_an_override_to_any_server() {
+        let dir = tempfile::tempdir().expect("dir");
+        let test_world = |_: &str| Some(" undying.test:8443 ".to_owned());
+        assert_eq!(
+            configured_server_with(test_world, dir.path(), true),
+            "undying.test:8443"
+        );
+        assert_eq!(
+            configured_server_with(test_world, dir.path(), false),
+            BUILT_IN_SERVER
+        );
+        let forbidden = |_: &str| Some("d2c74t4zimux3r.cloudfront.net".to_owned());
+        assert_eq!(
+            configured_server_with(forbidden, dir.path(), true),
+            BUILT_IN_SERVER
+        );
+        let bad = |_: &str| Some("not a server".to_owned());
+        assert_eq!(
+            configured_server_with(bad, dir.path(), true),
+            BUILT_IN_SERVER
+        );
+        assert_eq!(OVERRIDE_ANY_SERVER, cfg!(debug_assertions));
+    }
+
+    #[test]
     fn the_built_in_server_is_used_unless_overridden() {
         let dir = tempfile::tempdir().expect("dir");
         let none = |_: &str| None;
+        // The rule of a release build, which players get.
+        fn configured_server(lookup: impl Fn(&str) -> Option<String>, dir: &Path) -> String {
+            configured_server_with(lookup, dir, false)
+        }
         assert_eq!(configured_server(none, dir.path()), BUILT_IN_SERVER);
         assert!(api_base_url(BUILT_IN_SERVER).is_ok());
         let env = |name: &str| {

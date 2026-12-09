@@ -108,7 +108,8 @@ impl PatchState {
 /// One interface update pass, on the calling thread: nothing without a built-in key, without a
 /// login or while the game runs. When a pass already runs, waits for it instead.
 fn patch_pass(app: &AppHandle) {
-    let Some(key) = client_patch::public_key() else {
+    let settings_dir = lock(&app.state::<AppState>().session).settings_dir();
+    let Some(key) = client_patch::signing_key(&settings_dir) else {
         return;
     };
     let Some((api, assets)) = lock(&app.state::<AppState>().session).patch_target() else {

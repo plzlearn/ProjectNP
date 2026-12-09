@@ -22,9 +22,26 @@ The launcher keeps its settings in a folder of its own
 (`<user config folder>/undying-launcher/settings.json`). It never reads or writes the settings of
 the upstream BlightedEmu launcher (`blighted-launcher`).
 
-On its first start the launcher already has the server `projectundying.com` saved and selected
-(`DEFAULT_SERVER` in `bins/launcher/src/settings.rs`), and connects to it. Other servers can be
-added with "Change server", and the default one can be removed.
+The launcher connects to one server, `central.projectundying.com` (`BUILT_IN_SERVER` in
+`bins/launcher/src/server.rs`). Players never type a server.
+
+### A test server (developers)
+
+A developer points the launcher at a test server with the environment variable `UNDYING_SERVER`,
+or with a file `dev-server.txt` in the settings folder whose first line names the server. The
+value is a domain with an optional port, for example `test.projectundying.com:8443`. A release
+build takes only a server under `projectundying.com`, so a planted file cannot send a player's
+launcher to another server. A debug build takes any server, for a local test world:
+
+```powershell
+cd bins\launcher; cargo tauri build --debug --no-bundle
+$env:UNDYING_SERVER = "undying.test:8443"; ..\..\target\debug\UndyingLauncher.exe
+```
+
+The launcher checks the server's certificate against the trust store of the system. A test world
+with a certificate of its own certificate authority needs that authority in the Windows store
+(Current User, Trusted Root Certification Authorities), and `login.<domain>` and `game.<domain>`
+must resolve to the server, for example with lines in the Windows hosts file.
 
 ## Game preparation (Windows)
 

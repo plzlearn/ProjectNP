@@ -16,6 +16,13 @@ codes stay in memory only; the token stays in Windows Credential Manager.
 Client interface updates are applied only when signed by the key in
 `src/client_patch.rs`, `CLIENT_PATCH_PUBLIC_KEY_HEX` (64 hex digits, from
 `undying-client-patch public-key`). While it is empty no update is fetched or applied.
+Debug builds also take a test key: the first line of `dev-client-patch-key.txt` in the settings
+folder (next to `dev-server.txt`). Release builds ignore that file.
+
+The owner's tool is `cargo run --release -p nw-client-patch --features builder --bin
+undying-client-patch -- <command>`: `keygen`, `public-key`, `seal` (description, game `assets`
+folder, key, bundle out), `diff`, `find` and `loc`. The server serves the bundle named by
+`[launcher] client_patch` in the edge config.
 
 ## Local test server (debug builds only)
 

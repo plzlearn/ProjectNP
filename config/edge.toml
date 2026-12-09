@@ -87,6 +87,9 @@ second_factor = "off"
 # Wrong codes in a row before the account is locked for second_factor_lockout_seconds.
 second_factor_max_failures = 5
 second_factor_lockout_seconds = 900
+# The signed client interface bundle that GET /launcher/client-patch serves (made with
+# `undying-client-patch seal`, crates/nw-client-patch). Read on each request; left out: none.
+# client_patch = "/srv/undying/client-patch/bundle.json"
 
 # Discord login. edge-http uses this section only when [auth] mode = "discord". Every new account
 # is a normal player. Give staff ranks on the admin site.

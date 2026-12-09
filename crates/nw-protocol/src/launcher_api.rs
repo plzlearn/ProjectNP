@@ -27,6 +27,11 @@ pub const LOGOUT_PATH: &str = "/launcher/logout";
 /// `GET` where the launcher reads the server's news ([`NewsSource`]). Old servers answer `404`:
 /// then there is no news.
 pub const NEWS_SOURCE_PATH: &str = "/launcher/news-source";
+/// Undying: `GET` the signed client interface bundle (`crates/nw-client-patch`). No bundle:
+/// `404`.
+pub const CLIENT_PATCH_PATH: &str = "/launcher/client-patch";
+/// Undying: largest client interface bundle served and read.
+pub const MAX_CLIENT_PATCH_BYTES: usize = 1 << 20;
 /// `POST` start a Discord login.
 pub const DISCORD_START_PATH: &str = "/launcher/discord/start";
 /// `POST` ask whether a Discord login finished.

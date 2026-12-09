@@ -20,9 +20,29 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// The game's data folder, next to `Bin64`.
 const ASSETS_DIR: &str = "assets";
 
+/// Debug builds only: a file in the settings folder (next to `dev-server.txt`) whose first line
+/// is the public key of a test signing key, for a developer's own test world. Release builds
+/// ignore it, so a planted file cannot make players' launchers accept another key.
+pub const DEV_KEY_FILE: &str = "dev-client-patch-key.txt";
+
 /// The built-in public key; `None` while it is the placeholder (or not 64 hex digits).
 pub fn public_key() -> Option<[u8; PUBLIC_KEY_LEN]> {
     key_from(CLIENT_PATCH_PUBLIC_KEY_HEX)
+}
+
+/// The key to check bundles with: in debug builds the [`DEV_KEY_FILE`] of `settings_dir` when it
+/// holds a key, else the built-in one.
+pub fn signing_key(settings_dir: &Path) -> Option<[u8; PUBLIC_KEY_LEN]> {
+    signing_key_with(settings_dir, cfg!(debug_assertions))
+}
+
+fn signing_key_with(settings_dir: &Path, dev_file: bool) -> Option<[u8; PUBLIC_KEY_LEN]> {
+    let from_file = || {
+        std::fs::read_to_string(settings_dir.join(DEV_KEY_FILE))
+            .ok()
+            .and_then(|text| text.lines().map(str::trim).find(|l| !l.is_empty()).and_then(key_from))
+    };
+    dev_file.then(from_file).flatten().or_else(public_key)
 }
 
 fn key_from(text: &str) -> Option<[u8; PUBLIC_KEY_LEN]> {
@@ -149,6 +169,18 @@ mod tests {
     }
 
     #[test]
+    fn only_debug_builds_take_the_dev_key_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert_eq!(signing_key_with(dir.path(), true), None, "no file, no built-in key");
+        let key = "1f".repeat(PUBLIC_KEY_LEN);
+        std::fs::write(dir.path().join(DEV_KEY_FILE), format!("\n{key}\n")).expect("write");
+        assert_eq!(signing_key_with(dir.path(), true), key_from(&key));
+        assert_eq!(signing_key_with(dir.path(), false), None, "release build");
+        std::fs::write(dir.path().join(DEV_KEY_FILE), "not a key").expect("write");
+        assert_eq!(signing_key_with(dir.path(), true), None);
+    }
+
+    #[test]
     fn the_assets_folder_is_next_to_bin64() {
         let dir = tempfile::tempdir().expect("dir");
         let exe = dir.path().join("Bin64").join("UndyingNewWorld.exe");
@@ -185,6 +217,7 @@ mod tests {
             title: "test".to_owned(),
             client_build: "test".to_owned(),
             files: Vec::new(),
+            new_files: Vec::new(),
         };
         nw_client_patch::seal(&manifest, pkcs8).expect("seal")
     }
