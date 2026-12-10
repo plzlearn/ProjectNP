@@ -25,6 +25,9 @@ use crate::faction::{SavedFaction, character_faction, save_character_faction};
 use crate::log_out_state::{
     SavedLogOutState, character_log_out_state, save_character_log_out_state,
 };
+use crate::map_markers::{
+    SavedMapMarker, character_map_markers, save_character_map_markers,
+};
 use crate::mastery_presets::{
     SavedMasteryPresets, character_mastery_presets, save_character_mastery_presets,
 };
@@ -121,6 +124,8 @@ pub struct SavedProgression {
     pub rested: SavedRested,
     /// Undying: the weapon mastery presets (world migration 0056).
     pub mastery_presets: SavedMasteryPresets,
+    /// Undying: the named markers on its world map (world migration 0058).
+    pub map_markers: Vec<SavedMapMarker>,
 }
 
 type ProgressionRow = (bool, i64, i64, Vec<i32>);
@@ -213,6 +218,7 @@ pub async fn character_progression(
     let log_out_state = character_log_out_state(world, character_id).await?;
     let rested = character_rested(world, character_id).await?;
     let mastery_presets = character_mastery_presets(world, character_id).await?;
+    let map_markers = character_map_markers(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -275,6 +281,7 @@ pub async fn character_progression(
         log_out_state,
         rested,
         mastery_presets,
+        map_markers,
     }))
 }
 
@@ -509,6 +516,7 @@ pub(crate) async fn save_progression_in(
     save_character_rested(transaction, character_id, &progression.rested).await?;
     save_character_mastery_presets(transaction, character_id, &progression.mastery_presets)
         .await?;
+    save_character_map_markers(transaction, character_id, &progression.map_markers).await?;
     Ok(SaveOutcome::Saved)
 }
 
@@ -670,6 +678,15 @@ mod infra_tests {
                 )],
                 names: vec![("GreatSwordAbilityTable".to_owned(), 0, "Tank".to_owned())],
             },
+            // Undying: one marker on the world map.
+            map_markers: vec![SavedMapMarker {
+                id: 1,
+                x: 8_912,
+                y: 5_430,
+                color: 3,
+                icon: 1,
+                name: "Iron vein".to_owned(),
+            }],
         }
     }
 

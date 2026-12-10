@@ -49,7 +49,7 @@ pub use message::{
     MAX_BUS_MESSAGE_BYTES, MAX_GHOST_BYTES, MISSION_BOARD_ID_LEN, MOB_ENTITY_BASE, MOUNT_DYE_LEN,
     MissionTake, MobGhost, OutputBatch, OwnedHome, PlacedCamp, PlayerAbilityCooldown,
     PlayerActivityCard, PlayerConsumableCooldown, PlayerFaction, PlayerGhost, PlayerInventory,
-    PlayerMasteryPresets, PlayerMounts, PlayerMusic, PlayerProgression, PlayerQuests, PlayerSeason, PlayerStatusEffect,
+    PlayerMapMarker, PlayerMasteryPresets, PlayerMounts, PlayerMusic, PlayerProgression, PlayerQuests, PlayerSeason, PlayerStatusEffect,
     PlayerTravel, Point, QuestRun, QuestTask, RecipeCooldownCount, ResumeOf, SavedLoadout,
     SimHeartbeat, SimInput, SimSlot, StaffHolds, StoredItem, StoredPoint, VitalsAtSave, decode,
     encode, heartbeat_silence, split_batches,

@@ -132,6 +132,7 @@ mod item_calls;
 mod kill_rewards;
 pub(crate) mod land_claims;
 mod layers;
+mod map_markers;
 mod presets;
 // Undying: `!stats`.
 mod live_stats;
@@ -1082,6 +1083,8 @@ struct Player {
     progression_saved: Option<PlayerProgression>,
     /// Its weapon masteries and weapon points.
     masteries: progression::Masteries,
+    /// Undying: the named markers on its world map, by id ([`map_markers`]).
+    map_markers: Vec<nw_bus::PlayerMapMarker>,
     /// Its attribute points.
     attributes: points::Attributes,
     /// Its meta achievements.
@@ -1323,6 +1326,7 @@ impl Player {
             // A handoff counts no time away.
             away_ns: 0,
             mastery_presets: self.masteries.carried_presets(),
+            map_markers: self.map_markers.clone(),
         }
     }
 
@@ -1572,7 +1576,8 @@ pub struct SimWorld {
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
     combat_messages: Vec<Outgoing>,
-    /// Undying: the serial of the last mastery preset answer ([`presets`]).
+    /// Undying: the serial of the last hidden answer, of the mastery presets ([`presets`]) and
+    /// the map markers ([`map_markers`]): each answer differs from the last.
     preset_serial: u32,
     /// Undying: the tick ring and the players who watch `!stats`.
     live_stats: live_stats::LiveStats,
@@ -6548,6 +6553,7 @@ impl SimWorld {
                         &self.content.progression,
                     )
                     .with_presets(&arrival.progression.mastery_presets),
+                    map_markers: arrival.progression.map_markers.clone(),
                     attributes: points::Attributes::of(
                         &arrival.progression.attributes,
                         arrival.attribute_version,
