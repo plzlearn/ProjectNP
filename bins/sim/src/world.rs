@@ -1572,6 +1572,8 @@ pub struct SimWorld {
     deaths: Vec<Departure>,
     /// Hit, death and facet messages since the last [`SimWorld::take_messages`].
     combat_messages: Vec<Outgoing>,
+    /// Undying: the serial of the last mastery preset answer ([`presets`]).
+    preset_serial: u32,
     /// Undying: the tick ring and the players who watch `!stats`.
     live_stats: live_stats::LiveStats,
     /// The players the AFK rule removes, until the server loop takes them ([`afk`]).
@@ -1843,6 +1845,7 @@ impl SimWorld {
             mob_trails: mob_trail::MobTrails::default(),
             player_trails: mob_trail::MobTrails::default(),
             combat_messages: Vec::new(),
+            preset_serial: 0,
             live_stats: live_stats::LiveStats::default(),
             afk_removals: Vec::new(),
             after_bundles: Vec::new(),

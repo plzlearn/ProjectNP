@@ -1523,16 +1523,24 @@ impl SimWorld {
 
     /// Queues `lines` for the client of `connection` as system chat lines.
     pub fn answer_gm_chat(&mut self, connection: &ConnectionRef, lines: Vec<String>) {
+        tracing::info!(?lines, "GM chat answer");
+        self.send_chat_lines(
+            connection,
+            ChatPush::Batch(
+                lines
+                    .into_iter()
+                    .map(|line| ChatMessage::system(ChatChannel::System, line))
+                    .collect(),
+            ),
+        );
+    }
+
+    /// Queues the chat push `chat` for the client of `connection` alone.
+    pub(super) fn send_chat_lines(&mut self, connection: &ConnectionRef, chat: ChatPush) {
         let Some(character) = self.character_of(connection) else {
             return;
         };
-        tracing::info!(?lines, "GM chat answer");
-        let push = SocialPush::Chat(ChatPush::Batch(
-            lines
-                .into_iter()
-                .map(|line| ChatMessage::system(ChatChannel::System, line))
-                .collect(),
-        ));
+        let push = SocialPush::Chat(chat);
         let args = match push.encode_args() {
             Ok(args) => args,
             Err(error) => {
