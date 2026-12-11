@@ -32,7 +32,7 @@ pub const EMAIL_PATH: &str = "/launcher/v2/email";
 /// `GET` the signed client interface patch bundle; `404` when there is none.
 pub const CLIENT_PATCH_PATH: &str = "/launcher/client-patch";
 /// Largest client patch bundle the launcher reads.
-pub const MAX_CLIENT_PATCH_BYTES: usize = 1 << 20;
+pub const MAX_CLIENT_PATCH_BYTES: usize = 8 << 20;
 
 /// Reply of the `v2` sign-in paths, tagged by `step`. Unknown keys are ignored (the server may
 /// add some). Its `Debug` never shows tokens, the secret or recovery codes.

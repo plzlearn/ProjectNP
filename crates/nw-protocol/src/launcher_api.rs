@@ -31,7 +31,7 @@ pub const NEWS_SOURCE_PATH: &str = "/launcher/news-source";
 /// `404`.
 pub const CLIENT_PATCH_PATH: &str = "/launcher/client-patch";
 /// Undying: largest client interface bundle served and read.
-pub const MAX_CLIENT_PATCH_BYTES: usize = 1 << 20;
+pub const MAX_CLIENT_PATCH_BYTES: usize = 8 << 20;
 /// `POST` start a Discord login.
 pub const DISCORD_START_PATH: &str = "/launcher/discord/start";
 /// `POST` ask whether a Discord login finished.
