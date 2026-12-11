@@ -32,6 +32,7 @@ mod invasions;
 mod items;
 mod log_out_state;
 mod map_markers;
+mod map_routes;
 mod mastery_presets;
 mod meta_achievements;
 mod migrate;
@@ -141,6 +142,7 @@ pub use items::{
 };
 pub use log_out_state::{SavedAbilityCooldown, SavedLogOutState, SavedVitals};
 pub use map_markers::SavedMapMarker;
+pub use map_routes::SavedMapRoute;
 pub use mastery_presets::{
     SavedMasteryPresets, SavedPresetName, SavedPresetPoint, SavedPresetSlot,
 };

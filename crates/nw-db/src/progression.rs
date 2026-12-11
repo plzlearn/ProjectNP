@@ -28,6 +28,7 @@ use crate::log_out_state::{
 use crate::map_markers::{
     SavedMapMarker, character_map_markers, save_character_map_markers,
 };
+use crate::map_routes::{SavedMapRoute, character_map_routes, save_character_map_routes};
 use crate::mastery_presets::{
     SavedMasteryPresets, character_mastery_presets, save_character_mastery_presets,
 };
@@ -126,6 +127,8 @@ pub struct SavedProgression {
     pub mastery_presets: SavedMasteryPresets,
     /// Undying: the named markers on its world map (world migration 0058).
     pub map_markers: Vec<SavedMapMarker>,
+    /// Undying: the routes on its world map (world migration 0059).
+    pub map_routes: Vec<SavedMapRoute>,
 }
 
 type ProgressionRow = (bool, i64, i64, Vec<i32>);
@@ -219,6 +222,7 @@ pub async fn character_progression(
     let rested = character_rested(world, character_id).await?;
     let mastery_presets = character_mastery_presets(world, character_id).await?;
     let map_markers = character_map_markers(world, character_id).await?;
+    let map_routes = character_map_routes(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -282,6 +286,7 @@ pub async fn character_progression(
         rested,
         mastery_presets,
         map_markers,
+        map_routes,
     }))
 }
 
@@ -517,6 +522,7 @@ pub(crate) async fn save_progression_in(
     save_character_mastery_presets(transaction, character_id, &progression.mastery_presets)
         .await?;
     save_character_map_markers(transaction, character_id, &progression.map_markers).await?;
+    save_character_map_routes(transaction, character_id, &progression.map_routes).await?;
     Ok(SaveOutcome::Saved)
 }
 
@@ -686,6 +692,15 @@ mod infra_tests {
                 color: 3,
                 icon: 1,
                 name: "Iron vein".to_owned(),
+            }],
+            // Undying: one looped route on the world map.
+            map_routes: vec![SavedMapRoute {
+                id: 1,
+                name: "Iron run".to_owned(),
+                color: 2,
+                looped: true,
+                shown: false,
+                points: vec![(8_912, 5_430), (8_950, 5_402), (9_001, 5_377)],
             }],
         }
     }

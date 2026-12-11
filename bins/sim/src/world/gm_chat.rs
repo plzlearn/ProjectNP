@@ -1310,6 +1310,10 @@ impl SimWorld {
         if fits && let Some(ask) = super::map_markers::read_marker(&line) {
             return Some(self.marker_line(sender, connection, ask));
         }
+        // Undying: `!route` for every player (the map routes client mod sends it).
+        if fits && let Some(ask) = super::map_routes::read_route(&line) {
+            return Some(self.route_line(sender, connection, ask));
+        }
         // Undying: an emote line starts the emote's animation ([`SimWorld::emote_line`]).
         if fits && channel == ChatChannel::Emote.wire() {
             self.emote_line(sender, &line, now_ms);
@@ -1854,7 +1858,7 @@ impl SimWorld {
     }
 
     /// The player of this sim named `name` (any letter case).
-    fn player_named(&mut self, name: &str) -> Option<Entity> {
+    pub(super) fn player_named(&mut self, name: &str) -> Option<Entity> {
         let mut query = self.world.query::<(Entity, &Player)>();
         query
             .iter(&self.world)
